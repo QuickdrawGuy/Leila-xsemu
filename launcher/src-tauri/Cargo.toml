@@ -1,0 +1,40 @@
+[package]
+name = "leila"
+version = "2.0.0"
+description = "Leila launcher"
+authors = ["tshado"]
+license = "GPL-3.0-or-later"
+edition = "2021"
+
+[lib]
+name = "leila_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", features = ["json"] }
+sha2 = "0.10"
+zip = { version = "4", default-features = false, features = ["deflate"] }
+regex = "1"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+winreg = "0.55"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -1,0 +1,429 @@
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
+use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
+use crate::resource::PAGEABLE_IIDS;
+
+pub(crate) const FENCE_IIDS: [Iid; 5] = [
+    guid(
+        0x0a753dcf,
+        0xc4d8,
+        0x4b91,
+        [0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76],
+    ),
+    guid(
+        0x433685fe,
+        0xe22b,
+        0x4ca0,
+        [0xa8, 0xdb, 0xb5, 0xb4, 0xf4, 0xdd, 0x0e, 0x4a],
+    ),
+    PAGEABLE_IIDS[0],
+    PAGEABLE_IIDS[1],
+    PAGEABLE_IIDS[2],
+];
+
+#[repr(C)]
+struct Fence {
+    object: Object,
+    value: AtomicU64,
+    flags: u32,
+    waiters: Mutex<Vec<(u64, usize)>>,
+}
+
+static LIVE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+impl Drop for Fence {
+    fn drop(&mut self) {
+        LIVE.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&((&raw const self.value) as usize));
+    }
+}
+
+fn fence<'a>(this: This) -> &'a Fence {
+    unsafe { &*this.cast::<Fence>() }
+}
+
+pub(crate) extern "system" fn create(
+    _: This,
+    initial: u64,
+    flags: u32,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    tracing::debug!(initial, flags, "fence");
+    let fence = Box::new(Fence {
+        object: Object::new(&FUNCTIONS),
+        value: AtomicU64::new(initial),
+        flags,
+        waiters: Mutex::new(Vec::new()),
+    });
+    LIVE.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((&raw const fence.value) as usize, &raw const *fence as usize);
+    object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
+}
+
+fn set_event(event: usize) {
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void)
+    };
+    #[cfg(not(windows))]
+    let _ = event;
+}
+
+extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    object::answer(
+        FENCE,
+        iid,
+        object::is(iid, &FENCE_IIDS).then_some(this),
+        out,
+    )
+}
+extern "system" fn release(this: This) -> u32 {
+    object::release_boxed::<Fence>(this)
+}
+
+#[cfg(windows)]
+pub(crate) struct FenceRef(usize);
+
+#[cfg(windows)]
+impl FenceRef {
+    pub(crate) fn retain(this: This) -> Self {
+        object::add_ref(this);
+        Self(this as usize)
+    }
+
+    pub(crate) fn as_this(&self) -> This {
+        self.0 as This
+    }
+
+    pub(crate) const fn none() -> Self {
+        Self(0)
+    }
+}
+
+#[cfg(windows)]
+impl Clone for FenceRef {
+    fn clone(&self) -> Self {
+        if self.0 == 0 { Self(0) } else { Self::retain(self.as_this()) }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            release(self.as_this());
+        }
+    }
+}
+pub(crate) extern "system" fn completed(this: This) -> u64 {
+    fence(this).value.load(Ordering::Acquire)
+}
+extern "system" fn completed_called(this: This) -> u64 {
+    let value = completed(this);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::timeline::polled(this as usize, value);
+    value
+}
+extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
+    let fence = fence(this);
+    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    if fence.value.load(Ordering::Acquire) >= value {
+        if !event.is_null() {
+            set_event(event as usize);
+        }
+        return S_OK;
+    }
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::timeline::told("an event asked for", this as usize, value);
+    if event.is_null() {
+        drop(waiters);
+        return block_until(this, value);
+    }
+    waiters.push((value, event as usize));
+    S_OK
+}
+
+const WAIT_FAILED: HRESULT = E_NOTIMPL;
+
+#[cfg(windows)]
+fn block_until(this: This, value: u64) -> HRESULT {
+    use std::time::{Duration, Instant};
+    const FORCE_AFTER: Duration = Duration::from_millis(250);
+    static LIMIT: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| {
+        std::env::var("LEILA_FENCE_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .map(Duration::from_millis)
+    });
+    let fence = fence(this);
+    let reached = || fence.value.load(Ordering::Acquire) >= value;
+    let settle = || {
+        if crate::host::late() {
+            crate::host::settle_for_fence();
+        }
+    };
+    crate::queue::before_sync();
+    settle();
+    crate::queue::release_held(false);
+    let start = Instant::now();
+    let mut forced = false;
+    let mut told = Duration::ZERO;
+    loop {
+        let current = fence.value.load(Ordering::Acquire);
+        if current >= value {
+            return S_OK;
+        }
+        let waited = start.elapsed();
+        if let Some(limit) = limit
+            && waited >= limit
+        {
+            tracing::warn!(value, current, ?waited, "blocking fence wait gave up (LEILA_FENCE_WAIT_MS)");
+            return WAIT_FAILED;
+        }
+        if !forced && waited >= FORCE_AFTER {
+            forced = true;
+            tracing::warn!(
+                value,
+                current,
+                "blocking fence wait not met: what queues hold runs now, as at a present"
+            );
+            crate::queue::force_held();
+            settle();
+            continue;
+        }
+        if waited >= told + Duration::from_secs(5) {
+            told = waited;
+            tracing::warn!(value, current, ?waited, "a blocking fence wait is still waiting");
+        }
+        unsafe {
+            windows_sys::Win32::System::Threading::WaitOnAddress(
+                (&raw const fence.value).cast(),
+                (&raw const current).cast(),
+                size_of::<u64>(),
+                10,
+            );
+        }
+        if !reached() {
+            settle();
+            crate::queue::release_held(false);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn block_until(_: This, value: u64) -> HRESULT {
+    tracing::warn!(value, "blocking fence wait without a host");
+    WAIT_FAILED
+}
+pub(crate) fn set(this: This, value: u64) {
+    let fence = fence(this);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::timeline::told("a fence set", this as usize, value);
+    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    fence.value.store(value, Ordering::Release);
+    waiters.retain(|&(wanted, event)| {
+        let reached = wanted <= value;
+        if reached {
+            set_event(event);
+        }
+        !reached
+    });
+    drop(waiters);
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::System::Threading::WakeByAddressAll((&raw const fence.value).cast());
+    }
+}
+pub(crate) fn written(at: usize, bytes: usize) {
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((&start, &fence)) = live.range(..at + bytes).next_back() else {
+        return;
+    };
+    if start + size_of::<u64>() <= at {
+        return;
+    }
+    let fence = unsafe { &*(fence as *const Fence) };
+    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    let value = fence.value.load(Ordering::Acquire);
+    waiters.retain(|&(wanted, event)| {
+        let reached = wanted <= value;
+        if reached {
+            set_event(event);
+        }
+        !reached
+    });
+}
+pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
+    let _called = crate::timeline::span("a fence set");
+    set(this, value);
+    #[cfg(windows)]
+    crate::queue::release_held(false);
+    S_OK
+}
+
+extern "system" fn creation_flags(this: This) -> u32 {
+    fence(this).flags
+}
+extern "system" fn gpu_address(this: This) -> u64 {
+    (&raw const fence(this).value) as u64
+}
+
+static FUNCTIONS: Table<24> = {
+    let mut f = object::d3d12_object(object::missing_table::<FENCE, 24>());
+    f[0] = query as *const ();
+    f[2] = release as *const ();
+    f[7] = object::parent_device as *const ();
+    f[8] = completed_called as *const ();
+    f[9] = set_event_on_completion as *const ();
+    f[10] = signal as *const ();
+    f[11] = creation_flags as *const ();
+    f[12] = gpu_address as *const ();
+    Table(f)
+};
+const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::FENCE);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn signals_set_waiting_events() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 1, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        assert_eq!(slot::<extern "system" fn(This) -> u64>(f, 0x40)(f), 1);
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        assert!(!event.is_null());
+        let wait = slot::<extern "system" fn(This, u64, *mut c_void) -> HRESULT>(f, 0x48);
+        let signal = slot::<extern "system" fn(This, u64) -> HRESULT>(f, 0x50);
+        assert_eq!(wait(f, 5, event), S_OK);
+        assert_ne!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
+        assert_eq!(signal(f, 5), S_OK);
+        assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
+        assert_eq!(wait(f, 5, event), S_OK, "already reached");
+        assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
+        let at = slot::<extern "system" fn(This) -> u64>(f, 0x60)(f);
+        assert_eq!(unsafe { *(at as *const u64) }, 5);
+        assert_eq!(wait(f, 5, std::ptr::null_mut()), S_OK, "already reached");
+        let shared = f as usize;
+        let signaller = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            signal(shared as This, 9)
+        });
+        let started = std::time::Instant::now();
+        assert_eq!(wait(f, 9, std::ptr::null_mut()), S_OK);
+        assert!(started.elapsed() >= std::time::Duration::from_millis(40));
+        assert_eq!(signaller.join().unwrap(), S_OK);
+        assert_eq!(slot::<extern "system" fn(This) -> u64>(f, 0x40)(f), 9);
+        unsafe { CloseHandle(event) };
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    #[test]
+    fn a_null_event_blocks_until_the_value_is_reached() {
+        type Wait = extern "system" fn(This, u64, *mut c_void) -> HRESULT;
+        type Signal = extern "system" fn(This, u64) -> HRESULT;
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let wait = slot::<Wait>(f, 0x48);
+        let address = f as usize;
+        let late = std::time::Duration::from_millis(400);
+
+        let signaller = std::thread::spawn(move || {
+            std::thread::sleep(late);
+            let f = address as This;
+            slot::<Signal>(f, 0x50)(f, 3)
+        });
+        let start = std::time::Instant::now();
+        assert_eq!(wait(f, 3, std::ptr::null_mut()), S_OK);
+        assert!(start.elapsed() >= late, "returned before the signal");
+        assert_eq!(completed(f), 3);
+        assert_eq!(signaller.join().unwrap(), S_OK);
+
+        let at = slot::<extern "system" fn(This) -> u64>(f, 0x60)(f) as usize;
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(late);
+            crate::queue::Written::Value(7).write(at as *mut u8, 8);
+        });
+        let start = std::time::Instant::now();
+        assert_eq!(wait(f, 7, std::ptr::null_mut()), S_OK);
+        assert!(start.elapsed() >= late, "returned before the write");
+        assert_eq!(completed(f), 7);
+        writer.join().unwrap();
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    #[test]
+    fn fence1_interface_is_created_and_queried() {
+        const FENCE1_IID: Iid = guid(
+            0x433685fe,
+            0xe22b,
+            0x4ca0,
+            [0xa8, 0xdb, 0xb5, 0xb4, 0xf4, 0xdd, 0x0e, 0x4a],
+        );
+        type Query = extern "system" fn(This, *const Iid, *mut This) -> HRESULT;
+        type Flags = extern "system" fn(This) -> u32;
+        type Release = extern "system" fn(This) -> u32;
+
+        let mut f1 = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 3, 0x5, &FENCE1_IID, &mut f1), S_OK);
+        assert!(!f1.is_null());
+        assert_eq!(slot::<Flags>(f1, 0x58)(f1), 0x5);
+        assert_eq!(slot::<Release>(f1, 0x10)(f1), 0);
+
+        let mut f = std::ptr::null();
+        assert_eq!(
+            create(std::ptr::null(), 0, 0x2, &FENCE_IIDS[0], &mut f),
+            S_OK
+        );
+        let mut queried = std::ptr::null();
+        assert_eq!(slot::<Query>(f, 0x00)(f, &FENCE1_IID, &mut queried), S_OK);
+        assert_eq!(queried, f);
+        assert_eq!(slot::<Flags>(queried, 0x58)(queried), 0x2);
+        assert_eq!(slot::<Release>(queried, 0x10)(queried), 1);
+        assert_eq!(slot::<Release>(f, 0x10)(f), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_write_at_the_fence_address_sets_waiting_events() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let wait = slot::<extern "system" fn(This, u64, *mut c_void) -> HRESULT>(f, 0x48);
+        let at = slot::<extern "system" fn(This) -> u64>(f, 0x60)(f) as *mut u8;
+        let events = [(); 2].map(|()| unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) });
+        assert!(events.iter().all(|e| !e.is_null()));
+        assert_eq!(wait(f, 5, events[0]), S_OK);
+        assert_eq!(wait(f, 9, events[1]), S_OK);
+        let set = |e| unsafe { WaitForSingleObject(e, 0) } == WAIT_OBJECT_0;
+
+        crate::queue::Written::Value(5).write(at, 8);
+        assert_eq!(completed(f), 5);
+        assert!(set(events[0]), "the event for 5 is set");
+        assert!(!set(events[1]), "the event for 9 is not");
+        crate::queue::Written::Value(9).write(at, 4);
+        assert_eq!(completed(f), 9);
+        assert!(set(events[1]), "the event for 9 is set");
+
+        for e in events {
+            unsafe { CloseHandle(e) };
+        }
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+}

@@ -1,0 +1,9 @@
+node_modules/
+dist/
+target/
+engine/target/
+launcher/src-tauri/target/
+launcher/src-tauri/gen/
+launcher/src-tauri/resources/engine/
+launcher/src/assets/local/
+*.log
