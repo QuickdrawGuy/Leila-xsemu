@@ -60,10 +60,7 @@ undocumented_unsafe_blocks = "allow"
 opt-level = 2
 
 [profile.release]
-debug = "line-tables-only"
-lto = "fat"
+lto = true
 codegen-units = 1
-
-[profile.diag]
-inherits = "release"
-codegen-units = 16
+strip = true
+panic = "abort"
