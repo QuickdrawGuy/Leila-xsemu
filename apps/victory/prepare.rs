@@ -99,11 +99,8 @@ fn translator(build: &Path) -> Result<String> {
     outputs.sort_by(|a, b| b.0.cmp(&a.0));
     for (_, path) in outputs {
         for line in fs::read_to_string(path)?.lines() {
-            if let Some((key, value)) = line.split_once('=') {
-                if key.ends_with("LEILA_TRANSLATOR")
-                    && !value.is_empty()
-                    && value.bytes().all(|b| b.is_ascii_hexdigit())
-                {
+            if let Some(value) = line.strip_prefix("cargo:rustc-env=LEILA_TRANSLATOR=") {
+                if !value.is_empty() && value.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return Ok(value.to_string());
                 }
             }
@@ -180,4 +177,27 @@ pub fn run(root: &Path) -> Result<()> {
         &root.join("launcher/dist"),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reads_the_original_cargo_translator_line() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("leila-translator-{}-{unique}", std::process::id()));
+        let gpu = root.join("leila-gpu-fixture");
+        std::fs::create_dir_all(&gpu).unwrap();
+        let key = "a".repeat(64);
+        std::fs::write(
+            gpu.join("output"),
+            format!("cargo:rustc-env=LEILA_BUILD=v2.0.0\ncargo:rustc-env=LEILA_TRANSLATOR={key}\n"),
+        )
+        .unwrap();
+        assert_eq!(super::translator(&root).unwrap(), key);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
