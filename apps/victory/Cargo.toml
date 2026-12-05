@@ -12,6 +12,7 @@ default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 
 [build-dependencies]
+dunce = "1"
 tauri-build = { version = "2", features = [] }
 ureq = "3"
 sha2 = "0.10"
