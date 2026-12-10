@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="launcher/src/assets/logo.png" width="140" alt="Leila">
+  <img src="launcher/src-tauri/icons/icon.png" width="140" alt="Leila Winter Update">
 </p>
 
-<h1 align="center">Leila V2</h1>
+<h1 align="center">Leila Winter Update</h1>
 
 <h2 align="center">Now runs on AMD and NVIDIA cards</h2>
 
@@ -17,11 +17,7 @@
 </p>
 
 <p align="center">
-  <b>Big thanks to <a href="https://github.com/mizzied">miz</a> for lots of the texture fixes.</b>
-</p>
-
-<p align="center">
-  Built on the V engine. Built on the D engine.
+  Leila Winter Update is built on the best public work, all in one place, with our own work on top.
 </p>
 
 ## How to use
@@ -46,6 +42,18 @@ Leila does not include the game or any of its files. You need your own copy.
 - Shaders built before the first start, and again only when an update changes them.
 - A check of what your PC needs (Visual C++ runtime, drivers, memory, page file, free space) with one-click fixes where possible.
 - A frame rate estimate from your own past runs.
+- Winter look: ice theme, frost background and a winter poster on the Play page.
+- Choice of upscaler (DLSS or FSR) and DLSS look (newest or classic), plus 1080p output and both console profiles.
+- Texture detail setting, for cards that run short of video memory.
+- Frame pacing setting, smooth by default with frame generation.
+- HDR, Reflex and first-person view, shared with the game's own menu.
+- Graphics settings (detail distance, grass, shadows, reflections and more) applied in the game.
+- Export and import of settings and saves.
+- Shaders built on most CPU threads, with the time left shown, and built again when the game finds new ones.
+- One launch at a time: a restart from the game's menu waits for the last one to close.
+- NVIDIA shader cache size set once on the first launch, to stop crashes when going back into the game.
+- Extra crash data saved for the next launch after a graphics crash, to help fix it.
+- The logo intro when the game starts.
 
 **In the game**
 
@@ -69,23 +77,27 @@ Leila does not include the game or any of its files. You need your own copy.
 
 Only needed if you build Leila yourself. Players just download `leila.exe`.
 
-You need Windows, Git, [Rust](https://rustup.rs), [Node.js](https://nodejs.org) 20.19 or newer, and the Visual Studio Build Tools with "Desktop development with C++".
+You need Windows, Git, [Rust](https://rustup.rs), [Node.js](https://nodejs.org) 20.19 or newer, [Python](https://www.python.org) 3, and the Visual Studio Build Tools with "Desktop development with C++" and a Windows SDK.
 
 ```powershell
 git clone https://github.com/tshadofr/Leila
 cd Leila
-powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
+powershell -ExecutionPolicy Bypass -File engine\build.ps1
+cd launcher
+npm ci
+npm run release
 ```
 
-`engine` holds the engine's source and `launcher` the launcher's. The script builds the engine, fetches AMD's FidelityFX DLLs (checked against fixed SHA-256 hashes), builds the launcher with the engine inside it and prints the exe's path and SHA-256.
+`engine\build.ps1` downloads the larp version named in `engine\BASE`, applies the patches in `engine\patches` in order, and builds the engine.
+
+The exe ends up in `launcher\src-tauri\target\release\leila.exe`.
 
 ## Credits
 
 Leila is made by tshado.
 
 - **miz** ([mizzied](https://github.com/mizzied)): lots of the texture fixes.
-- Built on the V engine and the D engine.
-- Third-party code in the engine keeps its licences: see `engine/THIRD-PARTY-NOTICES.txt`.
+- Based on L and every fork of it, all in one, with our own patches on top, found in the [patches folder](engine/patches).
 - DLSS frame generation on RTX 30: [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) by dashdogy, brought into Leila by nexpid.
 - Downloaded or bundled, each under its own licence: NVIDIA DLSS (Streamline), AMD FidelityFX, Microsoft's Direct3D 12 Agility SDK and MFG Unlocker.
 
