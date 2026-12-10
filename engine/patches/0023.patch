@@ -1,0 +1,387 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 18:10:09 +0000
+Subject: [PATCH] Pipelines: faster hold on hard drives
+
+---
+ crates/leila-gpu/src/pipeline.rs          |   1 +
+ crates/leila-gpu/src/pipeline/blobs.rs    |  55 +++++++-
+ crates/leila-gpu/src/pipeline/make.rs     |  20 +--
+ crates/leila-gpu/src/pipeline/readpack.rs | 157 ++++++++++++++++++++++
+ crates/leila-gpu/src/shader_cache.rs      |  11 +-
+ 5 files changed, 232 insertions(+), 12 deletions(-)
+ create mode 100644 crates/leila-gpu/src/pipeline/readpack.rs
+
+diff --git a/crates/leila-gpu/src/pipeline.rs b/crates/leila-gpu/src/pipeline.rs
+index bb5e273..56fd93f 100644
+--- a/crates/leila-gpu/src/pipeline.rs
++++ b/crates/leila-gpu/src/pipeline.rs
+@@ -971,6 +971,7 @@ pub(crate) mod host;
+ mod known;
+ mod make;
+ mod manifest;
++pub(crate) mod readpack;
+ pub(crate) mod samplers;
+ 
+ /// Has the blobs' writer append to the lists of the title's creations
+diff --git a/crates/leila-gpu/src/pipeline/blobs.rs b/crates/leila-gpu/src/pipeline/blobs.rs
+index cee3c71..c6ac526 100644
+--- a/crates/leila-gpu/src/pipeline/blobs.rs
++++ b/crates/leila-gpu/src/pipeline/blobs.rs
+@@ -105,6 +105,7 @@ struct Store {
+     /// depends on `LEILA_PIPELINE_BLOBS_MEMORY_MB` in the environment.
+     retained_cap: u64,
+     held: Arc<AtomicU64>,
++    listed: OnceLock<Mutex<std::collections::HashSet<String>>>,
+ }
+ 
+ /// The blobs retained in process with no folder for them ([`retain`]):
+@@ -173,7 +174,14 @@ impl Store {
+             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
+             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
+         };
+-        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap, held: Arc::default() }
++        Self {
++            entries,
++            pending: Arc::default(),
++            retained: Mutex::default(),
++            retained_cap,
++            held: Arc::default(),
++            listed: OnceLock::new(),
++        }
+     }
+ 
+     fn on_disk(&self, name: &str) -> bool {
+@@ -181,9 +189,19 @@ impl Store {
+             return true;
+         }
+         self.entries.as_ref().is_some_and(|dir| {
+-            std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
++            self.listed
++                .get_or_init(|| Mutex::new(list_whole(dir)))
++                .lock()
++                .unwrap_or_else(|e| e.into_inner())
++                .contains(name)
+         })
+     }
++
++    fn note_written(&self, name: &str) {
++        if let Some(listed) = self.listed.get() {
++            listed.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned());
++        }
++    }
+ }
+ 
+ fn store() -> Option<&'static Store> {
+@@ -437,6 +455,27 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
+ 
+ /// The entry's file for the pipeline named `name` ([`name`], 32 hex
+ /// digits).
++fn list_whole(dir: &Path) -> std::collections::HashSet<String> {
++    let began = Instant::now();
++    let mut names = std::collections::HashSet::new();
++    for shard in std::fs::read_dir(dir).into_iter().flatten().flatten() {
++        let Ok(kind) = shard.file_type() else { continue };
++        if !kind.is_dir() {
++            continue;
++        }
++        let prefix = shard.file_name().to_string_lossy().into_owned();
++        for entry in std::fs::read_dir(shard.path()).into_iter().flatten().flatten() {
++            let whole = entry.metadata().is_ok_and(|m| m.is_file() && m.len() > HEADER as u64);
++            let rest = entry.file_name().to_string_lossy().into_owned();
++            if whole && !rest.ends_with(".tmp") {
++                names.insert(format!("{prefix}{rest}"));
++            }
++        }
++    }
++    tracing::info!(entries = names.len(), ms = began.elapsed().as_millis() as u64, "pipeline blobs: the folder listed");
++    names
++}
++
+ fn path_of(dir: &Path, name: &str) -> PathBuf {
+     let split = name.len().min(2);
+     dir.join(&name[..split]).join(&name[split..])
+@@ -553,7 +592,11 @@ fn read(store: &Store, name: &str) -> Found {
+     let Some(dir) = &store.entries else { return Found::Absent };
+     let _zone = leila_tracy::zone!("pipeline blob: read");
+     let began = Instant::now();
+-    let bytes = std::fs::read(path_of(dir, name));
++    let path = path_of(dir, name);
++    let bytes = match super::readpack::get(&path) {
++        Some(packed) => Ok(packed.to_vec()),
++        None => std::fs::read(&path).inspect(|bytes| super::readpack::note(&path, bytes)),
++    };
+     let found = match bytes {
+         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
+         Err(_) => Found::Damaged,
+@@ -960,6 +1003,7 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
+     if !replace && path.is_file() {
+         return;
+     }
++    super::readpack::forget(&path);
+     let began = Instant::now();
+     let tmp = temp_beside(&path);
+     let written = {
+@@ -980,6 +1024,11 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
+     COUNTS.write.add(began.elapsed());
+     match written {
+         Ok(()) => {
++            if let Some(store) = store()
++                && store.entries.as_deref() == Some(dir)
++            {
++                store.note_written(name);
++            }
+             COUNTS.written.fetch_add(1, Relaxed);
+             COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
+         }
+diff --git a/crates/leila-gpu/src/pipeline/make.rs b/crates/leila-gpu/src/pipeline/make.rs
+index 67517e4..176f590 100644
+--- a/crates/leila-gpu/src/pipeline/make.rs
++++ b/crates/leila-gpu/src/pipeline/make.rs
+@@ -1472,6 +1472,9 @@ fn listed() {
+     HOLD.store(true, Ordering::Relaxed);
+     let spawned = std::thread::Builder::new().name("leila-pipelines-listed".into()).spawn(|| {
+         let began = Instant::now();
++        if let Some(dir) = super::blobs::dir() {
++            super::readpack::load(dir);
++        }
+         // Before any listed pipeline is queued: those it names are then
+         // passed over undescribed (`Pending::make`).
+         super::manifest::load();
+@@ -1685,6 +1688,7 @@ fn progress() {
+                 let since = *empty_since.get_or_insert_with(Instant::now);
+                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                     note_hold_ended();
++                    super::readpack::finish();
+                     HOLD.store(false, Ordering::Relaxed);
+                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
+                     // The `_s` times are thread-seconds summed over every
+@@ -2081,11 +2085,9 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
+ }
+ 
+ /// How many workers make pipelines while the title is held at its menu
+-/// ([`holding_input`]): one for each logical processor, up to 24 and to what
+-/// the memory lets ([`memory_cap`]). The title draws its menu and nothing
+-/// else then, and the workers stay below its threads' priority.
+ fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
+-    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
++    let by_memory = ram_gib.map_or(8, |gb| (gb.saturating_sub(6) * 2) as usize);
++    logical.clamp(2, 24).min(by_memory).max(default_workers_for(logical, ram_gib))
+ }
+ 
+ /// Whether worker `index` leaves: one of those only the hold has
+@@ -2570,6 +2572,7 @@ fn preload_done(made: u64) {
+     while !flushed(super::blobs::queued_writes(), began.elapsed(), limit) {
+         std::thread::sleep(Duration::from_millis(100));
+     }
++    super::readpack::wait();
+     let not_written = super::blobs::queued_writes();
+     tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
+     std::process::exit(0);
+@@ -2943,10 +2946,11 @@ mod tests {
+     #[test]
+     fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leave_after() {
+         assert_eq!(hold_workers_for(12, Some(31)), 12);
+-        assert_eq!(hold_workers_for(12, Some(15)), 4);
+-        assert_eq!(hold_workers_for(12, Some(23)), 6);
+-        assert_eq!(hold_workers_for(16, Some(31)), 12);
+-        assert_eq!(hold_workers_for(32, Some(63)), 16);
++        assert_eq!(hold_workers_for(12, Some(15)), 12);
++        assert_eq!(hold_workers_for(16, Some(15)), 16);
++        assert_eq!(hold_workers_for(16, Some(7)), 4);
++        assert_eq!(hold_workers_for(16, Some(31)), 16);
++        assert_eq!(hold_workers_for(32, Some(63)), 24);
+         assert_eq!(hold_workers_for(64, Some(255)), 24);
+         assert_eq!(hold_workers_for(1, None), 2);
+         for (logical, ram) in [(1, None), (4, Some(7)), (12, Some(31)), (32, Some(127)), (128, Some(15))] {
+diff --git a/crates/leila-gpu/src/pipeline/readpack.rs b/crates/leila-gpu/src/pipeline/readpack.rs
+new file mode 100644
+index 0000000..2c518c1
+--- /dev/null
++++ b/crates/leila-gpu/src/pipeline/readpack.rs
+@@ -0,0 +1,157 @@
++
++use std::collections::HashMap;
++use std::path::{Path, PathBuf};
++use std::sync::{Arc, Mutex};
++use std::time::Instant;
++
++const FILE: &str = "hold-pack-v1.bin";
++const MAGIC: &[u8; 8] = b"LEILAPK1";
++const MAX_BYTES: usize = 768 << 20;
++
++struct State {
++    path: PathBuf,
++    served: HashMap<PathBuf, Arc<[u8]>>,
++    kept: HashMap<PathBuf, Arc<[u8]>>,
++    kept_bytes: usize,
++    answered: u64,
++}
++
++static STATE: Mutex<Option<State>> = Mutex::new(None);
++static WRITING: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
++
++fn state() -> std::sync::MutexGuard<'static, Option<State>> {
++    STATE.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++pub(crate) fn load(dir: &Path) {
++    let path = dir.join(FILE);
++    let began = Instant::now();
++    let served = std::fs::read(&path).ok().and_then(|bytes| decode(&bytes)).unwrap_or_default();
++    let mb = served.values().map(|b| b.len()).sum::<usize>() as f64 / 1e6;
++    tracing::info!(
++        entries = served.len(),
++        mb = format_args!("{mb:.0}"),
++        ms = began.elapsed().as_millis() as u64,
++        "pipelines: the files the last hold read, read in one go"
++    );
++    *state() = Some(State { path, served, kept: HashMap::new(), kept_bytes: 0, answered: 0 });
++}
++
++pub(crate) fn get(path: &Path) -> Option<Arc<[u8]>> {
++    let mut guard = state();
++    let s = guard.as_mut()?;
++    let bytes = s.served.get(path)?.clone();
++    s.answered += 1;
++    keep(s, path, bytes.clone());
++    Some(bytes)
++}
++
++pub(crate) fn note(path: &Path, bytes: &[u8]) {
++    if let Some(s) = state().as_mut()
++        && !s.kept.contains_key(path)
++    {
++        keep(s, path, Arc::from(bytes));
++    }
++}
++
++fn keep(s: &mut State, path: &Path, bytes: Arc<[u8]>) {
++    if s.kept_bytes + bytes.len() <= MAX_BYTES && !s.kept.contains_key(path) {
++        s.kept_bytes += bytes.len();
++        s.kept.insert(path.to_path_buf(), bytes);
++    }
++}
++
++pub(crate) fn forget(path: &Path) {
++    if let Some(s) = state().as_mut() {
++        s.served.remove(path);
++        if let Some(b) = s.kept.remove(path) {
++            s.kept_bytes -= b.len();
++        }
++    }
++}
++
++pub(crate) fn finish() {
++    let Some(s) = state().take() else { return };
++    let (answered, kept) = (s.answered, s.kept.len());
++    let spawned = std::thread::Builder::new().name("leila-hold-pack".into()).spawn(move || {
++        let began = Instant::now();
++        let bytes = encode(&s.kept);
++        let tmp = s.path.with_extension(format!("{}.tmp", std::process::id()));
++        let written = std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &s.path));
++        match written {
++            Ok(()) => tracing::info!(
++                answered_from_it = answered,
++                kept,
++                mb = format_args!("{:.0}", bytes.len() as f64 / 1e6),
++                ms = began.elapsed().as_millis() as u64,
++                "pipelines: the files this hold read, kept in one file for the next start"
++            ),
++            Err(e) => {
++                let _ = std::fs::remove_file(&tmp);
++                tracing::warn!(error = %e, "pipelines: the files this hold read are not kept in one file");
++            }
++        }
++    });
++    match spawned {
++        Ok(handle) => *WRITING.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle),
++        Err(e) => tracing::warn!(error = %e, "pipelines: no thread to keep the hold's files"),
++    }
++}
++
++pub(crate) fn wait() {
++    if let Some(handle) = WRITING.lock().unwrap_or_else(|e| e.into_inner()).take() {
++        let _ = handle.join();
++    }
++}
++
++fn encode(kept: &HashMap<PathBuf, Arc<[u8]>>) -> Vec<u8> {
++    let mut entries: Vec<_> = kept.iter().collect();
++    entries.sort_by(|a, b| a.0.cmp(b.0));
++    let size = entries.iter().map(|(p, b)| 8 + p.as_os_str().len() + b.len()).sum::<usize>();
++    let mut out = Vec::with_capacity(MAGIC.len() + 4 + size);
++    out.extend_from_slice(MAGIC);
++    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
++    for (path, bytes) in entries {
++        let name = path.as_os_str().as_encoded_bytes();
++        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
++        out.extend_from_slice(name);
++        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
++        out.extend_from_slice(bytes);
++    }
++    out
++}
++
++fn decode(bytes: &[u8]) -> Option<HashMap<PathBuf, Arc<[u8]>>> {
++    let mut at = bytes.strip_prefix(MAGIC.as_slice())?;
++    let mut take = |n: usize| -> Option<&[u8]> {
++        let (head, rest) = at.split_at_checked(n)?;
++        at = rest;
++        Some(head)
++    };
++    let count = u32::from_le_bytes(take(4)?.try_into().ok()?);
++    let mut map = HashMap::with_capacity(count as usize);
++    for _ in 0..count {
++        let len = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
++        let name = std::str::from_utf8(take(len)?).ok()?;
++        let len = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
++        let data = take(len)?;
++        map.insert(PathBuf::from(name), Arc::from(data));
++    }
++    Some(map)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_pack_reads_back_what_it_kept_and_a_torn_one_reads_as_none() {
++        let mut kept = HashMap::new();
++        kept.insert(PathBuf::from("C:/c/pipelines/blobs-x/ab/cdef"), Arc::from(&b"blob bytes"[..]));
++        kept.insert(PathBuf::from("C:/c/shaders/01/2345"), Arc::from(&b"VSH1 shader"[..]));
++        let bytes = encode(&kept);
++        assert_eq!(decode(&bytes), Some(kept));
++        assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
++        assert_eq!(decode(b"other"), None);
++    }
++}
+diff --git a/crates/leila-gpu/src/shader_cache.rs b/crates/leila-gpu/src/shader_cache.rs
+index 2f585f6..23712cd 100644
+--- a/crates/leila-gpu/src/shader_cache.rs
++++ b/crates/leila-gpu/src/shader_cache.rs
+@@ -182,13 +182,22 @@ fn cached(
+         translate,
+         ran: AtomicBool::new(false),
+     };
++    let packed_at = cache.path_for(&leila_pipeline::CacheKey::new(&converter, &input));
++    if let Some(shader) = crate::pipeline::readpack::get(&packed_at).and_then(|b| decode(&b)) {
++        HITS.fetch_add(1, Ordering::Relaxed);
++        return Ok(shader);
++    }
+     for _ in 0..2 {
+         let path = cache
+             .get_or_convert(&converter, &input)
+             .map_err(|e| format!("{e:#}"))?;
+         let read = {
+             let _zone = leila_tracy::zone!("shader cache: read");
+-            std::fs::read(&path).ok().and_then(|b| decode(&b))
++            std::fs::read(&path).ok().and_then(|b| {
++                let shader = decode(&b)?;
++                crate::pipeline::readpack::note(&path, &b);
++                Some(shader)
++            })
+         };
+         if let Some(shader) = read {
+             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {

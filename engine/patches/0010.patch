@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 13:52:48 +0000
+Subject: [PATCH] Pipelines: the shader table is read under a shared lock and a
+ new contai
+
+---
+ crates/leila-gpu/src/pipeline.rs | 62 +++++++++++++++++++++++---------
+ 1 file changed, 45 insertions(+), 17 deletions(-)
+
+diff --git a/crates/leila-gpu/src/pipeline.rs b/crates/leila-gpu/src/pipeline.rs
+index 815e239..bb5e273 100644
+--- a/crates/leila-gpu/src/pipeline.rs
++++ b/crates/leila-gpu/src/pipeline.rs
+@@ -18,7 +18,7 @@
+ 
+ use std::collections::HashMap;
+ use std::mem::offset_of;
+-use std::sync::{Arc, Mutex, OnceLock};
++use std::sync::{Arc, OnceLock, RwLock};
+ 
+ use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
+ use crate::resource::PAGEABLE_IIDS;
+@@ -73,7 +73,7 @@ impl std::fmt::Debug for Shader {
+ }
+ 
+ /// Every container seen, by full content hash.
+-static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
++static SHADERS: RwLock<Option<HashMap<[u8; 32], Arc<Shader>>>> = RwLock::new(None);
+ 
+ /// For the memory lines: containers kept and their bytes, translations
+ /// kept and the bytes of their host code. None of them is ever let go.
+@@ -99,24 +99,32 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
+ 
+ /// `full` was computed from these bytes, not from a pipeline's short recorded name.
+ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
+-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+-    shaders
+-        .get_or_insert_with(HashMap::new)
+-        .entry(*full.as_bytes())
+-        .or_insert_with(|| {
++    let key = *full.as_bytes();
++    if let Some(found) = SHADERS
++        .read()
++        .unwrap_or_else(|e| e.into_inner())
++        .as_ref()
++        .and_then(|shaders| shaders.get(&key))
++    {
++        return found.clone();
++    }
++    let made = Arc::new(Shader {
++        stage,
++        hash: full.to_hex()[..16].to_owned(),
++        container: bytes.to_vec(),
++        translated: OnceLock::new(),
++        quad: OnceLock::new(),
++    });
++    let mut shaders = SHADERS.write().unwrap_or_else(|e| e.into_inner());
++    match shaders.get_or_insert_with(HashMap::new).entry(key) {
++        std::collections::hash_map::Entry::Occupied(known) => known.get().clone(),
++        std::collections::hash_map::Entry::Vacant(slot) => {
+             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+-            Arc::new(Shader {
+-                stage,
+-                hash: full.to_hex()[..16].to_owned(),
+-                container: bytes.to_vec(),
+-                translated: OnceLock::new(),
+-                quad: OnceLock::new(),
+-            })
+-        })
+-        .clone()
++            slot.insert(made).clone()
++        }
++    }
+ }
+-
+ /// A translated shader and the console resources its code reads.
+ pub(crate) struct Translated {
+     pub(crate) host: leila_shader::emit::HostShader,
+@@ -1136,3 +1144,23 @@ mod stream_tests {
+         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+     }
+ }
++
++#[cfg(test)]
++mod shader_table_tests {
++    use super::shader_hashed;
++    use std::sync::Arc;
++
++    #[test]
++    fn one_container_is_one_shader_across_threads() {
++        let bytes: Vec<u8> = b"shader table test container".iter().copied().cycle().take(4096).collect();
++        let full = blake3::hash(&bytes);
++        let made: Vec<Arc<super::Shader>> = std::thread::scope(|s| {
++            let threads: Vec<_> = (0..8).map(|_| s.spawn(|| shader_hashed("pixel", &bytes, full))).collect();
++            threads.into_iter().map(|t| t.join().unwrap()).collect()
++        });
++        assert!(made.iter().all(|m| Arc::ptr_eq(m, &made[0])));
++        assert_eq!(made[0].container, bytes);
++        assert_eq!(made[0].hash, full.to_hex()[..16]);
++        assert!(Arc::ptr_eq(&made[0], &shader_hashed("pixel", &bytes, full)));
++    }
++}

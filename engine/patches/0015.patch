@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 13:54:13 +0000
+Subject: [PATCH] Pipelines: a made pipeline wakes only the threads waiting on
+ its shard
+
+---
+ crates/leila-gpu/src/pipeline/make.rs | 81 +++++++++++++++++++++------
+ 1 file changed, 63 insertions(+), 18 deletions(-)
+
+diff --git a/crates/leila-gpu/src/pipeline/make.rs b/crates/leila-gpu/src/pipeline/make.rs
+index 9a5d1d2..224ee6e 100644
+--- a/crates/leila-gpu/src/pipeline/make.rs
++++ b/crates/leila-gpu/src/pipeline/make.rs
+@@ -149,9 +149,7 @@ impl Pending {
+         if let Some(why) = left_out(&self.shaders) {
+             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
+             let _ = self.made.set(None);
+-            let (lock, done) = &DONE;
+-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+-            done.notify_all();
++            self.announce();
+             return;
+         }
+         let host = || match &self.base {
+@@ -243,9 +241,7 @@ impl Pending {
+             super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
+         }
+         let Some(made) = warmed else {
+-            let (lock, done) = &DONE;
+-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+-            done.notify_all();
++            self.announce();
+             return;
+         };
+         if made.is_none() || !self.release_if_unasked(keep_resident) {
+@@ -262,11 +258,7 @@ impl Pending {
+             RELEASED.fetch_add(1, Ordering::Relaxed);
+             drop(made);
+         }
+-        {
+-            let (lock, done) = &DONE;
+-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+-            done.notify_all();
+-        }
++        self.announce();
+         #[cfg(feature = "diagnostics")]
+         if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
+             tracing::debug!(
+@@ -279,6 +271,12 @@ impl Pending {
+         }
+     }
+ 
++    fn announce(&self) {
++        let shard = done_of(self);
++        let _held = shard.lock.lock().unwrap_or_else(|e| e.into_inner());
++        shard.done.notify_all();
++    }
++
+     /// Leaves a disk-warmed pipeline available to be queued by its first
+     /// draw. An ask racing the warmup observes this change under QUEUE.
+     pub(super) fn release_if_unasked(&self, keep_resident: bool) -> bool {
+@@ -621,7 +619,20 @@ static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
+ static RELEASED: AtomicU64 = AtomicU64::new(0);
+ 
+ /// Signalled whenever a worker has made a pipeline.
+-static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
++static DONE: [Shard; SHARDS] = [const { Shard { lock: Mutex::new(()), done: Condvar::new() } }; SHARDS];
++
++#[repr(align(64))]
++struct Shard {
++    lock: Mutex<()>,
++    done: Condvar,
++}
++
++const SHARDS: usize = 64;
++
++fn done_of(p: &Pending) -> &'static Shard {
++    let hashed = (std::ptr::from_ref(p) as usize as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
++    &DONE[(hashed >> (64 - SHARDS.trailing_zeros())) as usize]
++}
+ 
+ /// Waiting allowed per title frame, over all threads.
+ const WAIT_BUDGET: Duration = Duration::from_millis(500);
+@@ -896,11 +907,11 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
+         // its maker under the same lock): it runs below normal, this thread
+         // does not, so it is raised for as long as it makes it.
+         boost_maker(p);
+-        let (lock, done) = &DONE;
+-        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
++        let shard = done_of(p);
++        let mut held = shard.lock.lock().unwrap_or_else(|e| e.into_inner());
+         let mut said = Duration::from_secs(60);
+         while p.made.get().is_none() {
+-            held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
++            held = shard.done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+             if started.elapsed() >= said {
+                 said *= 2;
+                 tracing::warn!(
+@@ -1265,10 +1276,10 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
+ /// ([`boost_on_pop`]).
+ fn until_made(p: &Pending, left: Duration) {
+     let started = Instant::now();
+-    let (lock, done) = &DONE;
++    let shard = done_of(p);
+     loop {
+         boost_maker(p);
+-        let held = lock.lock().unwrap_or_else(|e| e.into_inner());
++        let held = shard.lock.lock().unwrap_or_else(|e| e.into_inner());
+         if p.made.get().is_some() {
+             break;
+         }
+@@ -1276,7 +1287,7 @@ fn until_made(p: &Pending, left: Duration) {
+         if rest.is_zero() {
+             break;
+         }
+-        let _ = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner());
++        let _ = shard.done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner());
+     }
+ }
+ 
+@@ -2660,6 +2671,40 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn a_made_pipeline_wakes_its_waiter_and_never_loses_the_wake() {
++        for round in 0..200u32 {
++            let p = Arc::new(Pending::new(Vec::new(), None));
++            let waiter = {
++                let p = p.clone();
++                std::thread::spawn(move || {
++                    let began = Instant::now();
++                    until_made(&p, Duration::from_secs(10));
++                    (p.made.get().is_some(), began.elapsed())
++                })
++            };
++            if round % 2 == 0 {
++                std::thread::yield_now();
++            }
++            let _ = p.made.set(None);
++            p.announce();
++            let (made, took) = waiter.join().unwrap();
++            assert!(made);
++            assert!(took < Duration::from_secs(5), "round {round} woke after {took:?}");
++        }
++    }
++
++    #[test]
++    fn an_ask_skips_the_lock_only_where_it_cannot_change_anything() {
++        assert!(skips_lock(REQUESTED, REQUESTED));
++        assert!(!skips_lock(QUEUED, REQUESTED));
++        assert!(!skips_lock(MAKING, REQUESTED));
++        assert!(!skips_lock(NOT_QUEUED, REQUESTED));
++        assert!(skips_lock(QUEUED, QUEUED));
++        assert!(skips_lock(MAKING, QUEUED));
++        assert!(!skips_lock(NOT_QUEUED, QUEUED));
++    }
++
+     #[test]
+     fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {
+         assert!(world_load_may_mark(0, false));

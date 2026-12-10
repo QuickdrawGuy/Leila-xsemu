@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 13:52:45 +0000
+Subject: [PATCH] a preload with nothing made for 5 minutes leaves the rest to
+ the game
+
+---
+ crates/leila-gpu/src/pipeline/make.rs | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/crates/leila-gpu/src/pipeline/make.rs b/crates/leila-gpu/src/pipeline/make.rs
+index a12baad..990b583 100644
+--- a/crates/leila-gpu/src/pipeline/make.rs
++++ b/crates/leila-gpu/src/pipeline/make.rs
+@@ -2596,6 +2596,8 @@ pub(crate) fn preload_list(each: &mut dyn FnMut(u64, u64)) -> Option<(usize, u64
+         None => {}
+     }
+     LISTED_QUEUED.store(true, Ordering::Relaxed);
++    let stall = Duration::from_secs(PRELOAD_STALL_S);
++    let mut last = (u64::MAX, Instant::now());
+     let made = loop {
+         let waiting = WAITING.load(Ordering::Relaxed);
+         let made = FINISHED.load(Ordering::Relaxed).saturating_sub(from);
+@@ -2603,6 +2605,12 @@ pub(crate) fn preload_list(each: &mut dyn FnMut(u64, u64)) -> Option<(usize, u64
+         if waiting == 0 {
+             break made;
+         }
++        if made != last.0 {
++            last = (made, Instant::now());
++        } else if last.1.elapsed() >= stall {
++            tracing::warn!(made, waiting, "preload: nothing made for {PRELOAD_STALL_S} s, leaving the rest to the game");
++            break made;
++        }
+         std::thread::sleep(Duration::from_millis(500));
+     };
+     HOLD.store(false, Ordering::Relaxed);
+@@ -2631,6 +2639,8 @@ fn flush_limit_s(value: Option<&str>) -> u64 {
+     value.and_then(|s| s.trim().parse().ok()).unwrap_or(PRELOAD_FLUSH_S)
+ }
+ 
++const PRELOAD_STALL_S: u64 = 300;
++
+ /// Whether a preload run leaves: the blob writer has none queued (and had
+ /// a moment to be handed the last), or `limit` has passed. With a fixed
+ /// wait of 10 s a run of 12 workers left 5,722 of 74,632 blobs unwritten.

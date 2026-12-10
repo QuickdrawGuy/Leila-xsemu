@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 14:10:22 +0000
+Subject: [PATCH] Pipelines: at most 8 workers by default on AMD cards
+
+---
+ crates/leila-gpu/src/pipeline/make.rs | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/crates/leila-gpu/src/pipeline/make.rs b/crates/leila-gpu/src/pipeline/make.rs
+index 224ee6e..5a0666a 100644
+--- a/crates/leila-gpu/src/pipeline/make.rs
++++ b/crates/leila-gpu/src/pipeline/make.rs
+@@ -2044,12 +2044,21 @@ fn worker_count() -> (usize, usize) {
+     };
+     let (workers, while_held) = match asked {
+         Some(n) => (n, n),
+-        None => (default, hold_workers_for(logical, ram_gib)),
++        None => amd_capped(
++            (default, hold_workers_for(logical, ram_gib)),
++            crate::host::host_if_initialized().is_some_and(|h| h.is_amd()),
++        ),
+     };
+     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
+     (workers, while_held)
+ }
+ 
++const AMD_WORKERS: usize = 8;
++
++fn amd_capped((workers, while_held): (usize, usize), amd: bool) -> (usize, usize) {
++    if amd { (workers.min(AMD_WORKERS), while_held.min(AMD_WORKERS)) } else { (workers, while_held) }
++}
++
+ /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
+ fn total_ram_gib() -> Option<u64> {
+     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+@@ -2694,6 +2703,13 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn an_amd_card_makes_at_most_eight_at_once() {
++        assert_eq!(amd_capped((18, 24), true), (8, 8));
++        assert_eq!(amd_capped((4, 4), true), (4, 4));
++        assert_eq!(amd_capped((18, 24), false), (18, 24));
++    }
++
+     #[test]
+     fn an_ask_skips_the_lock_only_where_it_cannot_change_anything() {
+         assert!(skips_lock(REQUESTED, REQUESTED));

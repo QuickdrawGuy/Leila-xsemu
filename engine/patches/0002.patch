@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 13:52:10 +0000
+Subject: [PATCH] Window title and icon
+
+---
+ crates/leila-gpu/src/host.rs | 33 +++++++++++++++++++++++++++++----
+ 1 file changed, 29 insertions(+), 4 deletions(-)
+
+diff --git a/crates/leila-gpu/src/host.rs b/crates/leila-gpu/src/host.rs
+index 3b83993..2eb22a3 100644
+--- a/crates/leila-gpu/src/host.rs
++++ b/crates/leila-gpu/src/host.rs
+@@ -15201,9 +15201,12 @@ impl Meter {
+             buffer.truncate(n.max(0) as usize);
+             self.caption = Some(buffer);
+         }
+-        let Some(caption) = &self.caption else { return };
+-        let text = format!(" | LeilaCity {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
+-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
++        if self.caption.is_none() {
++            return;
++        }
++        let _ = draws;
++        let text = format!("Leila | {fps:.0} fps {ms:.1} ms");
++        let mut text: Vec<u16> = text.encode_utf16().collect();
+         text.push(0);
+         // Setting the text waits for the window's thread (a title thread,
+         // which may not pump for a while), so a thread of ours does it and
+@@ -15220,6 +15223,15 @@ impl Meter {
+                         match next {
+                             // SAFETY: a window handle and a NUL-terminated text.
+                             Some((hwnd, text)) => unsafe {
++                                static ICONED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++                                if ICONED.swap(hwnd, Ordering::Relaxed) != hwnd {
++                                    for (kind, size) in [(ICON_BIG, 32), (ICON_SMALL, 16)] {
++                                        let icon = own_icon(size);
++                                        if !icon.is_invalid() {
++                                            SendMessageW(HWND(hwnd as *mut _), WM_SETICON, Some(WPARAM(kind as usize)), Some(LPARAM(icon.0 as isize)));
++                                        }
++                                    }
++                                }
+                                 let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()));
+                             },
+                             None => std::thread::sleep(std::time::Duration::from_millis(100)),
+@@ -18941,6 +18953,17 @@ mod presenter_window_proc_tests {
+     }
+ }
+ 
++fn own_icon(size: i32) -> HICON {
++    use std::os::windows::ffi::OsStrExt;
++    let Some(path) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("leila.ico"))).filter(|p| p.is_file()) else {
++        return HICON::default();
++    };
++    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
++    unsafe { LoadImageW(None, PCWSTR(wide.as_ptr()), IMAGE_ICON, size, size, LR_LOADFROMFILE) }
++        .map(|h| HICON(h.0))
++        .unwrap_or_default()
++}
++
+ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
+     const CLASS: PCWSTR = w!("leila");
+     // SAFETY: registers our class once and creates a window of it.
+@@ -18952,6 +18975,8 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
+             hInstance: instance.into(),
+             lpszClassName: CLASS,
+             hCursor: LoadCursorW(None, IDC_ARROW)?,
++            hIcon: own_icon(32),
++            hIconSm: own_icon(16),
+             ..Default::default()
+         };
+         RegisterClassExW(&class);
+@@ -18965,7 +18990,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
+         CreateWindowExW(
+             WINDOW_EX_STYLE(0),
+             CLASS,
+-            w!("leila"),
++            w!("Leila"),
+             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+             CW_USEDEFAULT,
+             CW_USEDEFAULT,

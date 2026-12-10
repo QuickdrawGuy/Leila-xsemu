@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 13:53:30 +0000
+Subject: [PATCH] Pipelines: an ask already requested skips the queue lock; a
+ push wakes a worker only if one waits
+
+---
+ crates/leila-gpu/src/pipeline/make.rs | 16 ++++++++++++----
+ 1 file changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/crates/leila-gpu/src/pipeline/make.rs b/crates/leila-gpu/src/pipeline/make.rs
+index 990b583..9a5d1d2 100644
+--- a/crates/leila-gpu/src/pipeline/make.rs
++++ b/crates/leila-gpu/src/pipeline/make.rs
+@@ -1859,6 +1859,7 @@ struct Queue {
+     /// Of those, the ones the first pipeline is still being made with, and
+     /// by which worker: until that worker pops again ([`Queue::done`]).
+     compiling: Vec<(usize, usize)>,
++    idle: usize,
+ }
+ 
+ impl Queue {
+@@ -1869,6 +1870,7 @@ impl Queue {
+             requested: VecDeque::new(),
+             started: BTreeSet::new(),
+             compiling: Vec::new(),
++            idle: 0,
+         }
+     }
+ 
+@@ -1958,9 +1960,7 @@ static AVAILABLE: Condvar = Condvar::new();
+ /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
+ /// changes and worker claims happen under the same lock.
+ fn start(p: &Arc<Pending>, priority: u8) {
+-    // An ask looks under the lock ([`Queue::push`]): a worker may be about
+-    // to release the pipeline it is making ([`Pending::make`]).
+-    if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
++    if skips_lock(p.queue_state.load(Ordering::Relaxed), priority) {
+         return;
+     }
+     if !workers() {
+@@ -1976,17 +1976,25 @@ fn start(p: &Arc<Pending>, priority: u8) {
+             PEAK.fetch_max(waiting, Ordering::Relaxed);
+             HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
+         }
+-        AVAILABLE.notify_one();
++        if queue.idle > 0 {
++            AVAILABLE.notify_one();
++        }
+     }
+ }
+ 
++fn skips_lock(state: u8, priority: u8) -> bool {
++    if priority == REQUESTED { state == REQUESTED } else { state >= priority }
++}
++
+ fn next(worker: usize) -> Arc<Pending> {
+     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+     loop {
+         if let Some(p) = queue.pop(worker) {
+             return p;
+         }
++        queue.idle += 1;
+         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
++        queue.idle -= 1;
+     }
+ }
+ 

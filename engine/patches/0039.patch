@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 16:10:16 +0000
+Subject: [PATCH] Restart waits for the last game to close
+
+---
+ crates/leila-hle/src/modules/lifecycle.rs | 26 +++++++++++++----------
+ crates/leila-hle/src/settings/extra.rs    |  1 +
+ 2 files changed, 16 insertions(+), 11 deletions(-)
+
+diff --git a/crates/leila-hle/src/modules/lifecycle.rs b/crates/leila-hle/src/modules/lifecycle.rs
+index 971c6ef..225c752 100644
+--- a/crates/leila-hle/src/modules/lifecycle.rs
++++ b/crates/leila-hle/src/modules/lifecycle.rs
+@@ -454,6 +454,19 @@ const RELAUNCHED_FROM: &str = "LEILA_RELAUNCHED_FROM";
+ /// Starts `leila` again with `args` (after the title has suspended); the
+ /// new process waits until this one has ended.
+ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
++    let spawned = std::env::current_exe().and_then(|exe| {
++        let mut command = std::process::Command::new(exe);
++        command.args(&args);
++        wait_for_us(&mut command);
++        command.spawn()
++    });
++    match spawned {
++        Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunch: started"),
++        Err(e) => tracing::warn!(%e, "relaunch: failed, the title just ends"),
++    }
++}
++
++pub(crate) fn wait_for_us(command: &mut std::process::Command) {
+     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+     let mut me: HANDLE = std::ptr::null_mut();
+     // SAFETY: an inheritable duplicate of our own process handle.
+@@ -468,17 +481,8 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
+             DUPLICATE_SAME_ACCESS,
+         )
+     } != 0;
+-    let spawned = std::env::current_exe().and_then(|exe| {
+-        let mut command = std::process::Command::new(exe);
+-        command.args(&args);
+-        if duplicated {
+-            command.env(RELAUNCHED_FROM, (me as usize).to_string());
+-        }
+-        command.spawn()
+-    });
+-    match spawned {
+-        Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunch: started"),
+-        Err(e) => tracing::warn!(%e, "relaunch: failed, the title just ends"),
++    if duplicated {
++        command.env(RELAUNCHED_FROM, (me as usize).to_string());
+     }
+ }
+ 
+diff --git a/crates/leila-hle/src/settings/extra.rs b/crates/leila-hle/src/settings/extra.rs
+index 3f868d4..df18b08 100644
+--- a/crates/leila-hle/src/settings/extra.rs
++++ b/crates/leila-hle/src/settings/extra.rs
+@@ -500,6 +500,7 @@ pub(super) fn restart() -> bool {
+     for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+         cmd.env_remove(var);
+     }
++    crate::modules::lifecycle::wait_for_us(&mut cmd);
+     match cmd.spawn() {
+         Ok(_) => {
+             println!("settings       menu: restarting");

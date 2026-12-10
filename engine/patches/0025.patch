@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 18:38:57 +0000
+Subject: [PATCH] Pipelines: the warm manifest stands for its blobs while their
+ folder is there
+
+---
+ crates/leila-gpu/src/pipeline/blobs.rs | 53 ++++----------------------
+ crates/leila-gpu/src/pipeline/make.rs  |  2 +-
+ 2 files changed, 8 insertions(+), 47 deletions(-)
+
+diff --git a/crates/leila-gpu/src/pipeline/blobs.rs b/crates/leila-gpu/src/pipeline/blobs.rs
+index c6ac526..fec1430 100644
+--- a/crates/leila-gpu/src/pipeline/blobs.rs
++++ b/crates/leila-gpu/src/pipeline/blobs.rs
+@@ -105,7 +105,6 @@ struct Store {
+     /// depends on `LEILA_PIPELINE_BLOBS_MEMORY_MB` in the environment.
+     retained_cap: u64,
+     held: Arc<AtomicU64>,
+-    listed: OnceLock<Mutex<std::collections::HashSet<String>>>,
+ }
+ 
+ /// The blobs retained in process with no folder for them ([`retain`]):
+@@ -174,14 +173,7 @@ impl Store {
+             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
+             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
+         };
+-        Self {
+-            entries,
+-            pending: Arc::default(),
+-            retained: Mutex::default(),
+-            retained_cap,
+-            held: Arc::default(),
+-            listed: OnceLock::new(),
+-        }
++        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap, held: Arc::default() }
+     }
+ 
+     fn on_disk(&self, name: &str) -> bool {
+@@ -189,19 +181,9 @@ impl Store {
+             return true;
+         }
+         self.entries.as_ref().is_some_and(|dir| {
+-            self.listed
+-                .get_or_init(|| Mutex::new(list_whole(dir)))
+-                .lock()
+-                .unwrap_or_else(|e| e.into_inner())
+-                .contains(name)
++            std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+         })
+     }
+-
+-    fn note_written(&self, name: &str) {
+-        if let Some(listed) = self.listed.get() {
+-            listed.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned());
+-        }
+-    }
+ }
+ 
+ fn store() -> Option<&'static Store> {
+@@ -455,27 +437,6 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
+ 
+ /// The entry's file for the pipeline named `name` ([`name`], 32 hex
+ /// digits).
+-fn list_whole(dir: &Path) -> std::collections::HashSet<String> {
+-    let began = Instant::now();
+-    let mut names = std::collections::HashSet::new();
+-    for shard in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+-        let Ok(kind) = shard.file_type() else { continue };
+-        if !kind.is_dir() {
+-            continue;
+-        }
+-        let prefix = shard.file_name().to_string_lossy().into_owned();
+-        for entry in std::fs::read_dir(shard.path()).into_iter().flatten().flatten() {
+-            let whole = entry.metadata().is_ok_and(|m| m.is_file() && m.len() > HEADER as u64);
+-            let rest = entry.file_name().to_string_lossy().into_owned();
+-            if whole && !rest.ends_with(".tmp") {
+-                names.insert(format!("{prefix}{rest}"));
+-            }
+-        }
+-    }
+-    tracing::info!(entries = names.len(), ms = began.elapsed().as_millis() as u64, "pipeline blobs: the folder listed");
+-    names
+-}
+-
+ fn path_of(dir: &Path, name: &str) -> PathBuf {
+     let split = name.len().min(2);
+     dir.join(&name[..split]).join(&name[split..])
+@@ -520,6 +481,11 @@ pub(crate) fn entries_dir() -> Option<&'static Path> {
+ }
+ 
+ /// Whether the blob named `name` is queued for the writer or on disk
++pub(crate) fn folder_there() -> bool {
++    static THERE: OnceLock<bool> = OnceLock::new();
++    *THERE.get_or_init(|| store().and_then(|store| store.entries.as_deref()).is_some_and(Path::is_dir))
++}
++
+ /// ([`Store::on_disk`]): what [`unless_on_disk`] passes a pipeline over for.
+ pub(crate) fn on_disk(name: &str) -> bool {
+     store().is_some_and(|store| store.on_disk(name))
+@@ -1024,11 +990,6 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
+     COUNTS.write.add(began.elapsed());
+     match written {
+         Ok(()) => {
+-            if let Some(store) = store()
+-                && store.entries.as_deref() == Some(dir)
+-            {
+-                store.note_written(name);
+-            }
+             COUNTS.written.fetch_add(1, Relaxed);
+             COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
+         }
+diff --git a/crates/leila-gpu/src/pipeline/make.rs b/crates/leila-gpu/src/pipeline/make.rs
+index 176f590..3c55a8b 100644
+--- a/crates/leila-gpu/src/pipeline/make.rs
++++ b/crates/leila-gpu/src/pipeline/make.rs
+@@ -199,7 +199,7 @@ impl Pending {
+             super::manifest::mode(),
+             warming,
+             expected.is_some(),
+-            expected.as_deref().is_some_and(super::blobs::on_disk),
++            expected.is_some() && super::blobs::folder_there(),
+         );
+         let skip = decision == super::manifest::Warm::Skip;
+         let warmed = warm_or_make(

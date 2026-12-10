@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 13:52:51 +0000
+Subject: [PATCH] a window close ends the game only when asked twice within 5 s
+
+---
+ crates/leila-hle/src/modules/lifecycle.rs | 48 ++++++++++++++++++++++-
+ 1 file changed, 47 insertions(+), 1 deletion(-)
+
+diff --git a/crates/leila-hle/src/modules/lifecycle.rs b/crates/leila-hle/src/modules/lifecycle.rs
+index 4bfa090..971c6ef 100644
+--- a/crates/leila-hle/src/modules/lifecycle.rs
++++ b/crates/leila-hle/src/modules/lifecycle.rs
+@@ -91,6 +91,18 @@ fn constrain_then_suspend(constrained: &Notifications, suspend: &Notifications)
+ mod suspend_tests {
+     use super::*;
+ 
++    #[test]
++    fn a_close_ends_the_game_only_when_asked_again_within_the_wait() {
++        let start = std::time::Instant::now();
++        let mut first = None;
++        assert!(!confirm_at(&mut first, start));
++        assert!(confirm_at(&mut first, start + Duration::from_secs(2)));
++        let mut first = None;
++        assert!(!confirm_at(&mut first, start));
++        assert!(!confirm_at(&mut first, start + Duration::from_secs(6)));
++        assert!(confirm_at(&mut first, start + Duration::from_secs(7)));
++    }
++
+     #[test]
+     fn constrain_precedes_quiesce_and_can_cancel_a_later_callback() {
+         struct State { suspend: Notifications, cancel: usize, calls: Mutex<Vec<u8>> }
+@@ -309,6 +321,27 @@ fn detach_ime(hwnd: HWND) {
+     }
+ }
+ 
++const CLOSE_AGAIN: Duration = Duration::from_secs(5);
++
++fn close_confirmed(now: std::time::Instant) -> bool {
++    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    static FIRST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
++    if *OFF.get_or_init(|| std::env::var("LEILA_CLOSE_CONFIRM").is_ok_and(|v| v.trim() == "0")) {
++        return true;
++    }
++    confirm_at(&mut FIRST.lock().unwrap_or_else(|e| e.into_inner()), now)
++}
++
++fn confirm_at(first: &mut Option<std::time::Instant>, now: std::time::Instant) -> bool {
++    match *first {
++        Some(at) if now.duration_since(at) <= CLOSE_AGAIN => true,
++        _ => {
++            *first = Some(now);
++            false
++        }
++    }
++}
++
+ extern "system" fn window_proc(
+     hwnd: HWND,
+     message: u32,
+@@ -318,7 +351,20 @@ extern "system" fn window_proc(
+     // A user close (close button, Alt+F4, window or taskbar menu); a
+     // console title never sees one, nor a WM_CLOSE from it.
+     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+-        end_title("window closed", Box::new(|| {}));
++        let by = if lparam == 0 { "the keyboard (Alt+F4) or the taskbar" } else { "the mouse" };
++        if close_confirmed(std::time::Instant::now()) {
++            tracing::info!(by, "window: closed, asked twice");
++            end_title("window closed", Box::new(|| {}));
++        } else {
++            tracing::warn!(
++                by,
++                "window: a close was asked and not done; asked again within {} s, the game ends (LEILA_CLOSE_CONFIRM=0 ends it at once)",
++                CLOSE_AGAIN.as_secs()
++            );
++            unsafe {
++                let _ = windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(wm::MB_ICONWARNING);
++            }
++        }
+         return 0;
+     }
+     // Alt or F10 puts a window into menu mode: the system runs a modal menu

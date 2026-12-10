@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 16:10:16 +0000
+Subject: [PATCH] Crash data on the start after a GPU crash
+
+---
+ crates/leila-gpu/src/host.rs | 22 +++++++++++++++++++++-
+ 1 file changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/crates/leila-gpu/src/host.rs b/crates/leila-gpu/src/host.rs
+index 2a24e4c..cb931f1 100644
+--- a/crates/leila-gpu/src/host.rs
++++ b/crates/leila-gpu/src/host.rs
+@@ -2443,6 +2443,9 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
+                 text.push_str(&host.removal_data(&[]));
+             }
+             log_removal_context();
++            if let Some(mark) = crumbs_mark() {
++                let _ = std::fs::write(mark, b"1");
++            }
+         }
+         match host.log_messages() {
+             Some(first) => text.push_str(&format!("; debug layer: {first}")),
+@@ -4097,7 +4100,24 @@ fn record_twin_copy(
+ /// the card stood in.
+ pub(crate) fn dred_on() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+-    *ON.get_or_init(|| leila_core::switch::on("LEILA_D3D12_DRED"))
++    *ON.get_or_init(|| {
++        if leila_core::switch::on("LEILA_D3D12_DRED") {
++            return true;
++        }
++        if std::env::var("LEILA_D3D12_DRED").is_ok_and(|v| v.trim() == "0") {
++            return false;
++        }
++        let Some(mark) = crumbs_mark() else { return false };
++        if std::fs::remove_file(&mark).is_ok() {
++            tracing::info!("device-removed data on for this start: the last start ended in a GPU crash");
++            return true;
++        }
++        false
++    })
++}
++
++fn crumbs_mark() -> Option<std::path::PathBuf> {
++    leila_core::Config::load().ok().map(|c| c.cache_dir.join("gpu-crumbs-next"))
+ }
+ 
+ /// Indirect mesh dispatches since the last frame line: the largest group

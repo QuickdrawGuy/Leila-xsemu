@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 16:10:16 +0000
+Subject: [PATCH] Frame generation memory budget
+
+---
+ crates/leila-gpu/src/pager.rs | 38 +++++++++++++++++++++++------------
+ 1 file changed, 25 insertions(+), 13 deletions(-)
+
+diff --git a/crates/leila-gpu/src/pager.rs b/crates/leila-gpu/src/pager.rs
+index 27e45d5..891bf12 100644
+--- a/crates/leila-gpu/src/pager.rs
++++ b/crates/leila-gpu/src/pager.rs
+@@ -176,7 +176,7 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
+ /// and the layer's own heaps; a third leaves that memory its room while
+ /// staying near the 2500 MB the setup guide recommends there.
+ /// [`lower_budget`] still only ever lowers.
+-fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
++fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64, frame_gen: bool) -> u64 {
+     if asked != 0 {
+         return asked;
+     }
+@@ -184,6 +184,12 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
+         return 0;
+     }
+     let room = process_budget.min(physical);
++    if frame_gen {
++        if physical >= EIGHT_GB_CLASS {
++            return (room / 5 * 2) & !0xFFFF;
++        }
++        return (room / 4) & !0xFFFF;
++    }
+     if physical >= EIGHT_GB_CLASS {
+         return (room / 25 * 12) & !0xFFFF;
+     }
+@@ -237,7 +243,9 @@ fn lower_budget() {
+     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
+     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
+     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
+-    let asked = auto_stream_budget(asked, process, physical);
++    let frame_gen = crate::dlssfg::asked_count() > 0
++        || std::env::var("LEILA_FRAME_GENERATION").ok().and_then(|v| v.trim().parse::<u32>().ok()).is_some_and(|n| n > 0);
++    let asked = auto_stream_budget(asked, process, physical, frame_gen);
+     if asked == 0 {
+         return;
+     }
+@@ -1308,23 +1316,27 @@ mod tests {
+     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
+         const MIB: u64 = 1 << 20;
+         // An asked-for budget always stands, whatever the card.
+-        assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
+-        assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
++        assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30, false), 2000 * MIB);
++        assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30, false), 2000 * MIB);
+         // No ask: a third of the smaller of process budget and the adapter's
+         // physical memory, gated on the physical size being under 10 GiB.
+-        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 25 * 12) & !0xFFFF);
+-        assert_eq!(auto_stream_budget(0, 6 << 30, 6 << 30), ((6 << 30) / 3) & !0xFFFF);
+-        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), ((6 << 30) / 25 * 12) & !0xFFFF);
++        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30, false), ((8 << 30) / 25 * 12) & !0xFFFF);
++        assert_eq!(auto_stream_budget(0, 6 << 30, 6 << 30, false), ((6 << 30) / 3) & !0xFFFF);
++        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30, false), ((6 << 30) / 25 * 12) & !0xFFFF);
+         // A larger adapter whose process budget currently sits below the
+         // gate (pressure, or a low --card-budget) is not a small card.
+-        assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
+-        assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30), 0);
++        assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30, false), 0);
++        assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30, false), 0);
+         // At and above the physical gate, and with either figure unknown,
+         // nothing is asked for.
+-        assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30), 0);
+-        assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
+-        assert_eq!(auto_stream_budget(0, 0, 0), 0);
+-        assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
++        assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30, false), 0);
++        assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30, false), 0);
++        assert_eq!(auto_stream_budget(0, 0, 0, false), 0);
++        assert_eq!(auto_stream_budget(0, 8 << 30, 0, false), 0);
++        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30, true), ((8 << 30) / 5 * 2) & !0xFFFF);
++        assert_eq!(auto_stream_budget(0, 6 << 30, 6 << 30, true), ((6 << 30) / 4) & !0xFFFF);
++        assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30, true), 2000 * MIB);
++        assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30, true), 0);
+     }
+ 
+     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {

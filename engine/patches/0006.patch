@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 13:52:14 +0000
+Subject: [PATCH] Settings import left by the launcher
+
+---
+ crates/leila-hle/src/settings.rs       |  8 ++++++++
+ crates/leila-hle/src/settings/share.rs | 18 ++++++++++++++++--
+ 2 files changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/crates/leila-hle/src/settings.rs b/crates/leila-hle/src/settings.rs
+index 088f26b..0882474 100644
+--- a/crates/leila-hle/src/settings.rs
++++ b/crates/leila-hle/src/settings.rs
+@@ -599,6 +599,14 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
+ }
+ 
+ pub fn load(path: PathBuf) {
++    load_file(path.clone());
++    let applied = state().as_mut().is_some_and(share::apply_pending);
++    if applied {
++        load_file(path);
++    }
++}
++
++fn load_file(path: PathBuf) {
+     let text = match read_text(&path) {
+         Ok(text) => text,
+         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+diff --git a/crates/leila-hle/src/settings/share.rs b/crates/leila-hle/src/settings/share.rs
+index 52a9c62..5164916 100644
+--- a/crates/leila-hle/src/settings/share.rs
++++ b/crates/leila-hle/src/settings/share.rs
+@@ -123,8 +123,8 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
+ /// The export's text.
+ pub(super) fn render(entries: &[Entry]) -> String {
+     let mut out = String::from(
+-        "; LeilaCity settings export (F10 menu). Share this file and import it with\n\
+-         ; F10 > Import settings (Picture tab; Display tab in the new look).\n\
++        "; Leila settings export (F1 menu). Share this file and import it with\n\
++         ; F1 > Import settings, or with Import in the launcher.\n\
+          ; Never in it: folders (pipeline cache), paths, DLLs, device names,\n\
+          ; memory budgets. Unknown keys are ignored and invalid values skipped.\n\n",
+     );
+@@ -484,6 +484,20 @@ pub(super) fn import_file(s: &mut State, path: &Path) -> String {
+     }
+ }
+ 
++pub(super) const PENDING_NAME: &str = "leila-settings-pending.ini";
++
++pub(super) fn apply_pending(s: &mut State) -> bool {
++    let pending = s.path.with_file_name(PENDING_NAME);
++    if !pending.is_file() {
++        return false;
++    }
++    let _ = import_file(s, &pending);
++    if let Err(e) = std::fs::remove_file(&pending) {
++        println!("settings       import: {} not removed ({e})", pending.display());
++    }
++    true
++}
++
+ /// `path` as an absolute path Explorer and the Shell take: made absolute
+ /// against the working folder (an empty one is the working folder itself),
+ /// slashes and `..` as the OS normalises them, and without the `\\?\` prefix.

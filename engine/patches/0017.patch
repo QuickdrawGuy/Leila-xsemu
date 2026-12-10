@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 13:58:13 +0000
+Subject: [PATCH] get-d3d12 fetches the 1.620.2 runtime the engine asks for
+
+---
+ scripts/get-d3d12.ps1 | 28 ++++++++++++++++------------
+ 1 file changed, 16 insertions(+), 12 deletions(-)
+
+diff --git a/scripts/get-d3d12.ps1 b/scripts/get-d3d12.ps1
+index c49918f..0f75683 100644
+--- a/scripts/get-d3d12.ps1
++++ b/scripts/get-d3d12.ps1
+@@ -1,21 +1,26 @@
+ param(
+-    [string]$Version = '1.614.1',
++    [string]$Version = '1.620.2',
+     [string]$To = ''
+ )
+ $ErrorActionPreference = 'Stop'
+ $ProgressPreference = 'SilentlyContinue'
+ [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+ $dir = if ($To) { $To } else { Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')).Path 'target\release\D3D12' }
+-$core = '8A23D826B25B4329522FF451CB52B7F2B34D7F2913CFEB878371CE8BD765FE2D'
+-$package = '9880AA91602DD51DD6CF7911A2BCA7A2323513B15338573CDE014B3356EEAFF2'
++$package = '1oP/f1cmkGw/Q9KZ9s3UscrSL4MpzNJ7NJLQoUE9mQQQK41UNBm+w7NUXIa/SfalAOv0LZXJmaoJaeXWkwMnNQ=='
++$coreSize = 4874024
++function Test-Core($path) {
++    if (-not (Test-Path $path) -or (Get-Item $path).Length -ne $coreSize) { return $false }
++    $sig = Get-AuthenticodeSignature $path
++    return ($sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -like 'CN=Microsoft Corporation,*')
++}
+ $url = "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/$Version/microsoft.direct3d.d3d12.$Version.nupkg"
+ 
+ $target = Join-Path $dir 'D3D12Core.dll'
+-if ((Test-Path $target) -and (Get-FileHash $target -Algorithm SHA256).Hash -eq $core) {
++if (Test-Core $target) {
+     Write-Host "Microsoft's Direct3D 12 runtime $Version is already in $dir"
+     exit 0
+ }
+-Write-Host "Microsoft's Direct3D 12 runtime $Version (the Agility SDK), from nuget.org (about 22 MB):"
++Write-Host "Microsoft's Direct3D 12 runtime $Version (the Agility SDK), from nuget.org (about 35 MB):"
+ New-Item -ItemType Directory -Force $dir | Out-Null
+ $part = Join-Path $dir "microsoft.direct3d.d3d12.$Version.nupkg.part"
+ try {
+@@ -25,8 +30,10 @@ try {
+     } else {
+         Invoke-WebRequest -Uri $url -OutFile $part -UseBasicParsing
+     }
+-    $hash = (Get-FileHash $part -Algorithm SHA256).Hash
+-    if ($hash -ne $package) { throw "the package is not the one this build was tested with (SHA-256 $hash); not kept" }
++    $sha = [Security.Cryptography.SHA512]::Create()
++    $stream = [IO.File]::OpenRead($part)
++    try { $hash = [Convert]::ToBase64String($sha.ComputeHash($stream)) } finally { $stream.Dispose() }
++    if ($hash -ne $package) { throw "the package is not the one nuget.org lists (SHA-512 $hash); not kept" }
+     Add-Type -AssemblyName System.IO.Compression.FileSystem
+     $zip = [IO.Compression.ZipFile]::OpenRead($part)
+     try {
+@@ -37,11 +44,8 @@ try {
+         $lic = $zip.Entries | Where-Object FullName -eq 'LICENSE.txt'
+         if ($lic) { [IO.Compression.ZipFileExtensions]::ExtractToFile($lic, (Join-Path $dir 'microsoft-d3d12-license.txt'), $true) }
+     } finally { $zip.Dispose() }
+-    $hash = (Get-FileHash $dll -Algorithm SHA256).Hash
+-    if ($hash -ne $core) { Remove-Item $dll -Force; throw "D3D12Core.dll is not the file this build was tested with (SHA-256 $hash); not kept" }
+-    $sig = Get-AuthenticodeSignature $dll
+-    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notlike 'CN=Microsoft Corporation,*') {
+-        Remove-Item $dll -Force; throw "D3D12Core.dll is not validly signed by Microsoft ($($sig.Status)); not kept"
++    if (-not (Test-Core $dll)) {
++        Remove-Item $dll -Force; throw "D3D12Core.dll is not Microsoft's signed $Version; not kept"
+     }
+     Move-Item $dll $target -Force
+ } finally {
