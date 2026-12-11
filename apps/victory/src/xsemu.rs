@@ -41,10 +41,44 @@ pub fn game_dir(args: Vec<OsString>, game_exe: &str) -> Result<Option<PathBuf>, 
     {
         return Err(format!("Select the original {game_exe} in XSEmu."));
     }
-    let exe = exe
-        .canonicalize()
+    // Keep ordinary Windows drive paths ordinary. The engine joins some
+    // title paths with forward slashes; a needless \\?\ prefix disables
+    // Windows' slash normalization and makes existing assets unreadable.
+    let exe = dunce::canonicalize(&exe)
         .map_err(|e| format!("Could not open the game path: {e}"))?;
     exe.parent()
         .map(|p| Some(p.to_path_buf()))
         .ok_or_else(|| "The game folder could not be determined.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn selected_folder_allows_forward_slashes_in_title_asset_paths() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!(
+            "Leila game path é {} {unique}", std::process::id()
+        ));
+        let asset = folder.join("data/ttdb/graphics/ttdb_graphics.ttpf");
+        std::fs::create_dir_all(asset.parent().unwrap()).unwrap();
+        std::fs::write(&asset, b"path test fixture").unwrap();
+        let exe = folder.join("game_scarlett_master.exe");
+        std::fs::write(&exe, b"path test fixture").unwrap();
+        // On Windows this supplies the same extended path the old adapter
+        // produced, even when the selected folder is a short local path.
+        let supplied = std::fs::canonicalize(&exe).unwrap();
+        let selected = super::game_dir(
+            vec!["run".into(), supplied.into_os_string(), "--execute".into()],
+            "game_scarlett_master.exe",
+        ).unwrap().unwrap();
+        // The engine's short-path file wrapper appends the title's spelling
+        // directly. Exercise that spelling rather than Path::join cleanup.
+        let forwarded = format!("{}/data/ttdb/graphics/ttdb_graphics.ttpf", selected.display());
+        let opened = std::fs::read(&forwarded);
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(opened.unwrap(), b"path test fixture");
+    }
 }
