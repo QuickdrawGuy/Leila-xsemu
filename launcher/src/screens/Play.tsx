@@ -1,7 +1,6 @@
 import { ArrowUpRight, Check, Cpu, Gauge, Gamepad2, ListChecks, Square } from "lucide-react";
 import { motion } from "motion/react";
 import { GlowCard } from "../components/GlowCard";
-import logo from "../assets/logo.png";
 import { LaunchCard } from "../components/LaunchCard";
 import { QuickSettings } from "../components/QuickSettings";
 import { Options, Progress, Report, Status, View } from "../lib/api";
@@ -70,7 +69,6 @@ export function Play({
         <GlowCard className="home-banner" beam>
           <div className="home-banner-wrapper">
             <div className="home-brand-line">
-              <img src={logo} alt="" />
               <span>
                 Welcome to <b>Leila</b>
               </span>

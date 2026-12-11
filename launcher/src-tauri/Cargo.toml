@@ -1,6 +1,6 @@
 [package]
 name = "leila"
-version = "2.0.0"
+version = "2.1.0"
 description = "Leila launcher"
 authors = ["tshado"]
 license = "GPL-3.0-or-later"
@@ -28,6 +28,7 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }

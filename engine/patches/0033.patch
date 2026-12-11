@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 22:01:23 +0000
+Subject: [PATCH] Frame waits measured without card times
+
+---
+ crates/leila-gpu/src/framewaits.rs        | 24 +++++++++++++++++------
+ crates/leila-gpu/src/host.rs              |  3 +++
+ crates/leila-gpu/src/pipeline/manifest.rs |  3 ++-
+ 3 files changed, 23 insertions(+), 7 deletions(-)
+
+diff --git a/crates/leila-gpu/src/framewaits.rs b/crates/leila-gpu/src/framewaits.rs
+index 95888c9..dd1e028 100644
+--- a/crates/leila-gpu/src/framewaits.rs
++++ b/crates/leila-gpu/src/framewaits.rs
+@@ -83,6 +83,18 @@ const SLICES: usize = 48;
+ /// since the last report.
+ static AFTER_PRESENT: [[AtomicU64; SLICES]; 2] = [const { [const { AtomicU64::new(0) }; SLICES] }; 2];
+ 
++pub(crate) fn on() -> bool {
++    crate::cardzones::times() || waits_only()
++}
++
++pub(crate) fn waits_only() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        !crate::cardzones::times()
++            && std::env::var("LEILA_FRAME_WAITS").is_ok_and(|value| !value.is_empty() && value != "0")
++    })
++}
++
+ /// When the title's last present began, in [`now`]'s nanoseconds.
+ static PRESENT_AT: AtomicU64 = AtomicU64::new(0);
+ 
+@@ -94,7 +106,7 @@ fn now() -> u64 {
+ 
+ /// `what` happens now.
+ pub(crate) fn happened(what: Then) {
+-    if !crate::cardzones::times() {
++    if !on() {
+         return;
+     }
+     let ms = now().saturating_sub(PRESENT_AT.load(Relaxed)) / 1_000_000;
+@@ -122,7 +134,7 @@ pub(crate) struct Timed(Option<(Call, Instant)>);
+ /// The title made the call `what` on this thread: timed until what this
+ /// returns is dropped.
+ pub(crate) fn call(what: Call) -> Timed {
+-    if !crate::cardzones::times() || INSIDE.replace(true) {
++    if !on() || INSIDE.replace(true) {
+         return Timed(None);
+     }
+     match what {
+@@ -147,7 +159,7 @@ impl Drop for Timed {
+ 
+ /// A wait for a frame event slept `us` microseconds.
+ pub(crate) fn slept(us: u64) {
+-    if us > 0 && crate::cardzones::times() {
++    if us > 0 && on() {
+         SLEPT[0].fetch_add(1, Relaxed);
+         SLEPT[1].fetch_add(us, Relaxed);
+     }
+@@ -171,7 +183,7 @@ const PENDING_MOST: usize = 4096;
+ 
+ /// The title called a queue's `Signal` of `fence` to `value`.
+ pub(crate) fn signalled(fence: usize, value: u64) {
+-    if !crate::cardzones::times() {
++    if !on() {
+         return;
+     }
+     let mut fences = FENCES.lock().unwrap_or_else(|e| e.into_inner());
+@@ -184,7 +196,7 @@ pub(crate) fn signalled(fence: usize, value: u64) {
+ /// `fence` has taken `value`: the title's signals of it up to there have
+ /// what they asked for.
+ pub(crate) fn reached(fence: usize, value: u64) {
+-    if !crate::cardzones::times() {
++    if !on() {
+         return;
+     }
+     let mut fences = FENCES.lock().unwrap_or_else(|e| e.into_inner());
+@@ -248,7 +260,7 @@ thread_local! {
+ /// The title called `Sleep(ms)` from `at` (the return address's offset in
+ /// its image; 0: from below it), and `sleep` makes the call.
+ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
+-    if !crate::cardzones::times() {
++    if !on() {
+         return sleep();
+     }
+     let key = at + 1;
+diff --git a/crates/leila-gpu/src/host.rs b/crates/leila-gpu/src/host.rs
+index 2eb22a3..88444b9 100644
+--- a/crates/leila-gpu/src/host.rs
++++ b/crates/leila-gpu/src/host.rs
+@@ -14889,6 +14889,9 @@ impl Meter {
+             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
+         });
+         let dropped = crate::draw::take_dropped() as f64 / frames;
++        if crate::framewaits::waits_only() {
++            crate::framewaits::report(frames);
++        }
+         self.plots.taken(&TAKEN_EACH_SECOND);
+         let indirect = crate::list::take_indirect() as f64 / frames;
+         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
+diff --git a/crates/leila-gpu/src/pipeline/manifest.rs b/crates/leila-gpu/src/pipeline/manifest.rs
+index 66d664b..97ddf5e 100644
+--- a/crates/leila-gpu/src/pipeline/manifest.rs
++++ b/crates/leila-gpu/src/pipeline/manifest.rs
+@@ -48,7 +48,8 @@ const RECORD: usize = 32;
+ 
+ /// Variables of these names change nothing a blob's name follows from:
+ /// runtime knobs, logging and this switch itself.
+-const RUNTIME_ONLY: [&str; 18] = [
++const RUNTIME_ONLY: [&str; 19] = [
++    "LEILA_FRAME_WAITS",
+     "LEILA_PRELOAD",
+     "LEILA_KEEP_GRAPHICS_PIPELINES",
+     "LEILA_KEEP_DRAWN_PIPELINES",

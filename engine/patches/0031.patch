@@ -1,0 +1,265 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 22:01:23 +0000
+Subject: [PATCH] AMD: a crash of the driver's compiler costs one pipeline
+
+---
+ crates/leila-gpu/src/pipeline.rs              |   1 +
+ .../leila-gpu/src/pipeline/compiler_guard.rs  | 175 ++++++++++++++++++
+ crates/leila-gpu/src/pipeline/make.rs         |  21 ++-
+ 3 files changed, 196 insertions(+), 1 deletion(-)
+ create mode 100644 crates/leila-gpu/src/pipeline/compiler_guard.rs
+
+diff --git a/crates/leila-gpu/src/pipeline.rs b/crates/leila-gpu/src/pipeline.rs
+index 56fd93f..ff0c8a1 100644
+--- a/crates/leila-gpu/src/pipeline.rs
++++ b/crates/leila-gpu/src/pipeline.rs
+@@ -965,6 +965,7 @@ static FUNCTIONS: Table<24> = {
+ };
+ 
+ mod blobs;
++mod compiler_guard;
+ pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+ mod created;
+ pub(crate) mod host;
+diff --git a/crates/leila-gpu/src/pipeline/compiler_guard.rs b/crates/leila-gpu/src/pipeline/compiler_guard.rs
+new file mode 100644
+index 0000000..03dfecf
+--- /dev/null
++++ b/crates/leila-gpu/src/pipeline/compiler_guard.rs
+@@ -0,0 +1,175 @@
++
++use std::collections::HashSet;
++use std::io::Write;
++use std::path::PathBuf;
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::{Arc, OnceLock};
++
++use super::make::Pending;
++
++const SLOTS: usize = 64;
++static CRASHED: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
++static EVENT: AtomicUsize = AtomicUsize::new(0);
++const FILE: &str = "compiler-crashes.txt";
++
++thread_local! {
++    static CURRENT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
++}
++
++pub(super) struct Making;
++
++impl Making {
++    pub(super) fn new(p: &Arc<Pending>) -> Self {
++        if EVENT.load(Ordering::Acquire) != 0 {
++            CURRENT.set(Arc::as_ptr(p) as usize);
++        }
++        Making
++    }
++}
++
++impl Drop for Making {
++    fn drop(&mut self) {
++        CURRENT.set(0);
++    }
++}
++
++fn wanted() -> bool {
++    let off = std::env::var_os("LEILA_COMPILER_GUARD").is_some_and(|v| v == "0");
++    !off && crate::host::host().is_some_and(|h| h.is_amd())
++}
++
++pub(super) fn install() {
++    static ONCE: std::sync::Once = std::sync::Once::new();
++    ONCE.call_once(|| {
++        if !wanted() {
++            return;
++        }
++        use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
++        use windows_sys::Win32::System::Threading::CreateEventW;
++        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
++        if event.is_null() {
++            tracing::warn!("pipelines: no event for the driver's compiler crashes; they are not caught");
++            return;
++        }
++        if let Err(e) = std::thread::Builder::new().name("leila-compiler-guard".into()).spawn(watch) {
++            tracing::warn!(error = %e, "pipelines: no thread for the driver's compiler crashes; they are not caught");
++            return;
++        }
++        EVENT.store(event as usize, Ordering::Release);
++        unsafe { AddVectoredExceptionHandler(1, Some(on_fault)) };
++        tracing::info!("pipelines: a crash of the driver's compiler costs the pipeline it was making, not the game (LEILA_COMPILER_GUARD=0 turns this off)");
++    });
++}
++
++fn in_compiler(address: usize) -> bool {
++    use windows_sys::Win32::System::LibraryLoader::{
++        GetModuleHandleExW, GetModuleHandleW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
++        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++    };
++    const NAME: [u16; 13] = {
++        let s = b"amdxc64.dll\0\0";
++        let mut w = [0u16; 13];
++        let mut i = 0;
++        while i < 13 {
++            w[i] = s[i] as u16;
++            i += 1;
++        }
++        w
++    };
++    let compiler = unsafe { GetModuleHandleW(NAME.as_ptr()) };
++    if compiler.is_null() {
++        return false;
++    }
++    let mut module = std::ptr::null_mut();
++    let found = unsafe {
++        GetModuleHandleExW(
++            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++            address as *const u16,
++            &mut module,
++        )
++    };
++    found != 0 && module == compiler
++}
++
++unsafe extern "system" fn on_fault(
++    info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
++) -> i32 {
++    const ACCESS_VIOLATION: i32 = 0xC000_0005_u32 as i32;
++    const CONTINUE_SEARCH: i32 = 0;
++    let current = CURRENT.get();
++    if current == 0 {
++        return CONTINUE_SEARCH;
++    }
++    let record = unsafe { &*(*info).ExceptionRecord };
++    if record.ExceptionCode != ACCESS_VIOLATION || !in_compiler(record.ExceptionAddress as usize) {
++        return CONTINUE_SEARCH;
++    }
++    let Some(slot) = CRASHED
++        .iter()
++        .find(|s| s.compare_exchange(0, current, Ordering::AcqRel, Ordering::Relaxed).is_ok())
++    else {
++        return CONTINUE_SEARCH;
++    };
++    let _ = slot;
++    unsafe { windows_sys::Win32::System::Threading::SetEvent(EVENT.load(Ordering::Acquire) as _) };
++    loop {
++        unsafe { windows_sys::Win32::System::Threading::Sleep(u32::MAX) };
++    }
++}
++
++fn watch() {
++    loop {
++        let event = loop {
++            let e = EVENT.load(Ordering::Acquire);
++            if e != 0 {
++                break e;
++            }
++            std::thread::sleep(std::time::Duration::from_millis(50));
++        };
++        unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(event as _, u32::MAX) };
++        for slot in &CRASHED {
++            let p = slot.swap(0, Ordering::AcqRel);
++            if p == 0 {
++                continue;
++            }
++            let pending = unsafe { &*(p as *const Pending) };
++            let shaders = pending.shader_hashes();
++            tracing::warn!(
++                pipeline = %pending.key(),
++                shaders = ?shaders,
++                "pipelines: the driver's compiler crashed making this pipeline; its draws are left out, and so is it at the next starts"
++            );
++            note(pending.key());
++            super::make::given_up(pending);
++        }
++    }
++}
++
++fn file() -> Option<PathBuf> {
++    super::blobs::dir().map(|d| d.join(FILE))
++}
++
++fn note(key: &str) {
++    let Some(path) = file() else { return };
++    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
++        let _ = writeln!(f, "{key}");
++    }
++}
++
++pub(super) fn left_out(key: &str) -> bool {
++    static KEYS: OnceLock<HashSet<String>> = OnceLock::new();
++    KEYS.get_or_init(|| {
++        if !wanted() {
++            return HashSet::new();
++        }
++        let keys: HashSet<String> = file()
++            .and_then(|p| std::fs::read_to_string(p).ok())
++            .map(|t| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect())
++            .unwrap_or_default();
++        if !keys.is_empty() {
++            tracing::info!(pipelines = keys.len(), "pipelines: left out, the driver's compiler crashed on them in an earlier run");
++        }
++        keys
++    })
++    .contains(key)
++}
+diff --git a/crates/leila-gpu/src/pipeline/make.rs b/crates/leila-gpu/src/pipeline/make.rs
+index c5c374c..da3b58b 100644
+--- a/crates/leila-gpu/src/pipeline/make.rs
++++ b/crates/leila-gpu/src/pipeline/make.rs
+@@ -135,6 +135,10 @@ impl Pending {
+         &self.key
+     }
+ 
++    pub(super) fn shader_hashes(&self) -> Vec<String> {
++        self.shaders.iter().map(|s| s.hash.clone()).collect()
++    }
++
+     /// Makes the host pipeline, and keeps it if it is a compute pipeline,
+     /// if a draw has asked for it or if it cannot be made (which is kept
+     /// as the answer); a graphics pipeline nothing has asked for is
+@@ -146,7 +150,11 @@ impl Pending {
+         if self.made.get().is_some() {
+             return;
+         }
+-        if let Some(why) = left_out(&self.shaders) {
++        let why = left_out(&self.shaders).or_else(|| {
++            super::compiler_guard::left_out(&self.key)
++                .then_some("the driver's compiler crashed making it in an earlier run")
++        });
++        if let Some(why) = why {
+             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
+             let _ = self.made.set(None);
+             self.announce();
+@@ -1214,6 +1222,15 @@ static MADE_HERE: AtomicU64 = AtomicU64::new(0);
+ /// now, and workers started ([`workers`]).
+ static HERE_NOW: AtomicU64 = AtomicU64::new(0);
+ static BUSY: AtomicU64 = AtomicU64::new(0);
++
++pub(super) fn given_up(p: &Pending) {
++    if p.made.set(None).is_ok() {
++        p.announce();
++    }
++    BUSY.fetch_sub(1, Ordering::Relaxed);
++    WORKERS.fetch_sub(1, Ordering::Relaxed);
++    finished();
++}
+ static WORKERS: AtomicU64 = AtomicU64::new(0);
+ 
+ /// Pipelines being made now, by workers and by title threads.
+@@ -2155,6 +2172,7 @@ fn workers() -> bool {
+     *RUNNING.get_or_init(|| {
+         let mut running = false;
+         let (steady, while_held) = worker_count();
++        super::compiler_guard::install();
+         for i in 0..while_held {
+             let mut builder = std::thread::Builder::new().name(format!("leila-pipelines-{i}"));
+             if let Some(stack) = worker_stack() {
+@@ -2201,6 +2219,7 @@ fn workers() -> bool {
+                             // Cleared however `make` ends: no stale maker
+                             // for a waiter to raise.
+                             let _making = Making::new(&p.maker, worker_id(i));
++                            let _guarded = super::compiler_guard::Making::new(&p);
+                             p.make();
+                         }
+                         BUSY.fetch_sub(1, Ordering::Relaxed);

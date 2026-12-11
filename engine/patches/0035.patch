@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:55:00 +0000
+Subject: [PATCH] Pipeline blobs read ahead of their first draw
+
+---
+ crates/leila-gpu/src/pipeline/blobs.rs | 91 ++++++++++++++++++++++++++
+ crates/leila-gpu/src/pipeline/make.rs  |  9 +++
+ 2 files changed, 100 insertions(+)
+
+diff --git a/crates/leila-gpu/src/pipeline/blobs.rs b/crates/leila-gpu/src/pipeline/blobs.rs
+index e1cc9dd..c9c33b0 100644
+--- a/crates/leila-gpu/src/pipeline/blobs.rs
++++ b/crates/leila-gpu/src/pipeline/blobs.rs
+@@ -558,6 +558,94 @@ enum Found {
+     Damaged,
+ }
+ 
++///
++struct Ahead {
++    blobs: HashMap<String, Arc<[u8]>>,
++    order: VecDeque<String>,
++    bytes: u64,
++}
++
++static AHEAD: std::sync::LazyLock<Mutex<Ahead>> =
++    std::sync::LazyLock::new(|| Mutex::new(Ahead { blobs: HashMap::new(), order: VecDeque::new(), bytes: 0 }));
++const AHEAD_MOST: u64 = 192 << 20;
++static AHEAD_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++
++pub(crate) fn prefetch(name: String) {
++    static SEND: OnceLock<Option<Mutex<Sender<String>>>> = OnceLock::new();
++    let send = SEND.get_or_init(|| {
++        if std::env::var_os("LEILA_BLOB_PREFETCH").is_some_and(|v| v == "0") {
++            return None;
++        }
++        let (tx, rx) = channel::<String>();
++        std::thread::Builder::new()
++            .name("leila-blob-ahead".into())
++            .spawn(move || ahead_worker(rx))
++            .ok()
++            .map(|_| Mutex::new(tx))
++    });
++    if let Some(send) = send {
++        AHEAD_COUNTS[0].fetch_add(1, Relaxed);
++        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(name);
++    }
++}
++
++fn ahead_worker(rx: Receiver<String>) {
++    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
++    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
++    let mut said = Instant::now();
++    for name in rx {
++        if said.elapsed() >= Duration::from_secs(60) {
++            said = Instant::now();
++            let [asked, read, taken, dropped] = prefetch_counts();
++            tracing::info!(asked, read, taken, dropped, "pipeline blobs read ahead of their first draw since the start");
++        }
++        if AHEAD.lock().unwrap_or_else(|e| e.into_inner()).blobs.contains_key(&name) {
++            continue;
++        }
++        let Some(store) = store() else { continue };
++        if store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(&name).is_some() {
++            continue;
++        }
++        let Some(dir) = &store.entries else { continue };
++        let Ok(bytes) = std::fs::read(path_of(dir, &name)) else { continue };
++        let whole = bytes.len() > HEADER
++            && &bytes[..8] == TAG
++            && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
++            && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
++        if !whole {
++            continue;
++        }
++        let blob: Arc<[u8]> = Arc::from(&bytes[HEADER..]);
++        AHEAD_COUNTS[1].fetch_add(1, Relaxed);
++        let mut ahead = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
++        ahead.bytes += blob.len() as u64;
++        ahead.order.push_back(name.clone());
++        ahead.blobs.insert(name, blob);
++        while ahead.bytes > AHEAD_MOST {
++            let Some(old) = ahead.order.pop_front() else { break };
++            if let Some(gone) = ahead.blobs.remove(&old) {
++                ahead.bytes -= gone.len() as u64;
++                AHEAD_COUNTS[3].fetch_add(1, Relaxed);
++            }
++        }
++    }
++}
++
++fn prefetched(name: &str) -> Option<Arc<[u8]>> {
++    let mut ahead = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
++    let blob = ahead.blobs.remove(name)?;
++    ahead.bytes -= blob.len() as u64;
++    if let Some(at) = ahead.order.iter().position(|n| n == name) {
++        ahead.order.remove(at);
++    }
++    AHEAD_COUNTS[2].fetch_add(1, Relaxed);
++    Some(blob)
++}
++
++pub(crate) fn prefetch_counts() -> [u64; 4] {
++    AHEAD_COUNTS.each_ref().map(|c| c.load(Relaxed))
++}
++
+ /// The entry named `name`: still in the writer's queue, or on disk.
+ fn read(store: &Store, name: &str) -> Found {
+     let began = Instant::now();
+@@ -573,6 +661,9 @@ fn read_entry(store: &Store, name: &str) -> Found {
+     if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
+         return Found::Blob(blob.clone());
+     }
++    if let Some(blob) = prefetched(name) {
++        return Found::Blob(blob);
++    }
+     let Some(dir) = &store.entries else { return Found::Absent };
+     let _zone = leila_tracy::zone!("pipeline blob: read");
+     let began = Instant::now();
+diff --git a/crates/leila-gpu/src/pipeline/make.rs b/crates/leila-gpu/src/pipeline/make.rs
+index da3b58b..39bb12a 100644
+--- a/crates/leila-gpu/src/pipeline/make.rs
++++ b/crates/leila-gpu/src/pipeline/make.rs
+@@ -984,6 +984,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
+                 compiled_driver_ms = format_args!("{:.1}", compiled.total_ms),
+                 compiled_longest_ms = format_args!("{:.1}", compiled.longest_ms),
+                 blocked_ms_total = format_args!("{:.3}", blocked_ms()),
++                read_ahead = ?super::blobs::prefetch_counts(),
+                 "pipeline: a draw or dispatch waited for its pipeline in play"
+             );
+         }
+@@ -1406,6 +1407,14 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
+         p.world.store(true, Ordering::Relaxed);
+     }
+     queue(&p);
++    if PHASES_DONE.load(Ordering::Relaxed)
++        && !p.computes()
++        && p.made.get().is_none()
++        && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
++        && let Some(name) = super::manifest::expected(&p.key)
++    {
++        super::blobs::prefetch(name);
++    }
+     // `LEILA_QUAD_PREWARM`: a creation before the render phases (the menu's
+     // set, the world's load) has its quad mask variant queued with it, so
+     // that the hold and the load make both, and keep it (`keeps_quad_variant`,

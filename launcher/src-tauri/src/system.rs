@@ -38,20 +38,12 @@ pub struct Measured {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Reference {
-    pub pc: String,
-    pub fps: String,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct Estimate {
     pub score: u32,
     pub label: String,
     pub fps: String,
     pub basis: String,
     pub measured: Option<Measured>,
-    pub references: Vec<Reference>,
     pub preset: String,
     pub console: String,
     pub dlss: String,
@@ -131,12 +123,6 @@ fn number_after(name: &str, prefix: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-const REFERENCES: &[(&str, &str)] = &[
-    ("Ryzen 7 9800X3D, RTX 5070 12 GB, 64 GB RAM", "26-30 fps"),
-    ("Ryzen 7 7800X3D, RTX 4070 SUPER 12 GB, 32 GB RAM", "27-30 fps"),
-    ("Core i5-14400F, RTX 2060 SUPER 8 GB, 16 GB RAM", "about 10 fps, dips to 3"),
-];
-
 fn frame_line(line: &str) -> Option<(f32, u32)> {
     let at = line.find("leila_gpu::host").or_else(|| line.find("victory_gpu::host"))?;
     let rest = &line[at..];
@@ -210,27 +196,15 @@ pub fn estimate(specs: &Specs, measured: Option<Measured>) -> Estimate {
     if gpu.vram_mb > 0 && gpu.vram_mb < 8000 {
         notes.push("Under 8 GB of video memory. Textures will load slower.".into());
     }
-    notes.push("Your CPU limits the frame rate more than graphics settings do.".into());
-    notes.push("The game runs at 30 fps at most.".into());
+    notes.push("The graphics card sets the frame rate. Medium with Quality upscaling looks like the console and runs about as fast as Low.".into());
     if series == Some(3) {
         notes.push("DLSS frame generation on RTX 30 uses a community mod (experimental).".into());
     }
 
-    let references = REFERENCES.iter().map(|(pc, fps)| Reference { pc: (*pc).into(), fps: (*fps).into() }).collect();
     let strong = x3d && ram_ok && series.is_some_and(|s| s >= 4) && gpu.vram_mb >= 11_000;
     let weak = !ram_ok || series.is_none_or(|s| s <= 2) || gpu.vram_mb < 8000;
-    let (preset, console) = if strong {
-        ("medium", "series-x")
-    } else if weak {
-        ("low", "series-s")
-    } else {
-        ("medium", "series-s")
-    };
-    let dlss = match series {
-        None => "off",
-        Some(_) if weak => "performance",
-        Some(_) => "quality",
-    };
+    let (preset, console) = if strong { ("medium", "series-x") } else { ("medium", "series-s") };
+    let dlss = "quality";
     let (preset, console) = if other_card { ("low", "series-s") } else { (preset, console) };
 
     let (score, label, fps, basis) = if let Some(m) = &measured {
@@ -260,7 +234,6 @@ pub fn estimate(specs: &Specs, measured: Option<Measured>) -> Estimate {
         fps,
         basis,
         measured,
-        references,
         preset: preset.into(),
         console: console.into(),
         dlss: dlss.into(),
@@ -313,7 +286,7 @@ mod tests {
         let mut amd = pc("AMD Radeon RX 7800 XT", 16000, 16, 32000);
         amd.gpu.as_mut().unwrap().vendor = "AMD".into();
         let e = estimate(&amd, None);
-        assert_eq!((e.label.as_str(), e.dlss.as_str(), e.console.as_str()), ("Untested", "off", "series-s"));
+        assert_eq!((e.label.as_str(), e.dlss.as_str(), e.console.as_str()), ("Untested", "quality", "series-s"));
     }
 
     #[test]

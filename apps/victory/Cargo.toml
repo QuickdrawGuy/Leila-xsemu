@@ -16,6 +16,7 @@ dunce = "1"
 tauri-build = { version = "2", features = [] }
 ureq = "3"
 sha2 = "0.10"
+zip = { version = "4", default-features = false, features = ["deflate"] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
@@ -32,6 +33,7 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }

@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 13:52:47 +0000
+Subject: [PATCH] Pipeline blobs: unique temporary names per write, shard
+ folder made only
+
+---
+ crates/leila-gpu/src/pipeline/blobs.rs       | 35 ++++++++++++--------
+ crates/leila-gpu/src/pipeline/blobs/tests.rs | 34 +++++++++++++++++++
+ 2 files changed, 56 insertions(+), 13 deletions(-)
+
+diff --git a/crates/leila-gpu/src/pipeline/blobs.rs b/crates/leila-gpu/src/pipeline/blobs.rs
+index acc120f..6dabf03 100644
+--- a/crates/leila-gpu/src/pipeline/blobs.rs
++++ b/crates/leila-gpu/src/pipeline/blobs.rs
+@@ -889,8 +889,12 @@ fn send(job: Job) -> bool {
+         .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
+ }
+ 
+-/// Writes the entry named `name` (the writer's thread): to a temporary
+-/// name beside it, renamed over it when whole.
++fn temp_beside(path: &Path) -> PathBuf {
++    static NEXT: AtomicU64 = AtomicU64::new(0);
++    path.with_extension(format!("{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Relaxed)))
++}
++
++///
+ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
+     let _zone = leila_tracy::zone!("pipeline blob: write");
+     let path = path_of(dir, name);
+@@ -898,17 +902,22 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
+         return;
+     }
+     let began = Instant::now();
+-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+-    let written = path
+-        .parent()
+-        .map_or(Ok(()), std::fs::create_dir_all)
+-        .and_then(|()| {
+-            use std::io::Write;
+-            let mut file = std::fs::File::create(&tmp)?;
+-            file.write_all(&header(blob))?;
+-            file.write_all(blob)
+-        })
+-        .and_then(|()| std::fs::rename(&tmp, &path));
++    let tmp = temp_beside(&path);
++    let written = {
++        let create = || std::fs::File::create(&tmp);
++        match create() {
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
++                path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| create())
++            }
++            other => other,
++        }
++    }
++    .and_then(|mut file| {
++        use std::io::Write;
++        file.write_all(&header(blob))?;
++        file.write_all(blob)
++    })
++    .and_then(|()| std::fs::rename(&tmp, &path));
+     COUNTS.write.add(began.elapsed());
+     match written {
+         Ok(()) => {
+diff --git a/crates/leila-gpu/src/pipeline/blobs/tests.rs b/crates/leila-gpu/src/pipeline/blobs/tests.rs
+index f551e93..5f31da8 100644
+--- a/crates/leila-gpu/src/pipeline/blobs/tests.rs
++++ b/crates/leila-gpu/src/pipeline/blobs/tests.rs
+@@ -483,6 +483,40 @@ fn retained_cap_reads_megabytes_with_a_default() {
+     assert_eq!(retained_cap(Some(&u64::MAX.to_string())), u64::MAX);
+ }
+ 
++#[test]
++fn temporary_names_never_repeat_and_stay_beside_the_entry() {
++    let path = path_of(Path::new("cache"), PSO);
++    let (a, b) = (temp_beside(&path), temp_beside(&path));
++    assert_ne!(a, b);
++    for tmp in [a, b] {
++        assert_eq!(tmp.parent(), path.parent());
++        assert!(tmp.extension().is_some_and(|e| e == "tmp"));
++        assert_ne!(tmp, path);
++    }
++}
++
++#[test]
++fn writes_into_one_shard_from_many_threads_leave_whole_files_and_no_temporaries() {
++    let scratch = Scratch::new();
++    let names: Vec<String> = (0..160u32).map(|i| format!("ab{i:030x}")).collect();
++    std::thread::scope(|scope| {
++        for chunk in names.chunks(40) {
++            let dir = &scratch.0;
++            scope.spawn(move || {
++                for name in chunk {
++                    write(dir, name, name.as_bytes(), false);
++                }
++            });
++        }
++    });
++    for name in &names {
++        let expected = [header(name.as_bytes()).as_slice(), name.as_bytes()].concat();
++        assert_eq!(fs::read(path_of(&scratch.0, name)).unwrap(), expected);
++    }
++    let shard: Vec<_> = fs::read_dir(scratch.0.join("ab")).unwrap().map(|e| e.unwrap().file_name()).collect();
++    assert_eq!(shard.len(), names.len(), "stray files in the shard: {shard:?}");
++}
++
+ #[test]
+ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
+     assert!(blobs_switch(None));

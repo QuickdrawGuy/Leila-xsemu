@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 18:10:09 +0000
+Subject: [PATCH] Pipelines: start-only switches out of the manifest identity
+
+---
+ crates/leila-gpu/src/pipeline/manifest.rs | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/crates/leila-gpu/src/pipeline/manifest.rs b/crates/leila-gpu/src/pipeline/manifest.rs
+index ff4fada..18ecf36 100644
+--- a/crates/leila-gpu/src/pipeline/manifest.rs
++++ b/crates/leila-gpu/src/pipeline/manifest.rs
+@@ -68,8 +68,10 @@ const RUNTIME_ONLY: [&str; 15] = [
+ /// Nor do those with these prefixes.
+ const RUNTIME_ONLY_PREFIXES: [&str; 4] = ["LEILA_PRELOAD_", "LEILA_LOG_", "LEILA_MENU_", "LEILA_PANEL_"];
+ 
+-const START_ONLY: [&str; 22] = [
++const START_ONLY: [&str; 24] = [
+     "LEILA_CACHE_DIR",
++    "LEILA_RESOLUTION",
++    "LEILA_CARD_TIMES",
+     "LEILA_DATA_DIR",
+     "LEILA_GAME_DIR",
+     "LEILA_FIDELITYFX_DIR",
+@@ -611,6 +613,8 @@ mod tests {
+                 ("LEILA_GAME_DIR", "D:/game"),
+                 ("LEILA_MENU_DLSS", "quality"),
+                 ("LEILA_PANEL_COLOR", "navy"),
++                ("LEILA_RESOLUTION", "1920x1080"),
++                ("LEILA_CARD_TIMES", "1"),
+             ]
+             .into_iter()
+             .map(|(k, v)| (OsString::from(k), OsString::from(v))),

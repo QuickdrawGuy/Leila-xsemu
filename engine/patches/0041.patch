@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 16:10:16 +0000
+Subject: [PATCH] Retired descriptors cleared
+
+---
+ crates/leila-gpu/src/descriptor/host.rs  | 12 +++++++++++-
+ crates/leila-gpu/src/descriptor/stage.rs | 14 ++++++++++++++
+ 2 files changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/crates/leila-gpu/src/descriptor/host.rs b/crates/leila-gpu/src/descriptor/host.rs
+index a0e247d..87a3d44 100644
+--- a/crates/leila-gpu/src/descriptor/host.rs
++++ b/crates/leila-gpu/src/descriptor/host.rs
+@@ -4002,8 +4002,18 @@ pub(crate) mod texture_check {
+ /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
+ /// view. Writes to it are dropped, reads give zeros.
+ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
++    blank(view, at, |r| crate::resource::buffer_bytes(*r as crate::object::This).is_some());
++}
++
++pub(super) fn null_for_gone(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, held: Option<&ID3D12Resource>) {
++    match held {
++        Some(r) => blank(view, at, |_| unsafe { r.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER }),
++        None => null_for(view, at),
++    }
++}
++
++fn blank(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, is_buffer: impl Fn(&usize) -> bool) {
+     let Some(host) = host() else { return };
+-    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+     // Unordered views: whether a buffer, and the title's view dimension.
+     let (buffer, dimension) = match view {
+         View::Unordered(r, _, desc) => (
+diff --git a/crates/leila-gpu/src/descriptor/stage.rs b/crates/leila-gpu/src/descriptor/stage.rs
+index af77c4c..2276c50 100644
+--- a/crates/leila-gpu/src/descriptor/stage.rs
++++ b/crates/leila-gpu/src/descriptor/stage.rs
+@@ -466,6 +466,10 @@ impl Drop for Ended {
+         if let Some(heap) = heap()
+             && !slots.is_empty()
+         {
++            for f in &framed {
++                super::host::null_for(&f.view, cpu(heap, f.slot));
++                super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
++            }
+             for &slot in &slots {
+                 heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
+             }
+@@ -801,6 +805,16 @@ pub(crate) struct Kept {
+     used: AtomicU64,
+ }
+ 
++impl Drop for Kept {
++    fn drop(&mut self) {
++        if let Some(heap) = heap() {
++            let at = cpu(heap, self.staged.slot);
++            super::host::null_for_gone(&self.view, at, self.staged.resource.as_ref());
++            super::host::write_shift(heap.shifts.as_deref(), self.staged.index, 0);
++        }
++    }
++}
++
+ /// The kept views of table entries, by the entry's index, in pages made at
+ /// their first use.
+ #[derive(Default)]

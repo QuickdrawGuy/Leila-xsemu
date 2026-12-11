@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 mod prepare;
+mod engine_source;
 
 mod leila_build {
     include!("../../launcher/src-tauri/build.rs");

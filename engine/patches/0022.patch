@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 15:18:45 +0000
+Subject: [PATCH] Pipelines: the blobs' timing line and the all-made summary
+ are info
+
+---
+ crates/leila-gpu/src/pipeline/blobs.rs | 2 +-
+ crates/leila-gpu/src/pipeline/make.rs  | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/crates/leila-gpu/src/pipeline/blobs.rs b/crates/leila-gpu/src/pipeline/blobs.rs
+index 6055aa2..cee3c71 100644
+--- a/crates/leila-gpu/src/pipeline/blobs.rs
++++ b/crates/leila-gpu/src/pipeline/blobs.rs
+@@ -1076,7 +1076,7 @@ fn say(at: &str) {
+         .join("; ");
+     let loaded: u64 = COUNTS.with_blob.iter().map(Timed::n).sum();
+     let made: u64 = COUNTS.without.iter().map(Timed::n).sum();
+-    tracing::debug!(
++    tracing::info!(
+         at,
+         loaded_with_blob = loaded,
+         made_without = made,
+diff --git a/crates/leila-gpu/src/pipeline/make.rs b/crates/leila-gpu/src/pipeline/make.rs
+index d9fbc86..67517e4 100644
+--- a/crates/leila-gpu/src/pipeline/make.rs
++++ b/crates/leila-gpu/src/pipeline/make.rs
+@@ -2455,7 +2455,7 @@ fn say_drained() {
+     use super::blobs::{LOADED, MADE};
+     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
+         let (from_blob, compiled) = super::blobs::in_play_counts();
+-        tracing::debug!(
++        tracing::info!(
+             made = MADE.load(Ordering::Relaxed),
+             loaded = LOADED.load(Ordering::Relaxed),
+             made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),

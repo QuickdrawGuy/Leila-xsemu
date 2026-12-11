@@ -1,0 +1,196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 21:15:04 +0000
+Subject: [PATCH] Pipelines in play: world colour pipelines made beside the
+ frame; stall timing by phase
+
+---
+ crates/leila-gpu/src/pipeline/blobs.rs    | 18 ++++++++++
+ crates/leila-gpu/src/pipeline/host.rs     |  6 ++++
+ crates/leila-gpu/src/pipeline/make.rs     | 44 ++++++++++++++++++++---
+ crates/leila-gpu/src/pipeline/manifest.rs |  4 ++-
+ 4 files changed, 67 insertions(+), 5 deletions(-)
+
+diff --git a/crates/leila-gpu/src/pipeline/blobs.rs b/crates/leila-gpu/src/pipeline/blobs.rs
+index fec1430..e1cc9dd 100644
+--- a/crates/leila-gpu/src/pipeline/blobs.rs
++++ b/crates/leila-gpu/src/pipeline/blobs.rs
+@@ -462,6 +462,7 @@ thread_local! {
+     /// This thread is making a pipeline a title thread waited for
+     /// ([`in_play`]).
+     static IN_PLAY_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++    static IN_PLAY_PHASES: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+     /// The name of the pipeline [`pipeline`] was last asked for on this
+     /// thread ([`take_last_name`]).
+     static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+@@ -522,9 +523,14 @@ pub(crate) fn in_play<R>(f: impl FnOnce() -> R) -> R {
+         }
+     }
+     let _restore = Restore(IN_PLAY_NOW.with(|now| now.replace(true)));
++    IN_PLAY_PHASES.set((0, 0));
+     f()
+ }
+ 
++pub(crate) fn in_play_phases() -> (u64, u64) {
++    IN_PLAY_PHASES.get()
++}
++
+ /// Counts a creation towards the in-play split when this thread is in
+ /// [`in_play`]: with its blob or compiled without one, and the time in the
+ /// driver's creation call.
+@@ -532,6 +538,8 @@ fn note_in_play(from_blob: bool, driver: Duration) {
+     if !IN_PLAY_NOW.with(std::cell::Cell::get) {
+         return;
+     }
++    let (read, made) = IN_PLAY_PHASES.get();
++    IN_PLAY_PHASES.set((read, made + driver.as_micros() as u64));
+     let counts = if from_blob {
+         &COUNTS.in_play_from_blob
+     } else {
+@@ -552,6 +560,16 @@ enum Found {
+ 
+ /// The entry named `name`: still in the writer's queue, or on disk.
+ fn read(store: &Store, name: &str) -> Found {
++    let began = Instant::now();
++    let found = read_entry(store, name);
++    if IN_PLAY_NOW.with(std::cell::Cell::get) {
++        let (read, made) = IN_PLAY_PHASES.get();
++        IN_PLAY_PHASES.set((read + began.elapsed().as_micros() as u64, made));
++    }
++    found
++}
++
++fn read_entry(store: &Store, name: &str) -> Found {
+     if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
+         return Found::Blob(blob.clone());
+     }
+diff --git a/crates/leila-gpu/src/pipeline/host.rs b/crates/leila-gpu/src/pipeline/host.rs
+index 66aa878..84508e4 100644
+--- a/crates/leila-gpu/src/pipeline/host.rs
++++ b/crates/leila-gpu/src/pipeline/host.rs
+@@ -24,6 +24,12 @@ mod tests;
+ 
+ /// A stream's graphics state, owned (the title's stream lives only for the
+ /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
++impl GraphicsState {
++    pub(crate) fn draws_world_colour(&self) -> bool {
++        self.depth.DepthEnable.as_bool() && self.depth_format != DXGI_FORMAT_UNKNOWN && self.targets.NumRenderTargets > 0
++    }
++}
++
+ pub(crate) struct GraphicsState {
+     blend: D3D12_BLEND_DESC,
+     sample_mask: u32,
+diff --git a/crates/leila-gpu/src/pipeline/make.rs b/crates/leila-gpu/src/pipeline/make.rs
+index 3c55a8b..c5c374c 100644
+--- a/crates/leila-gpu/src/pipeline/make.rs
++++ b/crates/leila-gpu/src/pipeline/make.rs
+@@ -649,9 +649,9 @@ pub(crate) fn waiting() -> u64 {
+ /// queues it on first use.
+ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+     let frame = crate::frame::current();
+-    if p.asked.load(Ordering::Relaxed) == u64::MAX
+-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+-    {
++    let first_ask = p.asked.load(Ordering::Relaxed) == u64::MAX
++        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok();
++    if first_ask {
+         if let Some(base) = &p.base {
+             // The next start makes the variant with its pipeline ([`listed`]).
+             super::created::note_quad(&base.key);
+@@ -686,7 +686,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+                 }
+             }
+             BudgetedWait::DefaultPath => {
+-                if waits_for_all() {
++                if made_beside_play(p) {
++                    if first_ask {
++                        bump(p);
++                    }
++                } else if waits_for_all() {
+                     wait_for(p, frame);
+                 } else {
+                     wait(p, frame);
+@@ -700,6 +704,22 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+     p.made.get()?.as_ref()
+ }
+ 
++fn made_beside_play(p: &Pending) -> bool {
++    static WAITS: OnceLock<bool> = OnceLock::new();
++    let waits = *WAITS.get_or_init(|| {
++        let on = std::env::var_os("LEILA_WORLD_PIPELINES_WAIT").is_some_and(|v| v == "1");
++        if on {
++            tracing::info!("pipelines: draws in play wait for world pipelines being made (LEILA_WORLD_PIPELINES_WAIT)");
++        }
++        on
++    });
++    !waits
++        && !holding_input()
++        && p.base.is_none()
++        && !p.lasting()
++        && p.graphics.as_deref().is_some_and(super::host::GraphicsState::draws_world_colour)
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum BudgetedWait {
+     SkipQuadVariant,
+@@ -932,8 +952,13 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
+         let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+         if nth <= 16 || nth.is_power_of_two() {
+             let (from_blob, compiled) = super::blobs::in_play_counts();
++            let (tr, rd, dr, all) = if here { HERE_PHASES.get() } else { (0, 0, 0, 0) };
+             tracing::info!(
+                 ms = waited.as_millis() as u64,
++                translations_ms = tr / 1000,
++                blob_read_ms = rd / 1000,
++                driver_ms = dr / 1000,
++                rest_ms = all.saturating_sub(tr + rd + dr) / 1000,
+                 made_by_this_thread = here,
+                 compute = p.computes(),
+                 lasting = p.lasting(),
+@@ -1166,12 +1191,23 @@ fn claim(p: &Pending) -> bool {
+ /// ([`super::blobs::in_play`]).
+ fn make_here(p: &Pending) {
+     HERE_NOW.fetch_add(1, Ordering::Relaxed);
++    let began = Instant::now();
++    for shader in &p.shaders {
++        let _ = shader.translated();
++    }
++    let translating = began.elapsed();
+     super::blobs::in_play(|| p.make());
++    let (read_us, driver_us) = super::blobs::in_play_phases();
++    HERE_PHASES.with(|phases| phases.set((translating.as_micros() as u64, read_us, driver_us, began.elapsed().as_micros() as u64)));
+     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
+     MADE_HERE.fetch_add(1, Ordering::Relaxed);
+     finished();
+ }
+ 
++thread_local! {
++    static HERE_PHASES: std::cell::Cell<(u64, u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0, 0)) };
++}
++
+ /// Pipelines made by the title's threads that waited for them ([`claim`]).
+ static MADE_HERE: AtomicU64 = AtomicU64::new(0);
+ /// Title threads making a pipeline now ([`make_here`]), workers making one
+diff --git a/crates/leila-gpu/src/pipeline/manifest.rs b/crates/leila-gpu/src/pipeline/manifest.rs
+index 0142ad7..66d664b 100644
+--- a/crates/leila-gpu/src/pipeline/manifest.rs
++++ b/crates/leila-gpu/src/pipeline/manifest.rs
+@@ -48,7 +48,7 @@ const RECORD: usize = 32;
+ 
+ /// Variables of these names change nothing a blob's name follows from:
+ /// runtime knobs, logging and this switch itself.
+-const RUNTIME_ONLY: [&str; 16] = [
++const RUNTIME_ONLY: [&str; 18] = [
+     "LEILA_PRELOAD",
+     "LEILA_KEEP_GRAPHICS_PIPELINES",
+     "LEILA_KEEP_DRAWN_PIPELINES",
+@@ -65,6 +65,8 @@ const RUNTIME_ONLY: [&str; 16] = [
+     "LEILA_TRACY_WAIT",
+     "LEILA_WARM_MANIFEST",
+     "LEILA_CARD_LEAST_KB",
++    "LEILA_WORLD_PIPELINES_WAIT",
++    "LEILA_SPLASH",
+ ];
+ /// Nor do those with these prefixes.
+ const RUNTIME_ONLY_PREFIXES: [&str; 4] = ["LEILA_PRELOAD_", "LEILA_LOG_", "LEILA_MENU_", "LEILA_PANEL_"];

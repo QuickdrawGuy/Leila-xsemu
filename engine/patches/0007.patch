@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 13:52:44 +0000
+Subject: [PATCH] play's --set wins over what play works out, and a pair with
+ no name is l
+
+---
+ apps/leila/src/play.rs | 45 +++++++++++++++++++++++++++++++++---------
+ 1 file changed, 36 insertions(+), 9 deletions(-)
+
+diff --git a/apps/leila/src/play.rs b/apps/leila/src/play.rs
+index 5ba51b6..1efbc2b 100644
+--- a/apps/leila/src/play.rs
++++ b/apps/leila/src/play.rs
+@@ -46,11 +46,6 @@ fn dlss_scale(mode: &str) -> Option<&'static str> {
+ pub fn environment(p: &Play, given: &dyn Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+     let mut out: Vec<(String, String)> = Vec::new();
+     let mut set = |k: &str, v: String| out.push((k.to_owned(), v));
+-    for pair in &p.set {
+-        if let Some((k, v)) = pair.split_once('=') {
+-            set(k.trim(), v.to_owned());
+-        }
+-    }
+     let switch = |name: &str| {
+         p.set.iter().rev().find_map(|s| s.split_once('=').filter(|(k, _)| k.trim() == name).map(|(_, v)| v.to_owned())).or_else(|| given(name))
+     };
+@@ -67,7 +62,7 @@ pub fn environment(p: &Play, given: &dyn Fn(&str) -> Option<String>) -> Vec<(Str
+         }
+         None => set("LEILA_UPSCALER", "off".into()),
+     }
+-    match p.framegen.filter(|&n| n >= 2 && p.fg_type != "auto") {
++    match p.framegen.filter(|&n| n >= 2 && p.fg_type != "auto" && p.fg_type != "off") {
+         Some(n) => {
+             set("LEILA_FRAME_GENERATION", n.min(4).to_string());
+             set("LEILA_FRAME_GENERATOR", if fsr { "fsr".into() } else { "dlss".into() });
+@@ -75,7 +70,8 @@ pub fn environment(p: &Play, given: &dyn Fn(&str) -> Option<String>) -> Vec<(Str
+         None => set("LEILA_FRAME_GENERATION", "0".into()),
+     }
+     if let Some(fps) = p.fps {
+-        set("LEILA_FRAME_RATE", fps.clamp(1, 1000).to_string());
++        let fps = if fps == 0 { 1000 } else { fps.clamp(1, 1000) };
++        set("LEILA_FRAME_RATE", fps.to_string());
+     }
+     if switch("LEILA_FULLSCREEN").as_deref() == Some("1") && switch("LEILA_DISPLAY_MODE").is_none() {
+         set("LEILA_DISPLAY_MODE", "borderless".into());
+@@ -99,6 +95,14 @@ pub fn environment(p: &Play, given: &dyn Fn(&str) -> Option<String>) -> Vec<(Str
+             set("LEILA_GAME_DIR", dir.to_string_lossy().into_owned());
+         }
+     }
++    for pair in &p.set {
++        if let Some((k, v)) = pair.split_once('=') {
++            let k = k.trim();
++            if !k.is_empty() && !k.contains('\0') && !v.contains('\0') {
++                set(k, v.to_owned());
++            }
++        }
++    }
+     out
+ }
+ 
+@@ -117,8 +121,17 @@ fn d3d12_dir() -> Result<PathBuf> {
+ pub fn get_d3d12() -> Result<()> {
+     let to = d3d12_dir()?;
+     std::fs::create_dir_all(&to).with_context(|| format!("creating {}", to.display()))?;
+-    let script = std::env::temp_dir().join(format!("leila-get-d3d12-{}.ps1", std::process::id()));
+-    std::fs::write(&script, FETCH_D3D12).with_context(|| format!("writing {}", script.display()))?;
++    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
++    let script = std::env::temp_dir().join(format!("leila-get-d3d12-{}-{stamp:x}.ps1", std::process::id()));
++    {
++        use std::io::Write;
++        let mut file = std::fs::OpenOptions::new()
++            .write(true)
++            .create_new(true)
++            .open(&script)
++            .with_context(|| format!("creating {}", script.display()))?;
++        file.write_all(FETCH_D3D12.as_bytes()).with_context(|| format!("writing {}", script.display()))?;
++    }
+     let status = std::process::Command::new("powershell.exe")
+         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+         .arg(&script)
+@@ -224,4 +237,18 @@ mod tests {
+         assert_eq!(e["LEILA_DLSS_PATH"], "C:\\sl");
+         assert_eq!(e["LEILA_FSR_PATH"], "C:\\amd");
+     }
++
++    #[test]
++    fn set_pairs_win_and_empty_names_are_left_out() {
++        let e = env(&play(&["g.exe", "--dlss", "quality", "--set", "LEILA_UPSCALER=off", "--set", "=x", "--set", " =y"]));
++        assert_eq!(e["LEILA_UPSCALER"], "off");
++        assert!(!e.contains_key(""));
++    }
++
++    #[test]
++    fn fps_zero_is_uncapped_and_fg_type_off_is_off() {
++        let e = env(&play(&["g.exe", "--fps", "0", "--fg-type", "off", "--framegen", "3"]));
++        assert_eq!(e["LEILA_FRAME_RATE"], "1000");
++        assert_eq!(e["LEILA_FRAME_GENERATION"], "0");
++    }
+ }

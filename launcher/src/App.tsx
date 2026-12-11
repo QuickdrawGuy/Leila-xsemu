@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Backdrop } from "./components/Backdrop";
 import { ButtonEffects } from "./components/ButtonEffects";
 import { Credits } from "./components/Credits";
+import { CornerLinks } from "./components/CornerLinks";
 import { Dialog } from "./components/Dialog";
 import { Prerequisites } from "./components/Prerequisites";
 import { Screen, SideRail } from "./components/SideRail";
@@ -101,25 +102,11 @@ export default function App() {
     }
   };
 
-  const [starterAsk, setStarterAsk] = useState<null | "launch" | "build">(null);
-
-  const answerStarter = async (yes: boolean) => {
-    const then = starterAsk;
-    setStarterAsk(null);
-    if (!view) return;
-    window.clearTimeout(saveTimer.current);
-    setView(await api.saveOptions({ ...view.config.options, starterPipelines: yes }));
-    if (then === "launch") void startLaunch();
-    if (then === "build") void startBuild();
-  };
-
   const launch = async () => {
-    if (view && view.config.options.starterPipelines == null) return setStarterAsk("launch");
     await startLaunch();
   };
 
   const buildShaders = async () => {
-    if (view && view.config.options.starterPipelines == null) return setStarterAsk("build");
     await startBuild();
   };
 
@@ -147,8 +134,9 @@ export default function App() {
     if (!view) return;
     const graphics = await api.preset(name);
     const o = view.config.options;
-    const max = name === "max" ? { console: "series-s", dlss: o.dlss === "off" ? "off" : "ultraperformance", frameGen: "off", rayTracing: false, waterLight: false } : o.dlss === "ultraperformance" ? { dlss: "performance" } : {};
-    changeOptions({ ...o, preset: name, graphics, ...max });
+    const max = name === "max" ? { console: "series-s", dlss: o.dlss === "off" ? "off" : "ultraperformance", frameGen: "off" } : o.dlss === "ultraperformance" ? { dlss: "performance" } : {};
+    const textures = name === "high" && o.textureDetail === 0 ? { textureDetail: 1 } : {};
+    changeOptions({ ...o, preset: name, graphics, ...max, ...textures });
   };
 
   const applyRecommended = async () => {
@@ -237,31 +225,8 @@ export default function App() {
             }}
           />
         )}
+        <CornerLinks />
         {credits && <Credits onClose={() => setCredits(false)} />}
-        {starterAsk && (
-          <Dialog title="Build pipelines ahead?" onClose={() => setStarterAsk(null)}>
-            <div className="dialog-body">
-              <p>
-                Without this, your first game session builds what the game needs as you play: stutters, missing objects and grey textures
-                until the next launch.
-              </p>
-              <p>
-                Leila comes with a list of the pipelines the game uses while it loads and while you play. With it, they are built before your
-                first session, so the first one plays like the second. The list holds names and settings only, no game files: the shaders come
-                from your own copy.
-              </p>
-              <p className="muted">The first preload takes about 10 to 15 minutes longer, once. You can change this in Settings, Engine.</p>
-              <div className="flex gap-2">
-                <button className="primary-button" onClick={() => void answerStarter(true)}>
-                  Yes, build them
-                </button>
-                <button className="secondary-button" onClick={() => void answerStarter(false)}>
-                  No thanks
-                </button>
-              </div>
-            </div>
-          </Dialog>
-        )}
 
         <AnimatePresence>
           {notice && (

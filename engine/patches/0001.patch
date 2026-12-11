@@ -1,0 +1,515 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 13:52:09 +0000
+Subject: [PATCH] Launch commands: play, preload, get-d3d12
+
+---
+ apps/leila/src/main.rs                 |  25 +++
+ apps/leila/src/play.rs                 | 227 +++++++++++++++++++++++++
+ apps/leila/src/run.rs                  |  49 +++++-
+ crates/leila-gpu/src/pipeline.rs       |   4 +
+ crates/leila-gpu/src/pipeline/make.rs  |  48 ++++++
+ crates/leila-hle/src/modules/d3d12x.rs |   2 +-
+ scripts/get-d3d12.ps1                  |  51 ++++++
+ 7 files changed, 404 insertions(+), 2 deletions(-)
+ create mode 100644 apps/leila/src/play.rs
+ create mode 100644 scripts/get-d3d12.ps1
+
+diff --git a/apps/leila/src/main.rs b/apps/leila/src/main.rs
+index 8cb6325..2f3ac77 100644
+--- a/apps/leila/src/main.rs
++++ b/apps/leila/src/main.rs
+@@ -18,6 +18,7 @@ mod mods;
+ #[cfg(windows)]
+ mod nvprofile;
+ mod pieces;
++mod play;
+ mod run;
+ mod shader;
+ mod subrender;
+@@ -74,6 +75,11 @@ struct Cli {
+ 
+ #[derive(Subcommand)]
+ enum Command {
++    Play(play::Play),
++    Preload {
++        paths: Vec<PathBuf>,
++    },
++    GetD3d12,
+     /// Summarise one PE image: headers, sections, imports, TLS, build id.
+     Inspect {
+         file: PathBuf,
+@@ -220,6 +226,25 @@ fn main() -> Result<()> {
+     let cli = Cli::parse();
+     leila_core::i18n::initialize(cli.lang.as_deref());
+     match cli.command {
++        Command::Play(options) => {
++            play::apply(&options);
++            let console = Some(if options.series_s { Console::SeriesS } else { Console::SeriesX });
++            header::print(&run_options(Unimplemented::Trap, false, true, console, None, None, 0));
++            #[cfg(windows)]
++            let own = nvprofile::own_path();
++            let host = host_name::apply();
++            #[cfg(windows)]
++            let read = nvprofile::startup_heap(own);
++            #[cfg(not(windows))]
++            let read: Option<(Option<u32>, bool)> = None;
++            leila_hle::settings::shader_heap_is(read.map(|(mb, _)| mb));
++            let (stream_budget, card_budget) = run::menu_choices(&options.exe, None, None);
++            advisor::check(read.and_then(|(mb, same_profile)| same_profile.then_some(mb)));
++            mods::load_all(host);
++            run::run(&options.exe, Unimplemented::Trap, false, true, console, stream_budget, card_budget, &[])
++        }
++        Command::Preload { paths } => play::preload(&paths),
++        Command::GetD3d12 => play::get_d3d12(),
+         Command::Inspect {
+             file,
+             imports,
+diff --git a/apps/leila/src/play.rs b/apps/leila/src/play.rs
+new file mode 100644
+index 0000000..5ba51b6
+--- /dev/null
++++ b/apps/leila/src/play.rs
+@@ -0,0 +1,227 @@
++use std::path::{Path, PathBuf};
++
++use anyhow::{Context, Result};
++
++const FETCH_D3D12: &str = include_str!("../../../scripts/get-d3d12.ps1");
++
++#[derive(clap::Args)]
++pub struct Play {
++    pub exe: PathBuf,
++    #[arg(long)]
++    pub series_s: bool,
++    #[arg(long, default_value = "4k")]
++    pub res: String,
++    #[arg(long, default_value = "off")]
++    pub dlss: String,
++    #[arg(long = "fg-type", default_value = "auto")]
++    pub fg_type: String,
++    #[arg(long)]
++    pub framegen: Option<u32>,
++    #[arg(long)]
++    pub fps: Option<u32>,
++    #[arg(long = "set", value_name = "NAME=VALUE")]
++    pub set: Vec<String>,
++}
++
++fn resolution(res: &str) -> String {
++    match res {
++        "4k" | "2160" => "3840x2160".into(),
++        "1440" | "1080to1440" => "2560x1440".into(),
++        "1080" => "1920x1080".into(),
++        other => other.into(),
++    }
++}
++
++fn dlss_scale(mode: &str) -> Option<&'static str> {
++    Some(match mode {
++        "dlaa" => "1",
++        "quality" => "0.667",
++        "balanced" => "0.58",
++        "performance" => "0.5",
++        "ultraperformance" => "0.333",
++        _ => return None,
++    })
++}
++
++pub fn environment(p: &Play, given: &dyn Fn(&str) -> Option<String>) -> Vec<(String, String)> {
++    let mut out: Vec<(String, String)> = Vec::new();
++    let mut set = |k: &str, v: String| out.push((k.to_owned(), v));
++    for pair in &p.set {
++        if let Some((k, v)) = pair.split_once('=') {
++            set(k.trim(), v.to_owned());
++        }
++    }
++    let switch = |name: &str| {
++        p.set.iter().rev().find_map(|s| s.split_once('=').filter(|(k, _)| k.trim() == name).map(|(_, v)| v.to_owned())).or_else(|| given(name))
++    };
++    set("LEILA_RESOLUTION", resolution(&p.res));
++    let fsr = p.fg_type.starts_with("fsr");
++    match dlss_scale(&p.dlss) {
++        Some(scale) => {
++            set("LEILA_UPSCALER", "dlss".into());
++            set("LEILA_UPSCALER_SCALE", scale.into());
++        }
++        None if fsr && p.fg_type == "fsr4" => {
++            set("LEILA_UPSCALER", "fsr".into());
++            set("LEILA_UPSCALER_SCALE", "0.667".into());
++        }
++        None => set("LEILA_UPSCALER", "off".into()),
++    }
++    match p.framegen.filter(|&n| n >= 2 && p.fg_type != "auto") {
++        Some(n) => {
++            set("LEILA_FRAME_GENERATION", n.min(4).to_string());
++            set("LEILA_FRAME_GENERATOR", if fsr { "fsr".into() } else { "dlss".into() });
++        }
++        None => set("LEILA_FRAME_GENERATION", "0".into()),
++    }
++    if let Some(fps) = p.fps {
++        set("LEILA_FRAME_RATE", fps.clamp(1, 1000).to_string());
++    }
++    if switch("LEILA_FULLSCREEN").as_deref() == Some("1") && switch("LEILA_DISPLAY_MODE").is_none() {
++        set("LEILA_DISPLAY_MODE", "borderless".into());
++    }
++    if switch("LEILA_CONTROLS").is_none() {
++        let mnk = switch("LEILA_MNK").as_deref() == Some("1");
++        set("LEILA_CONTROLS", if mnk { "auto".into() } else { "pad".into() });
++    }
++    if switch("LEILA_DLSS_PATH").is_none() {
++        if let Some(dir) = switch("LEILA_STREAMLINE_DIR") {
++            set("LEILA_DLSS_PATH", dir);
++        }
++    }
++    if switch("LEILA_FSR_PATH").is_none() {
++        if let Some(dir) = switch("LEILA_FIDELITYFX_DIR") {
++            set("LEILA_FSR_PATH", dir);
++        }
++    }
++    if switch("LEILA_GAME_DIR").is_none() {
++        if let Some(dir) = p.exe.parent().filter(|d| !d.as_os_str().is_empty()) {
++            set("LEILA_GAME_DIR", dir.to_string_lossy().into_owned());
++        }
++    }
++    out
++}
++
++pub fn apply(p: &Play) {
++    let pairs = environment(p, &|k| std::env::var(k).ok().filter(|v| !v.is_empty()));
++    for (k, v) in pairs {
++        unsafe { std::env::set_var(k, v) };
++    }
++}
++
++fn d3d12_dir() -> Result<PathBuf> {
++    let program = std::env::current_exe().context("this program's own path")?;
++    Ok(program.parent().map(Path::to_path_buf).unwrap_or_default().join("D3D12"))
++}
++
++pub fn get_d3d12() -> Result<()> {
++    let to = d3d12_dir()?;
++    std::fs::create_dir_all(&to).with_context(|| format!("creating {}", to.display()))?;
++    let script = std::env::temp_dir().join(format!("leila-get-d3d12-{}.ps1", std::process::id()));
++    std::fs::write(&script, FETCH_D3D12).with_context(|| format!("writing {}", script.display()))?;
++    let status = std::process::Command::new("powershell.exe")
++        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
++        .arg(&script)
++        .arg("-To")
++        .arg(&to)
++        .status()
++        .context("starting Windows PowerShell")?;
++    let _ = std::fs::remove_file(&script);
++    anyhow::ensure!(
++        status.success() && to.join("D3D12Core.dll").is_file(),
++        "Microsoft's Direct3D 12 runtime did not arrive"
++    );
++    Ok(())
++}
++
++pub fn preload(paths: &[PathBuf]) -> Result<()> {
++    let game_dir = paths.first().context("no game folder given")?;
++    let cfg = leila_core::Config::load()?;
++    let manifest = std::fs::read_to_string(game_dir.join("MicrosoftGame.config")).unwrap_or_default();
++    let title = leila_hle::runtime::Title::from_manifest(&manifest);
++    let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
++    leila_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, crate::run::pipelines_dir(&cfg, &settings)?);
++    leila_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
++    let began = std::time::Instant::now();
++    let mut said: Option<u64> = None;
++    let done = leila_hle::modules::d3d12x::preload_list(&mut |made, of| {
++        if said.is_none() {
++            println!("{of} pipelines known; {of} to make, 1 processes");
++        }
++        if said != Some(made) {
++            said = Some(made);
++            println!("{made} of {of}, {} s", began.elapsed().as_secs());
++        }
++    });
++    match done {
++        Some((queued, made)) => println!("pipelines      {made} of {queued} made before the game"),
++        None => println!("pipelines      no GPU device here; the game makes them"),
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn play(args: &[&str]) -> Play {
++        #[derive(clap::Parser)]
++        struct Cli {
++            #[command(flatten)]
++            play: Play,
++        }
++        let mut all = vec!["leila"];
++        all.extend_from_slice(args);
++        <Cli as clap::Parser>::parse_from(all).play
++    }
++
++    fn env(p: &Play) -> std::collections::HashMap<String, String> {
++        environment(p, &|_| None).into_iter().collect()
++    }
++
++    #[test]
++    fn dlss_balanced_with_dlss_frame_generation() {
++        let e = env(&play(&["g.exe", "--res", "1440", "--dlss", "balanced", "--fg-type", "dlss", "--framegen", "3", "--fps", "1000"]));
++        assert_eq!(e["LEILA_RESOLUTION"], "2560x1440");
++        assert_eq!(e["LEILA_UPSCALER"], "dlss");
++        assert_eq!(e["LEILA_UPSCALER_SCALE"], "0.58");
++        assert_eq!(e["LEILA_FRAME_GENERATION"], "3");
++        assert_eq!(e["LEILA_FRAME_GENERATOR"], "dlss");
++        assert_eq!(e["LEILA_FRAME_RATE"], "1000");
++        assert!(!e.contains_key("LEILA_GAME_DIR"));
++    }
++
++    #[test]
++    fn fsr_frame_generation_on_dlss_upscaling() {
++        let e = env(&play(&["d/g.exe", "--dlss", "performance", "--fg-type", "fsr", "--framegen", "2"]));
++        assert_eq!(e["LEILA_UPSCALER"], "dlss");
++        assert_eq!(e["LEILA_FRAME_GENERATOR"], "fsr");
++        assert_eq!(e["LEILA_GAME_DIR"], "d");
++    }
++
++    #[test]
++    fn amd_gets_fsr_upscaling() {
++        let e = env(&play(&["g.exe", "--dlss", "off", "--fg-type", "fsr4"]));
++        assert_eq!(e["LEILA_UPSCALER"], "fsr");
++        assert_eq!(e["LEILA_FRAME_GENERATION"], "0");
++    }
++
++    #[test]
++    fn launcher_switches_become_settings() {
++        let e = env(&play(&[
++            "g.exe",
++            "--set",
++            "LEILA_FULLSCREEN=1",
++            "--set",
++            "LEILA_MNK=1",
++            "--set",
++            "LEILA_STREAMLINE_DIR=C:\\sl",
++            "--set",
++            "LEILA_FIDELITYFX_DIR=C:\\amd",
++        ]));
++        assert_eq!(e["LEILA_DISPLAY_MODE"], "borderless");
++        assert_eq!(e["LEILA_CONTROLS"], "auto");
++        assert_eq!(e["LEILA_DLSS_PATH"], "C:\\sl");
++        assert_eq!(e["LEILA_FSR_PATH"], "C:\\amd");
++    }
++}
+diff --git a/apps/leila/src/run.rs b/apps/leila/src/run.rs
+index 3ff023e..0d9dcc3 100644
+--- a/apps/leila/src/run.rs
++++ b/apps/leila/src/run.rs
+@@ -228,6 +228,8 @@ pub fn run(
+     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
+     crate::subrender::recording_threads(&hash, image.base());
+     bvh_builder(&image, &hash)?;
++    #[cfg(windows)]
++    leila_menu(&image, exe);
+     crate::hooks::constant_uploads(&hash, image.base());
+     crate::hooks::audio_mix_unlock(&hash, image.base());
+     crate::hooks::spatial_audio_init(&hash, image.base());
+@@ -303,7 +305,7 @@ pub fn run(
+ /// the title starts), else the cache's `pipelines`. A folder asked for that
+ /// is inside the source tree or cannot be made is said once, and the
+ /// cache's is used.
+-fn pipelines_dir(cfg: &leila_core::Config, settings: &Path) -> Result<std::path::PathBuf> {
++pub(crate) fn pipelines_dir(cfg: &leila_core::Config, settings: &Path) -> Result<std::path::PathBuf> {
+     use leila_core::config::{PipelinesFrom, cache_dir_at, pipelines_override};
+     let setting = leila_hle::settings::layer_value(settings, "pipeline_cache_dir");
+     let env = std::env::var_os("LEILA_PIPELINE_CACHE_DIR");
+@@ -1080,3 +1082,48 @@ mod quiet_title_watchdog_tests {
+         assert!(finished.load(Ordering::Acquire));
+     }
+ }
++
++#[cfg(windows)]
++fn leila_menu(image: &leila_loader::LoadedImage, exe: &Path) {
++    use leila_hle::modmenu;
++    if !leila_loader::leila_actions::wanted() {
++        return;
++    }
++    match unsafe { leila_loader::leila_actions::start(image.base(), image.info()) } {
++        Ok(said) => {
++            println!("leila menu     {said}; F4 opens it");
++            modmenu::provide(modmenu::Actions { ask: leila_ask, last: leila_loader::leila_actions::last, status: leila_status });
++            modmenu::install_font(image.base());
++            modmenu::music::set_game_dir(exe.parent().unwrap_or(Path::new(".")), image.base());
++            modmenu::start();
++        }
++        Err(why) => println!("leila menu     off: {why}"),
++    }
++}
++
++#[cfg(windows)]
++fn leila_ask(ask: leila_hle::modmenu::Ask) {
++    use leila_hle::modmenu::Ask as A;
++    use leila_loader::leila_actions::{Action, ask as queue};
++    queue(match ask {
++        A::Heal => Action::Heal,
++        A::ClearWanted => Action::ClearWanted,
++        A::SetWanted(level) => Action::SetWanted(level),
++        A::NeverWanted(on) => Action::NeverWanted(on),
++        A::Vehicle(n) => Action::Vehicle(n),
++        A::SetTime(hour, minute) => Action::SetTime(hour, minute),
++        A::ClockPaused(on) => Action::ClockPaused(on),
++        A::Weather(i) => Action::Weather(i),
++        A::WeatherFreeze => Action::WeatherFreeze,
++        A::WeatherFree => Action::WeatherFree,
++        A::SavePosition => Action::SavePosition,
++        A::TeleportSaved => Action::TeleportSaved,
++        A::TeleportForward(m) => Action::TeleportForward(m),
++    });
++}
++
++#[cfg(windows)]
++fn leila_status() -> leila_hle::modmenu::Status {
++    let i = leila_loader::leila_actions::info();
++    leila_hle::modmenu::Status { position: i.position, clock: i.clock, weather: i.weather, wanted: i.wanted }
++}
+diff --git a/crates/leila-gpu/src/pipeline.rs b/crates/leila-gpu/src/pipeline.rs
+index c3c5e71..815e239 100644
+--- a/crates/leila-gpu/src/pipeline.rs
++++ b/crates/leila-gpu/src/pipeline.rs
+@@ -1024,6 +1024,10 @@ pub(crate) fn prepare_host() {
+ /// At the end of a run: the pipelines' blobs still queued are written
+ /// (`blobs::end`), and the title's creations the lists on disk lack
+ /// (`created::save`).
++pub fn preload_list(each: &mut dyn FnMut(u64, u64)) -> Option<(usize, u64)> {
++    make::preload_list(each)
++}
++
+ pub fn save_pipeline_cache() {
+     blobs::end();
+     blobs::save_created();
+diff --git a/crates/leila-gpu/src/pipeline/make.rs b/crates/leila-gpu/src/pipeline/make.rs
+index 1d4d756..a12baad 100644
+--- a/crates/leila-gpu/src/pipeline/make.rs
++++ b/crates/leila-gpu/src/pipeline/make.rs
+@@ -2567,6 +2567,54 @@ fn preload_done(made: u64) {
+     std::process::exit(0);
+ }
+ 
++pub(crate) fn preload_list(each: &mut dyn FnMut(u64, u64)) -> Option<(usize, u64)> {
++    crate::host::host()?;
++    HOLD.store(true, Ordering::Relaxed);
++    super::manifest::load();
++    let with_variant = super::created::quads();
++    let from = FINISHED.load(Ordering::Relaxed);
++    let mut queued = 0usize;
++    let read = super::blobs::dir().map(|dir| {
++        super::created::read_listed(dir, |pending| {
++            let p = shared(pending);
++            queue(&p);
++            queued += 1;
++            if let Some(g) = p.graphics.as_deref()
++                && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
++            {
++                queue(&shared(Pending::quad_of(&p)));
++                queued += 1;
++            }
++            p
++        })
++    });
++    match read {
++        Some(Ok(read)) => {
++            super::created::seed(read);
++        }
++        Some(Err(e)) => tracing::warn!(error = %e, "pipelines: the listed creations could not be read"),
++        None => {}
++    }
++    LISTED_QUEUED.store(true, Ordering::Relaxed);
++    let made = loop {
++        let waiting = WAITING.load(Ordering::Relaxed);
++        let made = FINISHED.load(Ordering::Relaxed).saturating_sub(from);
++        each(made, made + waiting);
++        if waiting == 0 {
++            break made;
++        }
++        std::thread::sleep(Duration::from_millis(500));
++    };
++    HOLD.store(false, Ordering::Relaxed);
++    super::blobs::save_created();
++    let limit = Duration::from_secs(PRELOAD_FLUSH_S);
++    let began = Instant::now();
++    while !flushed(super::blobs::queued_writes(), began.elapsed(), limit) {
++        std::thread::sleep(Duration::from_millis(100));
++    }
++    Some((queued, made))
++}
++
+ const PRELOAD_FLUSH_S: u64 = 120;
+ 
+ /// Whether `LEILA_PRELOAD`'s value asks for a preload run, which leaves
+diff --git a/crates/leila-hle/src/modules/d3d12x.rs b/crates/leila-hle/src/modules/d3d12x.rs
+index 4dcee51..d2b0ffe 100644
+--- a/crates/leila-hle/src/modules/d3d12x.rs
++++ b/crates/leila-hle/src/modules/d3d12x.rs
+@@ -44,7 +44,7 @@ pub fn use_shader_cache(dir: std::path::PathBuf, pipelines: std::path::PathBuf)
+ }
+ 
+ pub use leila_gpu::pipeline::{
+-    configure_graphics_pipeline_residency, render_phases_hooked, save_pipeline_cache, stacks_at_stall,
++    configure_graphics_pipeline_residency, preload_list, render_phases_hooked, save_pipeline_cache, stacks_at_stall,
+     wait_until_all_made,
+ };
+ /// Our own compiled shaders in place of translations, for the run's start and the offline
+diff --git a/scripts/get-d3d12.ps1 b/scripts/get-d3d12.ps1
+new file mode 100644
+index 0000000..c49918f
+--- /dev/null
++++ b/scripts/get-d3d12.ps1
+@@ -0,0 +1,51 @@
++param(
++    [string]$Version = '1.614.1',
++    [string]$To = ''
++)
++$ErrorActionPreference = 'Stop'
++$ProgressPreference = 'SilentlyContinue'
++[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
++$dir = if ($To) { $To } else { Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')).Path 'target\release\D3D12' }
++$core = '8A23D826B25B4329522FF451CB52B7F2B34D7F2913CFEB878371CE8BD765FE2D'
++$package = '9880AA91602DD51DD6CF7911A2BCA7A2323513B15338573CDE014B3356EEAFF2'
++$url = "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/$Version/microsoft.direct3d.d3d12.$Version.nupkg"
++
++$target = Join-Path $dir 'D3D12Core.dll'
++if ((Test-Path $target) -and (Get-FileHash $target -Algorithm SHA256).Hash -eq $core) {
++    Write-Host "Microsoft's Direct3D 12 runtime $Version is already in $dir"
++    exit 0
++}
++Write-Host "Microsoft's Direct3D 12 runtime $Version (the Agility SDK), from nuget.org (about 22 MB):"
++New-Item -ItemType Directory -Force $dir | Out-Null
++$part = Join-Path $dir "microsoft.direct3d.d3d12.$Version.nupkg.part"
++try {
++    if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
++        & curl.exe --location --fail --silent --show-error --progress-bar --output $part $url
++        if ($LASTEXITCODE -ne 0) { throw "could not get $url" }
++    } else {
++        Invoke-WebRequest -Uri $url -OutFile $part -UseBasicParsing
++    }
++    $hash = (Get-FileHash $part -Algorithm SHA256).Hash
++    if ($hash -ne $package) { throw "the package is not the one this build was tested with (SHA-256 $hash); not kept" }
++    Add-Type -AssemblyName System.IO.Compression.FileSystem
++    $zip = [IO.Compression.ZipFile]::OpenRead($part)
++    try {
++        $entry = $zip.Entries | Where-Object FullName -eq 'build/native/bin/x64/D3D12Core.dll'
++        if (-not $entry) { throw 'the package has no build/native/bin/x64/D3D12Core.dll' }
++        $dll = "$target.part"
++        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dll, $true)
++        $lic = $zip.Entries | Where-Object FullName -eq 'LICENSE.txt'
++        if ($lic) { [IO.Compression.ZipFileExtensions]::ExtractToFile($lic, (Join-Path $dir 'microsoft-d3d12-license.txt'), $true) }
++    } finally { $zip.Dispose() }
++    $hash = (Get-FileHash $dll -Algorithm SHA256).Hash
++    if ($hash -ne $core) { Remove-Item $dll -Force; throw "D3D12Core.dll is not the file this build was tested with (SHA-256 $hash); not kept" }
++    $sig = Get-AuthenticodeSignature $dll
++    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notlike 'CN=Microsoft Corporation,*') {
++        Remove-Item $dll -Force; throw "D3D12Core.dll is not validly signed by Microsoft ($($sig.Status)); not kept"
++    }
++    Move-Item $dll $target -Force
++} finally {
++    Remove-Item $part -Force -ErrorAction SilentlyContinue
++}
++Write-Host ('  D3D12Core.dll  {0:N1} MB, signed by Microsoft' -f ((Get-Item $target).Length / 1MB))
++Write-Host "  in $dir (licence: microsoft-d3d12-license.txt beside it)"

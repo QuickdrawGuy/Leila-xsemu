@@ -36,8 +36,8 @@ function Line<T extends string | boolean>({
   );
 }
 
-const PRESET: Record<string, string> = { max: "Max perf.", low: "Low", medium: "Medium", high: "High", custom: "Custom" };
-const DLSS: Record<string, string> = { off: "Off", quality: "Quality", balanced: "Balanced", performance: "Perf.", ultraperformance: "Ultra perf. (experimental)", dlaa: "DLAA" };
+const PRESET: Record<string, string> = { max: "Lowest", low: "Low", medium: "Medium", high: "High", custom: "Custom" };
+const QUALITY: Record<string, string> = { dlaa: "Native", quality: "Quality", balanced: "Balanced", performance: "Perf.", ultraperformance: "Ultra perf." };
 const FRAMES: Record<string, string> = { off: "Off", dlss: "DLSS", fsr: "FSR" };
 
 export function QuickSettings({
@@ -62,7 +62,9 @@ export function QuickSettings({
   const dlssFrames = Boolean(gpu && /RTX\s*(30|40|50)\d\d/i.test(gpu.name));
   const set = (patch: Partial<Options>) => onChange({ ...o, ...patch });
   const preset = ["max", "low", "medium", "high"].includes(o.preset) ? o.preset : "custom";
-  const dlss = rtx ? o.dlss : "off";
+  const up = ["auto", "dlss", "fsr", "off"].includes(o.upscaler) ? (o.upscaler === "dlss" && !rtx ? "fsr" : o.upscaler) : "auto";
+  const upName = up === "off" ? "off" : up === "fsr" || !rtx ? "FSR" : "DLSS";
+  const quality = QUALITY[o.dlss] ? o.dlss : "quality";
   const onOff: Pick<boolean>[] = [
     { value: true, label: "On" },
     { value: false, label: "Off" },
@@ -88,7 +90,7 @@ export function QuickSettings({
           </span>
           <span>
             <Sparkles size={12} />
-            {dlss === "off" ? "No DLSS" : `DLSS ${DLSS[dlss] ?? dlss}`}
+            {upName === "off" ? "No upscaler" : `${upName} ${QUALITY[quality]}`}
           </span>
           <span>
             <Layers size={12} />
@@ -116,7 +118,7 @@ export function QuickSettings({
             disabled={locked}
             onPick={(v) => v !== "custom" && onPreset(v)}
             picks={[
-              { value: "max", label: "Max perf." },
+              { value: "max", label: "Lowest" },
               { value: "low", label: "Low" },
               { value: "medium", label: "Medium" },
               { value: "high", label: "High" },
@@ -124,23 +126,22 @@ export function QuickSettings({
           />
           <Line
             icon={<Sparkles size={13} />}
-            label="DLSS"
-            value={dlss}
-            disabled={locked || !rtx}
-            onPick={(v) => set({ dlss: v, frameGen: v === "off" ? "off" : o.frameGen })}
+            label={upName === "off" ? "Upscaling" : upName}
+            value={up === "off" ? "off" : quality}
+            disabled={locked}
+            onPick={(v) => (v === "off" ? set({ upscaler: "off", frameGen: "off" }) : set({ upscaler: up === "off" ? "auto" : up, dlss: v }))}
             picks={[
               { value: "off", label: "Off" },
               { value: "quality", label: "Quality" },
               { value: "balanced", label: "Balanced" },
               { value: "performance", label: "Perf." },
-              { value: "ultraperformance", label: "Ultra (exp.)" },
             ]}
           />
           <Line
             icon={<Layers size={13} />}
             label="Frame gen"
             value={o.frameGen}
-            disabled={locked || (rtx && o.dlss === "off")}
+            disabled={locked || up === "off"}
             onPick={(v) => set({ frameGen: v })}
             picks={[
               { value: "off", label: "Off" },

@@ -1,6 +1,6 @@
 import { FolderPlus, Play } from "lucide-react";
 import { CSSProperties, PointerEvent, useRef } from "react";
-import logo from "../assets/logo.png";
+import poster from "../assets/card-art.jpg";
 
 const cover = Object.values(import.meta.glob<string>("../assets/local/cover.*", { eager: true, query: "?url", import: "default" }))[0];
 
@@ -51,7 +51,7 @@ export function LaunchCard({
         <span className="launch-card-edge" />
         <span className="launch-card-face">
           <span className="launch-card-art">
-            {cover ? <img src={cover} alt="" /> : <img className="launch-card-logo" src={logo} alt="" />}
+            {cover ? <img src={cover} alt="" /> : <img className="launch-card-poster" src={poster} alt="" />}
             <span className="launch-card-foil" />
             <span className="launch-card-tag">
               <i /> {mode === "running" ? "LIVE" : "No. 01"}

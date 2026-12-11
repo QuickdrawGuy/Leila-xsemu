@@ -1,0 +1,21 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 03:30:18 +0000
+Subject: [PATCH] Window black until the first present
+
+---
+ crates/leila-gpu/src/host.rs | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/crates/leila-gpu/src/host.rs b/crates/leila-gpu/src/host.rs
+index 88444b9..2a24e4c 100644
+--- a/crates/leila-gpu/src/host.rs
++++ b/crates/leila-gpu/src/host.rs
+@@ -18980,6 +18980,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
+             hCursor: LoadCursorW(None, IDC_ARROW)?,
+             hIcon: own_icon(32),
+             hIconSm: own_icon(16),
++            hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(windows::Win32::Graphics::Gdi::GetStockObject(windows::Win32::Graphics::Gdi::BLACK_BRUSH).0),
+             ..Default::default()
+         };
+         RegisterClassExW(&class);

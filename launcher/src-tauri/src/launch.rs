@@ -4,7 +4,7 @@ use regex::Regex;
 use serde::Serialize;
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
@@ -32,6 +32,7 @@ pub struct Status {
 pub struct Shared {
     pub child: Mutex<Option<Child>>,
     pub busy: Mutex<bool>,
+    pub engine: Mutex<Option<PathBuf>>,
 }
 
 pub fn emit_progress(app: &AppHandle, stage: &str, label: &str, detail: String, current: u64, total: u64) {
@@ -54,7 +55,31 @@ pub fn streamline_dir(cfg: &Config) -> std::path::PathBuf {
 }
 
 pub fn wants_dlss(cfg: &Config, specs: &system::Specs) -> bool {
-    cfg.options.dlss != "off" && specs.gpu.as_ref().is_some_and(|g| g.vendor == "NVIDIA")
+    matches!(cfg.options.upscaler.as_str(), "auto" | "dlss") && specs.gpu.as_ref().is_some_and(|g| g.vendor == "NVIDIA")
+}
+
+pub fn upscaler(cfg: &Config, specs: &system::Specs) -> &'static str {
+    match cfg.options.upscaler.as_str() {
+        "off" => "off",
+        "fsr" => "fsr",
+        _ if dlss_card(specs) && wants_dlss(cfg, specs) && download::streamline_ready(&streamline_dir(cfg)) => "dlss",
+        _ => "fsr",
+    }
+}
+
+fn quality(cfg: &Config) -> &str {
+    let q = cfg.options.dlss.as_str();
+    if ["dlaa", "quality", "balanced", "performance", "ultraperformance"].contains(&q) { q } else { "quality" }
+}
+
+pub fn render_scale(mode: &str) -> &'static str {
+    match mode {
+        "dlaa" => "1",
+        "balanced" => "0.58",
+        "performance" => "0.5",
+        "ultraperformance" => "0.333",
+        _ => "0.667",
+    }
 }
 
 fn rtx_series(specs: &system::Specs) -> Option<u32> {
@@ -73,25 +98,12 @@ fn dlss_card(specs: &system::Specs) -> bool {
     rtx_series(specs).is_some()
 }
 
-fn amd_switches(specs: &system::Specs) -> &'static [(&'static str, &'static str)] {
-    if specs.gpu.as_ref().is_some_and(|g| g.vendor == "AMD") {
-        &[("LEILA_VIEW_START_REMAINDER", "0"), ("LEILA_SIZE_FROM_TABLE", "1"), ("LEILA_RELAY_COPY", "0")]
-    } else {
-        &[]
-    }
-}
-
 pub fn environment(cfg: &Config, specs: &system::Specs) -> Vec<(String, String)> {
     let mut env = vec![
-        ("LEILA_HOME".to_string(), cfg.home_dir().to_string_lossy().into_owned()),
         ("LEILA_CACHE_DIR".to_string(), cfg.cache_dir().to_string_lossy().into_owned()),
-        ("LEILA_CACHE_DIR_PICKED".to_string(), "1".to_string()),
         ("LEILA_DATA_DIR".to_string(), cfg.data_dir().to_string_lossy().into_owned()),
         ("LEILA_FIDELITYFX_DIR".to_string(), engine::fsr_dir(&cfg.install_dir).to_string_lossy().into_owned()),
     ];
-    for (k, v) in amd_switches(specs) {
-        env.push((k.to_string(), v.to_string()));
-    }
     let sl = streamline_dir(cfg);
     if wants_dlss(cfg, specs) && download::streamline_ready(&sl) {
         env.push(("LEILA_STREAMLINE_DIR".to_string(), sl.to_string_lossy().into_owned()));
@@ -103,38 +115,40 @@ pub fn switches(cfg: &Config, specs: &system::Specs) -> Vec<(String, String)> {
     let o = &cfg.options;
     let mut out: Vec<(String, String)> = Vec::new();
     let mut set = |k: &str, v: String| out.push((k.to_string(), v));
-    set("LEILA_LAUNCHER", "1".into());
-    set("LEILA_FIRST_START_PRELOAD", "0".into());
-    set("LEILA_FILL_TITLE", "1".into());
-    set("LEILA_AMBIENT", format!("{:.2}", o.ambient.clamp(0.0, 2.0)));
-    set("LEILA_WATER_LIGHT", if o.water_light { "1".into() } else { "0".into() });
-    if !matches!(o.preset.as_str(), "medium" | "high") {
-        set("LEILA_LOD_SCALE", format!("{:.3}", o.graphics.detail_distance.clamp(0.05, 1.0)));
-        set("LEILA_SMALL_CULL", format!("{:.3}", o.graphics.small_objects.clamp(0.25, 16.0)));
-    }
+    set("LEILA_TEXTURE_DETAIL", o.texture_detail.min(2).to_string());
     set("LEILA_MOD_MENU", if o.mod_menu { "1".into() } else { "0".into() });
-    set("LEILA_RT_HARDWARE", "0".into());
-    for (k, v) in amd_switches(specs) {
-        set(k, (*v).into());
+    set("LEILA_LAUNCHER", "1".into());
+    if o.hdr {
+        set("LEILA_HDR", "1".into());
     }
-    if o.ray_tracing {
-        set("LEILA_BVH_BUILDER", "1".into());
+    match upscaler(cfg, specs) {
+        "dlss" => {
+            if o.dlss_model == "classic" {
+                set("LEILA_DLSS_PRESET", "E".into());
+            }
+        }
+        other => {
+            set("LEILA_UPSCALER", other.into());
+            if other != "off" {
+                set("LEILA_UPSCALER_SCALE", render_scale(quality(cfg)).into());
+            }
+        }
     }
     if o.fullscreen {
         set("LEILA_FULLSCREEN", "1".into());
     }
     if o.mouse_keyboard {
         set("LEILA_MNK", "1".into());
-        set("LEILA_MNK_BINDINGS", cfg.install_dir.join("bindings.ini").to_string_lossy().into_owned());
-        set("LEILA_MOUSE_CAPTURE", "1".into());
     }
-    if o.english_keyboard {
-        set("LEILA_IME_ENGLISH", "1".into());
+    if cfg.options.profile_run {
+        set("LEILA_CARD_TIMES", "1".into());
     }
-    set("LEILA_SAVE_CAPTURE", cfg.install_dir.join("saves-json").to_string_lossy().into_owned());
     let dlss = wants_dlss(cfg, specs) && download::streamline_ready(&streamline_dir(cfg));
     if dlss && wants_mfg_unlocker(cfg, specs) && download::mfg_unlocker_ready(&mfg_unlocker_dir(cfg)).is_some() {
         set("LEILA_MFG_UNLOCKER", "1".into());
+    }
+    if dlss && o.frame_gen == "dlss" && rtx_series(specs).is_some_and(|s| s >= 4) {
+        set("LEILA_FG_BACKEND", if o.frame_pacing == "leila" { "ngx".into() } else { "streamline".into() });
     }
     out
 }
@@ -146,12 +160,13 @@ pub fn play_args(cfg: &Config, specs: &system::Specs, game_exe: &Path) -> Vec<St
         args.push("--series-s".into());
     }
     let res = match o.resolution.as_str() {
-        r @ ("1440" | "1080to1440") => r,
+        r @ ("1080" | "1440" | "1080to1440") => r,
         _ => "4k",
     };
     args.extend(["--res".into(), res.into()]);
-    let dlss = wants_dlss(cfg, specs) && download::streamline_ready(&streamline_dir(cfg));
-    let mode = if dlss && ["dlaa", "quality", "balanced", "performance", "ultraperformance"].contains(&o.dlss.as_str()) { o.dlss.as_str() } else { "off" };
+    let up = upscaler(cfg, specs);
+    let dlss = up == "dlss";
+    let mode = if dlss { quality(cfg) } else { "off" };
     args.extend(["--dlss".into(), mode.into()]);
     let wants_fg = o.frame_gen != "off";
     let times = o.frame_gen_x.clamp(2, 4).to_string();
@@ -161,7 +176,7 @@ pub fn play_args(cfg: &Config, specs: &system::Specs, game_exe: &Path) -> Vec<St
         ("fsr4", wants_fg.then(|| "2".to_string()))
     } else if mode != "off" && o.frame_gen == "dlss" && dlss_framegen {
         ("dlss", Some(times))
-    } else if mode != "off" && mode != "dlaa" && wants_fg {
+    } else if up != "off" && quality(cfg) != "dlaa" && wants_fg {
         ("fsr", Some("2".to_string()))
     } else {
         ("auto", None)
@@ -266,12 +281,12 @@ fn preload(app: &AppHandle, shared: &Shared, cfg: &Config, specs: &system::Specs
     let errors = std::fs::File::create(path.with_extension("err.log")).map(Stdio::from).unwrap_or_else(|_| Stdio::null());
     let mut cmd = command(cfg, specs, &exe);
     cmd.arg("preload").arg(game_dir).env("NO_COLOR", "1").stdout(Stdio::piped()).stderr(errors);
-    let starter = engine::dir(&cfg.install_dir).join("starter-pipelines.bin");
-    let use_starter = cfg.options.starter_pipelines == Some(true) && starter.is_file();
-    if use_starter {
-        cmd.env("LEILA_STARTER", &starter);
+    if std::env::var_os("LEILA_PRELOAD_THREADS").is_none() {
+        let amd = specs.gpu.as_ref().is_some_and(|g| g.vendor == "AMD");
+        cmd.env("LEILA_PRELOAD_THREADS", preload_threads_for(specs.threads, specs.ram_mb / 1024, amd).to_string());
     }
     let mut child = cmd.spawn().map_err(|e| format!("could not start the engine: {e}"))?;
+    *shared.engine.lock().unwrap() = Some(exe.clone());
     let stdout = child.stdout.take().ok_or("no output from the engine")?;
     *shared.child.lock().unwrap() = Some(child);
 
@@ -281,17 +296,12 @@ fn preload(app: &AppHandle, shared: &Shared, cfg: &Config, specs: &system::Specs
     let library_total = Regex::new(r"^into the pipeline library: (\d+) pipelines").unwrap();
     let library = Regex::new(r"^(\d+) of (\d+) in the library").unwrap();
     let mut pipelines_total = 0u64;
-    if use_starter {
-        emit_progress(app, "preload", "Adding starter pipelines", "Finding their shaders in your game files".into(), 0, 0);
-    } else {
-        emit_progress(app, "preload", "Translating shaders", "Starting".into(), 0, 0);
-    }
+    let mut pace = Pace::default();
+    emit_progress(app, "preload", "Translating shaders", "Starting".into(), 0, 0);
     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
         let _ = writeln!(log, "{line}");
         let line = line.trim();
-        if line.starts_with("starter pipelines:") {
-            emit_progress(app, "preload", "Translating shaders", "Starting".into(), 0, 0);
-        } else if let Some(c) = shaders.captures(line) {
+        if let Some(c) = shaders.captures(line) {
             let n: u64 = c[1].parse().unwrap_or(0);
             emit_progress(app, "preload", "Translating shaders", format!("{n} shaders translated so far (about 25,800 in all)"), n, 0);
         } else if let Some(c) = to_make.captures(line) {
@@ -299,7 +309,8 @@ fn preload(app: &AppHandle, shared: &Shared, cfg: &Config, specs: &system::Specs
             emit_progress(app, "preload", "Building pipelines", format!("0 of {pipelines_total}"), 0, pipelines_total);
         } else if let Some(c) = made.captures(line) {
             let (n, t): (u64, u64) = (c[1].parse().unwrap_or(0), c[2].parse().unwrap_or(pipelines_total));
-            emit_progress(app, "preload", "Building pipelines", format!("{n} of {t}"), n, t);
+            let left = pace.left(std::time::Instant::now(), n, t).map(|s| format!(", {}", time_left(s))).unwrap_or_default();
+            emit_progress(app, "preload", "Building pipelines", format!("{n} of {t}{left}"), n, t);
         } else if let Some(c) = library_total.captures(line) {
             let t: u64 = c[1].parse().unwrap_or(0);
             emit_progress(app, "preload", "Storing loading pipelines", format!("0 of {t}"), 0, t);
@@ -338,13 +349,47 @@ impl Drop for Hidden<'_> {
     }
 }
 
-fn engine_running() -> bool {
-    Command::new("tasklist")
-        .args(["/FI", "IMAGENAME eq leila.exe", "/NH"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("leila.exe"))
-        .unwrap_or(false)
+fn same_file(a: &Path, b: &Path) -> bool {
+    let a = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let b = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+fn engine_pids(exe: &Path) -> Vec<u32> {
+    use windows::Win32::Foundation::{CloseHandle, MAX_PATH};
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+    let me = std::process::id();
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
+        let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snap, &mut entry).is_ok();
+        while more {
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            if entry.th32ProcessID != me && name.eq_ignore_ascii_case("leila.exe") {
+                if let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, entry.th32ProcessID) {
+                    let mut buf = [0u16; MAX_PATH as usize * 4];
+                    let mut size = buf.len() as u32;
+                    if QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut size).is_ok() {
+                        let path = PathBuf::from(String::from_utf16_lossy(&buf[..size as usize]));
+                        if same_file(&path, exe) {
+                            out.push(entry.th32ProcessID);
+                        }
+                    }
+                    let _ = CloseHandle(process);
+                }
+            }
+            more = Process32NextW(snap, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    out
+}
+
+fn engine_running(exe: &Path) -> bool {
+    !engine_pids(exe).is_empty()
 }
 
 const OURS: [&str; 6] = ["LEILA_MENU_CONSOLE", "LEILA_MENU_DLSS", "LEILA_MENU_FG_TYPE", "LEILA_MENU_FPS", "LEILA_MENU_FRAMEGEN", "LEILA_MENU_RES"];
@@ -368,15 +413,40 @@ fn leave_ours_to_us(cfg: &Config) {
     }
 }
 
+fn nvidia_shader_heap(cfg: &Config, specs: &system::Specs, exe: &Path) {
+    let Some(gpu) = specs.gpu.as_ref().filter(|g| g.vendor == "NVIDIA") else { return };
+    let mark = cfg.install_dir.join("nv-heap-asked");
+    if mark.exists() {
+        return;
+    }
+    let Ok(out) = Command::new(exe).arg("nv-profile").creation_flags(CREATE_NO_WINDOW).output() else { return };
+    let text = String::from_utf8_lossy(&out.stdout);
+    if !text.contains("shader heap not set") {
+        return;
+    }
+    let mb = if gpu.vram_mb >= 11_000 { 2048 } else { 1024 };
+    let path = exe.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "Start-Process -FilePath '{path}' -ArgumentList 'nv-profile','--mb','{mb}' -Verb RunAs -WindowStyle Hidden -Wait"
+    );
+    let _ = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    let _ = std::fs::write(&mark, b"1");
+}
+
 fn play(app: &AppHandle, shared: &Shared, cfg: &Config, specs: &system::Specs, game_dir: &Path) -> Result<(), String> {
     let exe = engine::exe(&cfg.install_dir);
     leave_ours_to_us(cfg);
+    nvidia_shader_heap(cfg, specs, &exe);
     let (_, log) = log_file(cfg, "game")?;
     let err = log.try_clone().map_err(|e| e.to_string())?;
     let mut cmd = command(cfg, specs, &exe);
     cmd.args(play_args(cfg, specs, &game_dir.join(GAME_EXE))).stdin(Stdio::null()).stdout(Stdio::from(log)).stderr(Stdio::from(err));
     let child = cmd.spawn().map_err(|e| format!("could not start the game: {e}"))?;
     *shared.child.lock().unwrap() = Some(child);
+    *shared.engine.lock().unwrap() = Some(exe.clone());
     let _hidden = Hidden::new(app);
     emit_status(app, "running", "Playing");
     loop {
@@ -391,7 +461,7 @@ fn play(app: &AppHandle, shared: &Shared, cfg: &Config, specs: &system::Specs, g
             None => return Ok(()),
         }
     }
-    while engine_running() {
+    while engine_running(&exe) {
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
     Ok(())
@@ -423,6 +493,9 @@ fn steps(app: &AppHandle, shared: &Shared, start_game: bool) -> Result<(), Strin
     emit_status(app, "preparing", "Getting ready");
     prune_logs(&cfg);
 
+    if engine_running(&engine::exe(&cfg.install_dir)) {
+        return Err("Leila is already running or building shaders. Wait for it, or close it first.".into());
+    }
     emit_progress(app, "engine", "Unpacking the engine", String::new(), 0, 0);
     engine::unpack(&cfg.install_dir)?;
 
@@ -450,8 +523,9 @@ fn steps(app: &AppHandle, shared: &Shared, start_game: bool) -> Result<(), Strin
     }
 
     let core = engine::dir(&cfg.install_dir).join("D3D12").join("D3D12Core.dll");
-    if specs.os_build < 22000 && !core.is_file() {
-        emit_progress(app, "download", "Downloading Microsoft's Direct3D 12 runtime (Windows 10)", "About 22 MB, once".into(), 0, 0);
+    let must = specs.os_build < 22000;
+    if std::fs::metadata(&core).map_or(true, |m| m.len() != AGILITY_CORE_SIZE) {
+        emit_progress(app, "download", "Downloading Microsoft's Direct3D 12 runtime", "About 35 MB, once".into(), 0, 0);
         let exe = engine::exe(&cfg.install_dir);
         let status = command(&cfg, &specs, &exe)
             .arg("get-d3d12")
@@ -459,7 +533,7 @@ fn steps(app: &AppHandle, shared: &Shared, start_game: bool) -> Result<(), Strin
             .stderr(Stdio::null())
             .status()
             .map_err(|e| format!("could not start the engine: {e}"))?;
-        if !status.success() || !core.is_file() {
+        if must && (!status.success() || !core.is_file()) {
             return Err("Windows 10 needs Microsoft's Direct3D 12 runtime beside the engine, and it could not be downloaded. Check the internet connection and try again.".into());
         }
     }
@@ -469,10 +543,8 @@ fn steps(app: &AppHandle, shared: &Shared, start_game: bool) -> Result<(), Strin
 
     let version = engine::version().unwrap_or_default();
     let translator = engine::translator().unwrap_or_default();
-    let starter_size = std::fs::metadata(engine::dir(&cfg.install_dir).join("starter-pipelines.bin")).map(|m| m.len()).unwrap_or(0);
-    let starter_mark = format!("{translator}+{starter_size}");
-    let starter_wanted = cfg.options.starter_pipelines == Some(true) && cfg.starter_done.as_deref() != Some(starter_mark.as_str());
-    let done = cfg.preloaded.as_deref().is_some_and(|p| p == translator || p == version) && !starter_wanted;
+    let mark = |cfg: &Config| format!("{translator}+{}", created_size(cfg));
+    let done = cfg.preloaded.as_deref() == Some(mark(&cfg).as_str()) && !version.is_empty();
     if !done {
         emit_status(app, "preparing", "Preloading shaders. The first time takes a while.");
         let mut tries = 0;
@@ -494,13 +566,7 @@ fn steps(app: &AppHandle, shared: &Shared, start_game: bool) -> Result<(), Strin
             break;
         }
         cfg = Config::load();
-        if cfg.options.starter_pipelines == Some(true) {
-            cfg.starter_done = Some(starter_mark);
-        }
-        cfg.preloaded = Some(translator);
-        cfg.save()?;
-    } else if cfg.preloaded.as_deref() != Some(translator.as_str()) {
-        cfg.preloaded = Some(translator);
+        cfg.preloaded = Some(mark(&cfg));
         cfg.save()?;
     }
 
@@ -513,6 +579,59 @@ fn steps(app: &AppHandle, shared: &Shared, start_game: bool) -> Result<(), Strin
     Ok(())
 }
 
+const AGILITY_CORE_SIZE: u64 = 4_874_024;
+
+fn preload_threads_for(threads: usize, ram_gb: u64, amd: bool) -> usize {
+    let n = preload_threads(threads, ram_gb);
+    if amd { n.min(8) } else { n }
+}
+
+fn preload_threads(threads: usize, ram_gb: u64) -> usize {
+    let by_memory = (ram_gb.saturating_sub(4) * 2).max(2) as usize;
+    threads.saturating_sub(2).clamp(2, 24).min(by_memory)
+}
+
+#[derive(Default)]
+struct Pace {
+    seen: std::collections::VecDeque<(std::time::Instant, u64)>,
+}
+
+impl Pace {
+    fn left(&mut self, now: std::time::Instant, done: u64, of: u64) -> Option<u64> {
+        self.seen.push_back((now, done));
+        while self.seen.len() > 2 && now.duration_since(self.seen[1].0).as_secs() >= 120 {
+            self.seen.pop_front();
+        }
+        let &(first, from) = self.seen.front()?;
+        if now.duration_since(first).as_secs() < 120 || done <= from {
+            return None;
+        }
+        let &(mid, at_mid) = self.seen.iter().rev().find(|(t, _)| now.duration_since(*t).as_secs() >= 60)?;
+        let rate = |a: (std::time::Instant, u64), b: (std::time::Instant, u64)| {
+            let secs = b.0.duration_since(a.0).as_secs_f64();
+            (secs > 0.0).then(|| b.1.saturating_sub(a.1) as f64 / secs)
+        };
+        let before = rate((first, from), (mid, at_mid))?;
+        let last = rate((mid, at_mid), (now, done))?;
+        if last <= 0.0 || before <= 0.0 || last > before * 1.3 {
+            return None;
+        }
+        Some((of.saturating_sub(done) as f64 / last) as u64)
+    }
+}
+
+fn time_left(secs: u64) -> String {
+    match secs {
+        0..=89 => "less than 2 minutes left".into(),
+        90..=5399 => format!("about {} minutes left", (secs + 30) / 60),
+        _ => format!("about {} h {:02} min left", secs / 3600, (secs % 3600) / 60),
+    }
+}
+
+fn created_size(cfg: &Config) -> u64 {
+    std::fs::metadata(cfg.cache_dir().join("pipelines").join("created-pipelines.bin")).map_or(0, |m| m.len())
+}
+
 pub fn stop(shared: &Shared) {
     if let Some(child) = shared.child.lock().unwrap().take() {
         let _ = Command::new("taskkill")
@@ -520,8 +639,11 @@ pub fn stop(shared: &Shared) {
             .creation_flags(CREATE_NO_WINDOW)
             .status();
     }
-    if engine_running() {
-        let _ = Command::new("taskkill").args(["/F", "/IM", "leila.exe"]).creation_flags(CREATE_NO_WINDOW).status();
+    let engine = shared.engine.lock().unwrap().clone();
+    if let Some(exe) = engine {
+        for pid in engine_pids(&exe) {
+            let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &pid.to_string()]).creation_flags(CREATE_NO_WINDOW).status();
+        }
     }
 }
 
@@ -565,7 +687,7 @@ mod tests {
         cfg.options.frame_gen = "fsr".into();
         assert!(!wants_mfg_unlocker(&cfg, &specs("NVIDIA GeForce RTX 3080")));
         cfg.options.frame_gen = "dlss".into();
-        cfg.options.dlss = "off".into();
+        cfg.options.upscaler = "off".into();
         assert!(!wants_mfg_unlocker(&cfg, &specs("NVIDIA GeForce RTX 3080")));
     }
 
@@ -576,7 +698,42 @@ mod tests {
         cfg.options.frame_gen = "dlss".into();
         let args = play_args(&cfg, &specs("NVIDIA GeForce RTX 3080"), Path::new("game.exe"));
         assert!(!args.iter().any(|a| a.starts_with("LEILA_MFG_UNLOCKER")));
-        assert!(!args.iter().any(|a| a == "--framegen"));
+        assert!(!args.windows(2).any(|w| w[0] == "--fg-type" && w[1] == "dlss"));
+    }
+
+    #[test]
+    fn the_preload_takes_most_threads_within_memory() {
+        assert_eq!(preload_threads(16, 15), 14);
+        assert_eq!(preload_threads(16, 8), 8);
+        assert_eq!(preload_threads(16, 32), 14);
+        assert_eq!(preload_threads(4, 8), 2);
+        assert_eq!(preload_threads(32, 64), 24);
+        assert_eq!(preload_threads_for(16, 31, true), 8);
+        assert_eq!(preload_threads_for(16, 31, false), 14);
+    }
+
+    #[test]
+    fn the_time_left_follows_the_recent_pace() {
+        let start = std::time::Instant::now();
+        let at = |s: u64| start + std::time::Duration::from_secs(s);
+        let mut p = Pace::default();
+        assert_eq!(p.left(start, 0, 10_000), None);
+        assert_eq!(p.left(at(60), 100, 10_000), None);
+        assert_eq!(p.left(at(120), 200, 10_000), Some(9800 * 60 / 100));
+        assert_eq!(time_left(900), "about 15 minutes left");
+        assert_eq!(time_left(9000), "about 2 h 30 min left");
+    }
+
+    #[test]
+    fn no_time_left_while_the_pace_still_climbs() {
+        let start = std::time::Instant::now();
+        let at = |s: u64| start + std::time::Duration::from_secs(s);
+        let mut p = Pace::default();
+        p.left(start, 0, 90_000);
+        p.left(at(60), 500, 90_000);
+        assert_eq!(p.left(at(120), 2500, 90_000), None);
+        p.left(at(180), 4500, 90_000);
+        assert_eq!(p.left(at(240), 6500, 90_000), Some((90_000 - 6500) * 60 / 2000));
     }
 
     #[test]

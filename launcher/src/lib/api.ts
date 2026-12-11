@@ -28,17 +28,20 @@ export type Options = {
   preset: string;
   console: string;
   resolution: string;
+  upscaler: string;
   dlss: string;
+  dlssModel: string;
   frameGen: string;
   frameGenX: number;
+  framePacing: string;
   fpsCap: number;
-  waterLight: boolean;
-  ambient: number;
+  textureDetail: number;
   watchdogOff: boolean;
   profileRun: boolean;
   modMenu: boolean;
-  rayTracing: boolean;
+  rtShadows: boolean;
   fullscreen: boolean;
+  hdr: boolean;
   mouseKeyboard: boolean;
   englishKeyboard: boolean;
   starterPipelines: boolean | null;
@@ -76,7 +79,6 @@ export type Report = {
     fps: string;
     basis: string;
     measured: { median: number; low: number; high: number; samples: number; when: number } | null;
-    references: { pc: string; fps: string }[];
     preset: string;
     console: string;
     dlss: string;
@@ -85,6 +87,8 @@ export type Report = {
 };
 
 export type Check = { id: string; name: string; ok: boolean; required: boolean; detail: string; fix: string | null };
+
+export type ShareOutcome = { count: number; skipped: number; backup: string | null; file: string };
 
 export type Progress = { stage: string; label: string; detail: string; current: number; total: number };
 
@@ -105,6 +109,9 @@ export const api = {
   stop: () => invoke<void>("stop"),
   preloadAgain: () => invoke<View>("preload_again"),
   openFolder: (which: string) => invoke<void>("open_folder", { which }),
+  gameOptions: () => invoke<[string, string | null][]>("game_options"),
+  setGameOption: (key: string, value: string) => invoke<void>("set_game_option", { key, value }),
+  share: (kind: "settings" | "saves", isImport: boolean, path: string) => invoke<ShareOutcome>("share", { kind, import: isImport, path }),
 };
 
 export const onProgress = (f: (p: Progress) => void) => listen<Progress>("progress", (e) => f(e.payload));

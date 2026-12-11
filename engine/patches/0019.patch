@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 14:50:34 +0000
+Subject: [PATCH] Pipelines: the start's own switches leave the warm manifest
+ as the preload's
+
+---
+ crates/leila-gpu/src/pipeline/manifest.rs | 47 ++++++++++++++++++++++-
+ 1 file changed, 46 insertions(+), 1 deletion(-)
+
+diff --git a/crates/leila-gpu/src/pipeline/manifest.rs b/crates/leila-gpu/src/pipeline/manifest.rs
+index 027ea7d..ff4fada 100644
+--- a/crates/leila-gpu/src/pipeline/manifest.rs
++++ b/crates/leila-gpu/src/pipeline/manifest.rs
+@@ -66,7 +66,32 @@ const RUNTIME_ONLY: [&str; 15] = [
+     "LEILA_WARM_MANIFEST",
+ ];
+ /// Nor do those with these prefixes.
+-const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LEILA_PRELOAD_", "LEILA_LOG_"];
++const RUNTIME_ONLY_PREFIXES: [&str; 4] = ["LEILA_PRELOAD_", "LEILA_LOG_", "LEILA_MENU_", "LEILA_PANEL_"];
++
++const START_ONLY: [&str; 22] = [
++    "LEILA_CACHE_DIR",
++    "LEILA_DATA_DIR",
++    "LEILA_GAME_DIR",
++    "LEILA_FIDELITYFX_DIR",
++    "LEILA_STREAMLINE_DIR",
++    "LEILA_DLSS_PATH",
++    "LEILA_FSR_PATH",
++    "LEILA_UPSCALER",
++    "LEILA_UPSCALER_SCALE",
++    "LEILA_FRAME_GENERATION",
++    "LEILA_FRAME_GENERATOR",
++    "LEILA_FRAME_RATE",
++    "LEILA_DISPLAY_MODE",
++    "LEILA_FULLSCREEN",
++    "LEILA_CONTROLS",
++    "LEILA_MNK",
++    "LEILA_PROMPTS",
++    "LEILA_MOD_MENU",
++    "LEILA_MFG_UNLOCKER",
++    "LEILA_TEXTURE_DETAIL",
++    "LEILA_SETTINGS",
++    "LEILA_STARTER",
++];
+ 
+ /// `LEILA_WARM_MANIFEST`.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -541,6 +566,7 @@ fn affects_blobs(key: &OsStr) -> bool {
+     let key = key.to_string_lossy().to_ascii_uppercase();
+     (key.starts_with("LEILA_") || key.starts_with("VKD3D_"))
+         && !RUNTIME_ONLY.contains(&key.as_str())
++        && !START_ONLY.contains(&key.as_str())
+         && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
+ }
+ 
+@@ -573,6 +599,25 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn the_start_s_own_switches_leave_the_identity_as_a_preload_s() {
++        let preload = blob_env([(OsString::from("LEILA_X"), OsString::from("1"))].into_iter());
++        let start = blob_env(
++            [
++                ("LEILA_X", "1"),
++                ("LEILA_UPSCALER", "dlss"),
++                ("LEILA_FRAME_RATE", "60"),
++                ("LEILA_CONTROLS", "auto"),
++                ("LEILA_GAME_DIR", "D:/game"),
++                ("LEILA_MENU_DLSS", "quality"),
++                ("LEILA_PANEL_COLOR", "navy"),
++            ]
++            .into_iter()
++            .map(|(k, v)| (OsString::from(k), OsString::from(v))),
++        );
++        assert_eq!(preload, start);
++    }
++
+     #[test]
+     fn a_host_float_mode_changes_the_translation_identity() {
+         // `shader_cache::build` hashes the same bits; a warm entry made under

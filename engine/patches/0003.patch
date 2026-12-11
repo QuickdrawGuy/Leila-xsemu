@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 13:52:10 +0000
+Subject: [PATCH] Decoded store leaves 2 GB free
+
+---
+ crates/leila-hle/src/modules/dstorage/store.rs | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/crates/leila-hle/src/modules/dstorage/store.rs b/crates/leila-hle/src/modules/dstorage/store.rs
+index c0f169b..c96e705 100644
+--- a/crates/leila-hle/src/modules/dstorage/store.rs
++++ b/crates/leila-hle/src/modules/dstorage/store.rs
+@@ -170,6 +170,18 @@ struct Entry {
+ 
+ static STORE: OnceLock<Store> = OnceLock::new();
+ 
++const KEEP_FREE: u64 = 2 << 30;
++
++fn free_bytes(dir: &Path) -> u64 {
++    use std::os::windows::ffi::OsStrExt;
++    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
++    let _ = std::fs::create_dir_all(dir);
++    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
++    let mut free = 0u64;
++    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
++    if ok == 0 { u64::MAX } else { free }
++}
++
+ fn parse_cap_bytes(raw: Option<&str>) -> u64 {
+     raw.and_then(|v| v.trim().parse::<u64>().ok())
+         .unwrap_or(DEFAULT_CAP_GB)
+@@ -210,6 +222,8 @@ fn enqueue_entry(store: &Store, writing: &AtomicBool, entry: Entry) -> bool {
+ /// store is read on a thread of its own; until it is, nothing is served.
+ pub(crate) fn open(dir: PathBuf) {
+     let cap = parse_cap_bytes(std::env::var("LEILA_DSTORAGE_CACHE_GB").ok().as_deref());
++    let held = std::fs::metadata(dir.join("data.bin")).map_or(0, |m| m.len());
++    let cap = cap.min(held.saturating_add(free_bytes(&dir).saturating_sub(KEEP_FREE)));
+     let store = Store::new(&dir, cap);
+     if STORE.set(store).is_err() {
+         return;

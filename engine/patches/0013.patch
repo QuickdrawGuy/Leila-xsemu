@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tshado <159044754+tshadofr@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 13:52:53 +0000
+Subject: [PATCH] an option the launch fixes is shown in the F1 menu by its own
+ word
+
+---
+ crates/leila-hle/src/settings/look.rs | 24 ++++++++++++++++--------
+ 1 file changed, 16 insertions(+), 8 deletions(-)
+
+diff --git a/crates/leila-hle/src/settings/look.rs b/crates/leila-hle/src/settings/look.rs
+index 2a9508b..c2f0c7b 100644
+--- a/crates/leila-hle/src/settings/look.rs
++++ b/crates/leila-hle/src/settings/look.rs
+@@ -670,14 +670,22 @@ fn view(s: &State) -> View {
+                     let opt = &s.opts[o];
+                     let label = menu::setting_label(opt.def).to_owned();
+                     match &opt.env {
+-                        Some((text, _)) => Line::Row {
+-                            label,
+-                            value: text.clone(),
+-                            values: vec![text.clone()],
+-                            control: Control::Choice,
+-                            dim: true,
+-                            pending: false,
+-                        },
++                        Some((text, at)) => {
++                            let shown = opt
++                                .def
++                                .choices
++                                .iter()
++                                .find(|c| (c.value - *at).abs() < 1e-4)
++                                .map_or_else(|| text.clone(), |c| c.text.to_owned());
++                            Line::Row {
++                                label,
++                                value: shown.clone(),
++                                values: vec![shown],
++                                control: Control::Choice,
++                                dim: true,
++                                pending: false,
++                            }
++                        }
+                         None => {
+                             let values: Vec<String> = std::iter::once(opt.display_text(None))
+                                 .chain((0..opt.def.choices.len()).map(|i| opt.display_text(Some(i))))

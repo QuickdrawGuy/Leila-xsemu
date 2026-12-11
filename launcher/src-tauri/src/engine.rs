@@ -42,7 +42,10 @@ pub fn installed_version(install: &Path) -> Option<String> {
 }
 
 pub fn ready(install: &Path) -> bool {
-    exe(install).is_file() && installed_version(install).is_some() && installed_version(install) == version()
+    exe(install).is_file()
+        && installed_version(install).is_some()
+        && installed_version(install) == version()
+        && embedded::FILES.iter().all(|(name, _)| *name == "engine.txt" || dir(install).join(name).is_file())
 }
 
 pub fn unpack(install: &Path) -> Result<bool, String> {
@@ -60,12 +63,6 @@ pub fn unpack(install: &Path) -> Result<bool, String> {
     if !mfg_menu.exists() {
         std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
         std::fs::write(&mfg_menu, "[Overlay]\r\nFirstLaunchMenuShown=1\r\n").map_err(|e| e.to_string())?;
-    }
-    if let Some((name, bytes)) = embedded::FILES.iter().find(|(n, _)| *n == "starter-pipelines.bin") {
-        let to = root.join(name);
-        if to.parent().is_some_and(Path::is_dir) && std::fs::read(&to).ok().as_deref() != Some(*bytes) {
-            std::fs::write(&to, bytes).map_err(|e| e.to_string())?;
-        }
     }
     if ready(install) {
         return Ok(false);
