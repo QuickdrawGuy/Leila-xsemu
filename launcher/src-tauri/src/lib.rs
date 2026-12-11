@@ -1,9 +1,11 @@
 mod config;
 mod download;
 mod engine;
+mod engine_ini;
 mod game_settings;
 mod launch;
 mod prereqs;
+mod share;
 mod system;
 mod update;
 
@@ -169,11 +171,38 @@ fn preload_again(shared: State<Arc<Shared>>) -> Result<View, String> {
 }
 
 #[tauri::command]
+fn share(kind: String, import: bool, path: String, shared: State<Arc<Shared>>) -> Result<share::Outcome, String> {
+    let data = Config::load().data_dir();
+    let path = PathBuf::from(path);
+    if import && *shared.busy.lock().unwrap() {
+        return Err("Close the game first".into());
+    }
+    match (kind.as_str(), import) {
+        ("settings", false) => share::export_settings(&data, &path),
+        ("settings", true) => share::import_settings(&data, &path),
+        ("saves", false) => share::export_saves(&data, &path),
+        ("saves", true) => share::import_saves(&data, &path),
+        _ => Err("Unknown kind".into()),
+    }
+}
+
+#[tauri::command]
+fn game_options() -> Vec<(String, Option<String>)> {
+    engine_ini::get(&Config::load().data_dir())
+}
+
+#[tauri::command]
+fn set_game_option(key: String, value: String) -> Result<(), String> {
+    engine_ini::set(&Config::load().data_dir(), &key, &value)
+}
+
+#[tauri::command]
 fn open_folder(which: String) -> Result<(), String> {
     let cfg = Config::load();
     let path = match which.as_str() {
         "logs" => cfg.logs_dir(),
         "build" => cfg.game_dir.clone().ok_or("No build added yet")?,
+        "backups" => share::title_dir(&cfg.data_dir())?.join("backups"),
         _ => cfg.install_dir.clone(),
     };
     std::fs::create_dir_all(&path).ok();
@@ -207,7 +236,10 @@ pub fn run() {
             build_shaders,
             stop,
             preload_again,
-            open_folder
+            share,
+            open_folder,
+            game_options,
+            set_game_option
         ])
         .run(tauri::generate_context!())
         .expect("error while running Leila");

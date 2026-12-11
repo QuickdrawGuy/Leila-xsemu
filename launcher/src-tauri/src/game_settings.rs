@@ -25,15 +25,15 @@ pub fn values(o: &Options) -> Vec<(&'static str, String)> {
     vec![
         ("video/uiResolution/width", ui_w.to_string()),
         ("video/uiResolution/height", ui_h.to_string()),
-        ("graphics/hdr", flag(false)),
+        ("graphics/hdr", flag(o.hdr)),
         ("graphics/gamma", g.gamma.min(30).to_string()),
         ("advancedGraphics/lodScale", float(g.detail_distance)),
         ("advancedGraphics/grassLod", float(g.grass)),
         ("advancedGraphics/smallCullThreshold", float(g.small_objects)),
         ("advancedGraphics/decorationResolutionShift", g.decorations.min(3).to_string()),
         ("advancedGraphics/manualMipBias", float(g.texture_sharpness)),
-        ("advancedGraphics/volumetricsRaymarchResolutionUnclamped", flag(g.fog == "high")),
-        ("advancedGraphics/rtDynamicShadows", flag(false)),
+        ("advancedGraphics/volumetricsRaymarchResolutionUnclamped", flag(false)),
+        ("advancedGraphics/rtDynamicShadows", flag(o.rt_shadows)),
         ("advancedGraphics/shadowLongShadows", flag(g.long_shadows)),
         ("advancedGraphics/shadowParticleShadows", flag(g.particle_shadows)),
         ("advancedGraphics/shadowAlphaTintedShadows", flag(g.tinted_shadows)),
@@ -50,6 +50,45 @@ pub fn values(o: &Options) -> Vec<(&'static str, String)> {
         ("advancedGraphics/damageModelsEnabled", flag(g.damage_models)),
         ("advancedGraphics/texLodScale_Global", float(if o.preset == "max" { 2.0 } else { 1.0 })),
         ("advancedGraphics/lensFlaresScreenResDivExponent", if o.preset == "max" { "3" } else { "2" }.to_string()),
+    ]
+}
+
+fn nearest(v: f32, offered: &[f32]) -> String {
+    let pick = offered.iter().copied().min_by(|a, b| (a - v).abs().total_cmp(&(b - v).abs())).unwrap_or(v);
+    format!("{pick}")
+}
+
+fn switch(v: bool) -> String {
+    if v { "on".into() } else { "off".into() }
+}
+
+pub fn engine_values(o: &Options) -> Vec<(&'static str, &'static str, String)> {
+    let g = &o.graphics;
+    let distance = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 4.0];
+    let (water_x, water_y) = match g.water_reflections.as_str() {
+        "lowest" | "low" => ("256", "128"),
+        "high" => ("1024", "512"),
+        _ => ("512", "256"),
+    };
+    let u = "untested";
+    vec![
+        ("picture", "gamma", g.gamma.min(30).to_string()),
+        (u, "object_detail_distance", nearest(g.detail_distance, &distance)),
+        (u, "grass_lod", nearest(g.grass, &distance)),
+        (u, "small_cull_threshold", nearest(g.small_objects, &[0.0, 0.5, 1.0, 2.0, 4.0])),
+        (u, "decoration_texture_shift", g.decorations.min(3).to_string()),
+        (u, "texture_level_bias", nearest(g.texture_sharpness, &[-2.0, -1.0, -0.5, 0.0, 0.5, 1.0])),
+        (u, "rt_dynamic_shadows", switch(o.rt_shadows)),
+        (u, "shadow_long_shadows", switch(g.long_shadows)),
+        (u, "shadow_particle_shadows", switch(g.particle_shadows)),
+        (u, "shadow_alpha_tinted_shadows", switch(g.tinted_shadows)),
+        (u, "ssro_sample_count", nearest(g.ambient_occlusion as f32, &[1.0, 2.0, 4.0, 8.0])),
+        (u, "water_reflection_res_x", water_x.into()),
+        (u, "water_reflection_res_y", water_y.into()),
+        (u, "water_reflection_ssr", switch(g.screen_reflections)),
+        (u, "tree_tessellation_enabled", switch(g.tree_tessellation)),
+        (u, "damage_models_enabled", switch(g.damage_models)),
+        (u, "lens_flares_screen_res_div_exponent", if o.preset == "max" { "3" } else { "2" }.into()),
     ]
 }
 
@@ -105,12 +144,22 @@ pub fn apply(data_dir: &Path, o: &Options) -> Result<usize, String> {
         }
         std::fs::write(&file, xml).map_err(|e| e.to_string())?;
     }
-    Ok(written)
+    let engine = engine_values(o);
+    crate::engine_ini::write(data_dir, &engine)?;
+    Ok(written + engine.len())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_values_are_offered_values() {
+        assert_eq!(nearest(0.45, &[0.25, 0.5, 0.75]), "0.5");
+        assert_eq!(nearest(-0.5, &[-1.0, -0.5, 0.0]), "-0.5");
+        assert_eq!(nearest(1.0, &[0.5, 1.0, 2.0]), "1");
+        assert_eq!(nearest(4.0, &[1.0, 2.0, 4.0, 8.0]), "4");
+    }
 
     #[test]
     fn sets_nested_values() {
