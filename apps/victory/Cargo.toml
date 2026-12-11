@@ -19,6 +19,7 @@ sha2 = "0.10"
 zip = { version = "4", default-features = false, features = ["deflate"] }
 
 [dependencies]
+dunce = "1"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
