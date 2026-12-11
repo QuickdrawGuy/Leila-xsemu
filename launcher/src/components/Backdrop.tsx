@@ -1,8 +1,8 @@
 import { useEffect, useRef } from "react";
 
-const BACKGROUND = "#140a1e";
-const ACCENT = "#ff7a5c";
-const PINK = "#ff4f9a";
+const BACKGROUND = "linear-gradient(180deg, #a8d8ff 0%, #7dbbec 38%, #4f8ccc 100%)";
+const ACCENT = "#ffffff";
+const GLOW = "#8fd8ff";
 
 export function Backdrop({ still }: { still: boolean }) {
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -21,9 +21,9 @@ export function Backdrop({ still }: { still: boolean }) {
       height = 0,
       frame = 0,
       last = 0;
-    let dots: { x: number; y: number; vx: number; vy: number; ox: number; oy: number; r: number; a: number; c: string }[] = [];
+    let dots: { x: number; y: number; vx: number; vy: number; ox: number; oy: number; r: number; a: number; c: string; s: number; w: number }[] = [];
     const mouse = { x: -1000, y: -1000 };
-    const count = 65;
+    const count = 140;
     const resize = () => {
       width = el.clientWidth;
       height = el.clientHeight;
@@ -34,13 +34,15 @@ export function Backdrop({ still }: { still: boolean }) {
       dots = Array.from({ length: count }, (_, i) => ({
         x: Math.random() * width,
         y: Math.random() * height,
-        vx: (Math.random() - 0.5) * 46,
-        vy: -42 - Math.random() * 38,
+        vx: (Math.random() - 0.5) * 18,
+        vy: 22 + Math.random() * 48,
         ox: 0,
         oy: 0,
-        r: 0.8 + Math.random() * 1.6,
-        a: 0.28 + Math.random() * 0.5,
-        c: i % 3 === 0 ? PINK : ACCENT,
+        r: i % 9 === 0 ? 2.6 + Math.random() * 1.6 : 0.9 + Math.random() * 1.8,
+        a: 0.45 + Math.random() * 0.5,
+        c: ACCENT,
+        s: Math.random() * Math.PI * 2,
+        w: 0.6 + Math.random() * 1.2,
       }));
     };
     const draw = (now: number) => {
@@ -55,13 +57,14 @@ export function Backdrop({ still }: { still: boolean }) {
       ctx.clearRect(0, 0, width, height);
       if (mouse.x >= 0) {
         const glow = ctx.createRadialGradient(mouse.x, mouse.y, 0, mouse.x, mouse.y, 210);
-        glow.addColorStop(0, ACCENT + "16");
-        glow.addColorStop(1, ACCENT + "00");
+        glow.addColorStop(0, GLOW + "18");
+        glow.addColorStop(1, GLOW + "00");
         ctx.fillStyle = glow;
         ctx.fillRect(mouse.x - 210, mouse.y - 210, 420, 420);
       }
       for (const p of dots) {
-        p.x = (p.x + p.vx * delta + width) % width;
+        p.s += delta * p.w;
+        p.x = (p.x + (p.vx + Math.sin(p.s) * 14) * delta + width) % width;
         p.y = (p.y + p.vy * delta + height) % height;
         const dx = p.x - mouse.x,
           dy = p.y - mouse.y,
@@ -78,15 +81,6 @@ export function Backdrop({ still }: { still: boolean }) {
         ctx.beginPath();
         ctx.arc(x, y, p.r, 0, Math.PI * 2);
         ctx.fill();
-        if (reach) {
-          ctx.globalAlpha = (1 - distance / 240) * 0.32;
-          ctx.strokeStyle = p.c;
-          ctx.lineWidth = 0.6;
-          ctx.beginPath();
-          ctx.moveTo(x, y);
-          ctx.lineTo(mouse.x, mouse.y);
-          ctx.stroke();
-        }
       }
       ctx.globalAlpha = 1;
       frame = requestAnimationFrame(draw);
@@ -132,10 +126,11 @@ export function Backdrop({ still }: { still: boolean }) {
       <div
         className="cosmos-light"
         style={{
-          background: `radial-gradient(ellipse at 12% 8%, ${ACCENT}22, transparent 48%), radial-gradient(ellipse at 95% 95%, ${PINK}1a, transparent 45%), radial-gradient(ellipse at 70% 10%, #ffb34712, transparent 40%)`,
+          background: `radial-gradient(ellipse at 12% 8%, #ffffff40, transparent 48%), radial-gradient(ellipse at 95% 95%, ${GLOW}14, transparent 45%), radial-gradient(ellipse at 70% 10%, #ffd16618, transparent 40%)`,
         }}
       />
       <div className="cosmos-grid" />
+      <div className="snow-ground" />
       <div className="cosmos-shade" />
       <canvas ref={canvas} />
     </div>
