@@ -87,12 +87,20 @@ fn fixes(src: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn prepare(root: &Path) -> Result<PathBuf> {
-    let engine = root.join("engine");
-    let rename = fs::read(engine.join("rename.py"))?;
-    if format!("{:x}", Sha256::digest(&rename)) != RENAME_SHA {
+fn verified_rename(bytes: &[u8]) -> Result<Vec<u8>> {
+    // Git's Windows checkout can convert this text file from LF to CRLF.
+    // Verify its contents in Git's canonical LF form, without accepting any
+    // other source changes. Use the same bytes for the source-cache key.
+    let canonical = std::str::from_utf8(bytes)?.replace("\r\n", "\n").into_bytes();
+    if format!("{:x}", Sha256::digest(&canonical)) != RENAME_SHA {
         return Err("Leila's rename.py changed; its XSEmu port must be verified before building".into());
     }
+    Ok(canonical)
+}
+
+pub fn prepare(root: &Path) -> Result<PathBuf> {
+    let engine = root.join("engine");
+    let rename = verified_rename(&fs::read(engine.join("rename.py"))?)?;
     let base = fs::read_to_string(engine.join("BASE"))?.trim().to_string();
     if base.len() != 40 || !base.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("engine/BASE must contain a Git commit SHA".into());
@@ -164,6 +172,26 @@ pub fn prepare(root: &Path) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn verifies_the_pinned_script_with_lf_or_windows_crlf() {
+        let source = std::str::from_utf8(include_bytes!("../../engine/rename.py")).unwrap();
+        let lf = source.replace("\r\n", "\n");
+        let crlf = lf.replace('\n', "\r\n");
+        assert_ne!(lf.as_bytes(), crlf.as_bytes());
+        assert_eq!(super::verified_rename(lf.as_bytes()).unwrap(), lf.as_bytes());
+        assert_eq!(super::verified_rename(crlf.as_bytes()).unwrap(), lf.as_bytes());
+    }
+
+    #[test]
+    fn rejects_script_changes_with_either_line_ending() {
+        let source = std::str::from_utf8(include_bytes!("../../engine/rename.py")).unwrap();
+        let changed = source.replace("\r\n", "\n").replacen("import os", "import sys", 1);
+        let changed_crlf = changed.replace('\n', "\r\n");
+        for bytes in [changed.as_bytes(), changed_crlf.as_bytes()] {
+            assert!(super::verified_rename(bytes).is_err());
+        }
+    }
+
     #[test]
     fn matches_original_rename_padding_cases_and_protected_host() {
         assert_eq!(super::text("larp  LARP   Larp  _larp  alarp  larp\r\nlarpcity/larp"),
