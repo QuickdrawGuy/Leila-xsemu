@@ -81,32 +81,33 @@ fn fidelityfx(out: &Path) -> Result<()> {
     Ok(())
 }
 
-fn translator(build: &Path) -> Result<String> {
-    let mut outputs = Vec::new();
-    for entry in fs::read_dir(build)? {
-        let entry = entry?;
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with("leila-gpu-")
-        {
-            let output = entry.path().join("output");
-            if let Ok(metadata) = fs::metadata(&output) {
-                outputs.push((metadata.modified()?, output));
-            }
-        }
+fn sdl(out: &Path, work: &Path) -> Result<()> {
+    let dll_sha = "66844f10251cc1c10619ed5d8e4e3224f564900ee6d69ba87d63de782addae40";
+    if fs::read(out.join("SDL3.dll")).ok().is_some_and(|b| digest(&b) == dll_sha) {
+        return Ok(());
     }
-    outputs.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_, path) in outputs {
-        for line in fs::read_to_string(path)?.lines() {
-            if let Some(value) = line.strip_prefix("cargo:rustc-env=LEILA_TRANSLATOR=") {
-                if !value.is_empty() && value.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Ok(value.to_string());
-                }
+    let archive = work.join("SDL3-3.4.20-win32-x64.zip");
+    let zip_sha = "368bed8b24e44ad9ea372990814f2343fcfb9e468abb7f8f4a3bc146c7304752";
+    let bytes = match fs::read(&archive) {
+        Ok(bytes) if digest(&bytes) == zip_sha => bytes,
+        _ => {
+            let bytes = ureq::get("https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20-win32-x64.zip")
+                .call()?.body_mut().with_config().limit(128 * 1024 * 1024).read_to_vec()?;
+            if digest(&bytes) != zip_sha {
+                return Err("SDL3 archive does not match Leila's pinned SHA-256".into());
             }
+            fs::write(archive, &bytes)?;
+            bytes
         }
+    };
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut zip.by_name("SDL3.dll")?, &mut bytes)?;
+    if digest(&bytes) != dll_sha {
+        return Err("SDL3.dll does not match Leila's pinned SHA-256".into());
     }
-    Err("Leila's translator key was not found in the engine build output".into())
+    fs::write(out.join("SDL3.dll"), bytes)?;
+    Ok(())
 }
 
 pub fn run(root: &Path) -> Result<()> {
@@ -114,25 +115,19 @@ pub fn run(root: &Path) -> Result<()> {
     if target != "x86_64-pc-windows-msvc" {
         return Err("The XSEmu Leila launcher requires --target x86_64-pc-windows-msvc".into());
     }
-    let engine = root.join("engine");
-    let target_dir = root.join("target/xsemu-engine");
-    // Separate target folders prevent nested Cargo from waiting on its parent.
-    println!("cargo:rerun-if-changed={}", engine.display());
-    println!(
-        "cargo:rerun-if-changed={}",
-        root.join("apps/victory/frontend").display()
-    );
-    println!("cargo:warning=Building Leila's unchanged engine with its original lockfile");
+    // Watch only inputs: engine/work contains generated sources and artifacts.
+    for input in ["engine/BASE", "engine/rename.py", "engine/patches", "apps/victory/frontend"] {
+        println!("cargo:rerun-if-changed={}", root.join(input).display());
+    }
+    println!("cargo:rerun-if-env-changed=DXC");
+    println!("cargo:warning=Preparing Leila v2.1.0's original pinned engine and patches");
+    let engine = crate::engine_source::prepare(root)?;
+    let target_dir = engine.join("target");
+    // Keep the engine's own workspace, lockfile and release profile. A separate
+    // target directory prevents nested Cargo from waiting on its parent.
     let status = Command::new(std::env::var_os("CARGO").ok_or("Cargo executable missing")?)
         .current_dir(&engine)
-        .args([
-            "build",
-            "--release",
-            "--locked",
-            "--target",
-            &target,
-            "--target-dir",
-        ])
+        .args(["build", "--release", "--locked", "--target", &target, "--target-dir"])
         .arg(&target_dir)
         .args(["-p", "leila"])
         .status()?;
@@ -141,63 +136,26 @@ pub fn run(root: &Path) -> Result<()> {
     }
     let built = target_dir.join(&target).join("release");
     let out = root.join("launcher/src-tauri/resources/engine");
-    for (from, to) in [
-        (built.join("leila.exe"), out.join("leila.exe")),
-        (engine.join("LICENSE"), out.join("LICENSE.txt")),
-        (
-            engine.join("THIRD-PARTY-NOTICES.txt"),
-            out.join("THIRD-PARTY-NOTICES.txt"),
-        ),
-        (
-            engine.join("starter-pipelines.bin"),
-            out.join("starter-pipelines.bin"),
-        ),
-    ] {
-        copy(&from, &to)?;
+    // Remove obsolete resources from an older Leila installation of the source.
+    for name in ["starter-pipelines.bin", "THIRD-PARTY-NOTICES.txt"] {
+        let old = out.join(name);
+        if old.is_file() { fs::remove_file(old)?; }
     }
+    copy(&built.join("leila.exe"), &out.join("leila.exe"))?;
+    copy(&engine.join("LICENSE"), &out.join("LICENSE.txt"))?;
+    let shaders = out.join("shader-replace");
+    if shaders.exists() { fs::remove_dir_all(&shaders)?; }
+    copy_tree(&target_dir.join("shader-replace"), &shaders)?;
+    sdl(&out, &root.join("engine/work"))?;
     fidelityfx(&out)?;
-    let version = fs::read_to_string(engine.join("Cargo.toml"))?
-        .lines()
-        .find_map(|l| {
-            l.strip_prefix("version = \"")
-                .and_then(|v| v.strip_suffix('"'))
-        })
-        .ok_or("Leila engine version missing")?
-        .to_string();
+    let commit = crate::engine_source::git(&engine, &["rev-parse", "HEAD"])?;
+    let shader = crate::engine_source::git(&engine, &["rev-parse", "HEAD:crates/leila-shader"])?;
+    let shaders = crate::engine_source::git(&engine, &["rev-parse", "HEAD:shaders"])?;
     let engine_hash = digest(&fs::read(out.join("leila.exe"))?);
-    let translator = translator(&built.join("build"))?;
-    fs::write(
-        out.join("engine.txt"),
-        format!("{version}\n{engine_hash}\n{translator}"),
-    )?;
-    // This is the production output of the original locked npm build. Shipping
-    // it here keeps XSEmu's Rust/MSVC-only build usable without Node.js.
-    copy_tree(
-        &root.join("apps/victory/frontend"),
-        &root.join("launcher/dist"),
-    )?;
+    fs::write(out.join("engine.txt"), format!("{commit}\n{engine_hash}\n{shader}{shaders}"))?;
+    // Original production UI, checked in so XSEmu does not require Node.js.
+    let dist = root.join("launcher/dist");
+    if dist.exists() { fs::remove_dir_all(&dist)?; }
+    copy_tree(&root.join("apps/victory/frontend"), &dist)?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn reads_the_original_cargo_translator_line() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("leila-translator-{}-{unique}", std::process::id()));
-        let gpu = root.join("leila-gpu-fixture");
-        std::fs::create_dir_all(&gpu).unwrap();
-        let key = "a".repeat(64);
-        std::fs::write(
-            gpu.join("output"),
-            format!("cargo:rustc-env=LEILA_BUILD=v2.0.0\ncargo:rustc-env=LEILA_TRANSLATOR={key}\n"),
-        )
-        .unwrap();
-        assert_eq!(super::translator(&root).unwrap(), key);
-        std::fs::remove_dir_all(root).unwrap();
-    }
 }
