@@ -1,7 +1,7 @@
 import { ArrowUpRight, FolderCog, FolderOpen, FolderPlus, HardDrive, ListChecks, MoreHorizontal, Play, Plus, Users } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useState } from "react";
-import logo from "../assets/logo.png";
+import poster from "../assets/card-art.jpg";
 import { GlowCard } from "../components/GlowCard";
 import { SocialLinks } from "../components/SocialLinks";
 import { Status, View } from "../lib/api";
@@ -53,7 +53,7 @@ export function Library({
           <GlowCard className="shelf-item" beam>
             <div className="shelf-item-inner">
               <button className="shelf-art" disabled={busy} onClick={onPlay}>
-                {cover ? <img src={cover} alt="" /> : <img className="shelf-art-logo" src={logo} alt="" />}
+                {cover ? <img src={cover} alt="" /> : <img className="shelf-art-poster" src={poster} alt="" />}
                 <span className="shelf-art-shade" />
                 {status.state === "running" ? (
                   <span className="shelf-art-state">

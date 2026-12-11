@@ -1,8 +1,9 @@
 import { AnimatePresence, motion } from "motion/react";
-import { Cpu, FolderOpen, Gauge, Info, MemoryStick, Monitor, Mountain, RefreshCw, Sparkles, SunMedium, Wand2, Wrench } from "lucide-react";
-import { useState } from "react";
+import { ArrowLeftRight, Cpu, FolderOpen, Gauge, Info, MemoryStick, Monitor, Mountain, RefreshCw, Sparkles, SunMedium, Wand2, Wrench } from "lucide-react";
+import { useEffect, useState } from "react";
 import logo from "../assets/logo.png";
-import { Graphics, Options, Report, View } from "../lib/api";
+import { SharePanel } from "../components/SharePanel";
+import { api, Graphics, Options, Report, View } from "../lib/api";
 
 const TABS = [
   { id: "pc", name: "Your PC", icon: Cpu },
@@ -11,15 +12,32 @@ const TABS = [
   { id: "light", name: "Light and shadows", icon: SunMedium },
   { id: "effects", name: "Effects", icon: Wand2 },
   { id: "engine", name: "Engine", icon: Wrench },
+  { id: "share", name: "Share and back up", icon: ArrowLeftRight },
   { id: "about", name: "About Leila", icon: Info },
 ];
 
 const PRESETS = [
-  { id: "max", title: "Leila max performance", detail: "Everything at its lowest, DLSS Ultra Performance. The most frames. Experimental, may be buggy." },
-  { id: "low", title: "Low", detail: "Shorter draw distance, fewer effects. For older CPUs." },
-  { id: "medium", title: "Medium", detail: "The balance most PCs should start with." },
-  { id: "high", title: "High", detail: "Full detail distance, sharper textures and shadows." },
+  { id: "max", title: "Lowest", detail: "Everything at its lowest for the most frames. Experimental: some things look rough." },
+  { id: "low", title: "Low", detail: "Shorter draw distance, fewer effects. For older PCs." },
+  { id: "medium", title: "Medium", detail: "Leila's pick: the game as it looks on console, with high frame rates." },
+  { id: "high", title: "High", detail: "Full detail distance, more grass, sharper textures, longer shadows." },
 ];
+
+const QUALITY = [
+  { value: "dlaa", label: "Native", scale: 1 },
+  { value: "quality", label: "Quality", scale: 0.667 },
+  { value: "balanced", label: "Balanced", scale: 0.58 },
+  { value: "performance", label: "Performance", scale: 0.5 },
+  { value: "ultraperformance", label: "Ultra Performance", scale: 0.333 },
+];
+
+const OUTPUT: Record<string, [number, number]> = { "1080": [1920, 1080], "1080to1440": [2560, 1440], "1440": [2560, 1440], "4k": [3840, 2160] };
+
+function renderSize(resolution: string, quality: string): string {
+  const [w, h] = OUTPUT[resolution] ?? OUTPUT["1080"];
+  const s = QUALITY.find((q) => q.value === quality)?.scale ?? 0.667;
+  return s >= 1 ? `Renders at ${w}x${h}, the full output size.` : `Renders at ${Math.round(w * s)}x${Math.round(h * s)}, shown at ${w}x${h}.`;
+}
 
 function Card({ title, description, children }: { title: string; description?: string; children: React.ReactNode }) {
   return (
@@ -40,6 +58,30 @@ function Row({ title, hint, children }: { title: string; hint?: string; children
       </div>
       {children}
     </div>
+  );
+}
+
+function GameOptions() {
+  const [values, setValues] = useState<Record<string, string>>({});
+  useEffect(() => {
+    api.gameOptions().then((list) => setValues(Object.fromEntries(list.map(([k, v]) => [k, v ?? ""]))), () => {});
+  }, []);
+  const put = (key: string, value: string) => {
+    setValues((v) => ({ ...v, [key]: value }));
+    api.setGameOption(key, value).catch(() => {});
+  };
+  return (
+    <>
+      <Row title="NVIDIA Reflex" hint="Lower input delay on NVIDIA cards. Boost also keeps the card at full clock. Also in the game's F1 menu.">
+        <Choice value={values.reflex || "on"} onChange={(v) => put("reflex", v)} options={[{ value: "off", label: "Off" }, { value: "on", label: "On" }, { value: "boost", label: "Boost" }]} />
+      </Row>
+      <Toggle
+        title="First-person view"
+        hint="See from the character's eyes, on foot and driving. F7 switches it in the game too."
+        checked={values.first_person === "on"}
+        onChange={(v) => put("first_person", v ? "on" : "off")}
+      />
+    </>
   );
 }
 
@@ -102,6 +144,9 @@ export function Settings({
   const rtx30 = Boolean(gpu && /RTX\s*30\d\d/i.test(gpu.name));
   const rtx50 = Boolean(gpu && /RTX\s*50\d\d/i.test(gpu.name));
   const set = (patch: Partial<Options>) => onChange({ ...o, ...patch });
+  const up = ["auto", "dlss", "fsr", "off"].includes(o.upscaler) ? (o.upscaler === "dlss" && !rtx ? "fsr" : o.upscaler) : "auto";
+  const usesDlss = rtx && (up === "auto" || up === "dlss");
+  const quality = QUALITY.some((q) => q.value === o.dlss) ? o.dlss : "quality";
   const setG = (patch: Partial<Graphics>) => onChange({ ...o, preset: "custom", graphics: { ...g, ...patch } });
   const e = report?.estimate;
   const pct = (v: number) => `${Math.round(v * 100)}%`;
@@ -167,28 +212,16 @@ export function Settings({
                           <Sparkles size={15} /> Use suggested settings
                         </button>
                         <span className="perf-suggest">
-                          {e.preset} graphics, {e.console === "series-x" ? "Series X" : "Series S"} profile, {e.dlss === "off" ? "game upscaling" : `DLSS ${e.dlss}`}
+                          {e.preset} graphics, {e.console === "series-x" ? "Series X" : "Series S"} profile, {`${rtx ? "DLSS" : "FSR"} ${QUALITY.find((q) => q.value === e.dlss)?.label ?? "Quality"}`}
                         </span>
                       </Card>
-                      <div className="settings-two">
-                        <Card title="Notes">
-                          <ul className="perf-notes">
-                            {e.notes.map((n) => (
-                              <li key={n}>{n}</li>
-                            ))}
-                          </ul>
-                        </Card>
-                        <Card title="Measured PCs">
-                          <div className="perf-refs">
-                            {e.references.map((r) => (
-                              <div key={r.pc}>
-                                <span>{r.pc}</span>
-                                <b>{r.fps}</b>
-                              </div>
-                            ))}
-                          </div>
-                        </Card>
-                      </div>
+                      <Card title="Notes">
+                        <ul className="perf-notes">
+                          {e.notes.map((n) => (
+                            <li key={n}>{n}</li>
+                          ))}
+                        </ul>
+                      </Card>
                     </>
                   )}
                 </>
@@ -211,36 +244,49 @@ export function Settings({
                     <Row title="Console profile" hint="Series S is faster. Series X is sharper.">
                       <Choice value={o.console} onChange={(v) => set({ console: v })} options={[{ value: "series-s", label: "Series S" }, { value: "series-x", label: "Series X" }]} />
                     </Row>
-                    {o.console === "series-x" && (
-                      <Row title="Output resolution">
-                        <Choice
-                          value={o.resolution}
-                          onChange={(v) => set({ resolution: v })}
-                          options={[
-                            { value: "1080to1440", label: "1080p to 1440p" },
-                            { value: "1440", label: "1440p" },
-                            { value: "4k", label: "4K" },
-                          ]}
-                        />
-                      </Row>
-                    )}
-                    <Row title="DLSS" hint={rtx ? "Quality is the best balance." : "Needs an NVIDIA RTX card. This card uses AMD FSR upscaling instead."}>
+                    <Row title="Output resolution">
                       <Choice
-                        value={rtx ? o.dlss : "off"}
-                        disabled={!rtx}
-                        onChange={(v) => set({ dlss: v, frameGen: v === "off" ? "off" : o.frameGen })}
+                        value={o.resolution}
+                        onChange={(v) => set({ resolution: v })}
                         options={[
-                          { value: "off", label: "Off" },
-                          { value: "dlaa", label: "DLAA" },
-                          { value: "quality", label: "Quality" },
-                          { value: "balanced", label: "Balanced" },
-                          { value: "performance", label: "Performance" },
-                          { value: "ultraperformance", label: "Ultra Performance (experimental, may be buggy)" },
+                          { value: "1080", label: "1080p" },
+                          { value: "1080to1440", label: "1080p to 1440p" },
+                          { value: "1440", label: "1440p" },
+                          { value: "4k", label: "4K" },
                         ]}
                       />
                     </Row>
-                    {(!rtx || o.dlss === "off") && (
-                      <Row title="FSR sharpness" hint="Only used with DLSS off.">
+                    <Row
+                      title="Upscaler"
+                      hint={
+                        rtx
+                          ? "The game renders smaller and the upscaler sharpens it to your screen: more frames, little loss. Auto uses DLSS on this card."
+                          : "The game renders smaller and the upscaler sharpens it to your screen: more frames, little loss. DLSS needs an NVIDIA RTX card, so Auto uses AMD FSR."
+                      }
+                    >
+                      <Choice
+                        value={up}
+                        onChange={(v) => set({ upscaler: v, frameGen: v === "off" ? "off" : o.frameGen })}
+                        options={[
+                          { value: "auto", label: "Auto" },
+                          { value: "dlss", label: "DLSS", disabled: !rtx },
+                          { value: "fsr", label: "FSR" },
+                          { value: "off", label: "Game's own" },
+                        ]}
+                      />
+                    </Row>
+                    {up !== "off" && (
+                      <Row title="Upscaling quality" hint={`${renderSize(o.resolution, quality)} Lower means more frames and a softer picture.`}>
+                        <Choice value={quality} onChange={(v) => set({ dlss: v })} options={QUALITY.map((q) => ({ value: q.value, label: q.label }))} />
+                      </Row>
+                    )}
+                    {usesDlss && (
+                      <Row title="DLSS look" hint="Newest is NVIDIA's sharpest model. Classic is the older one: a little softer, lighter on RTX 20 and 30 cards.">
+                        <Choice value={o.dlssModel === "classic" ? "classic" : "newest"} onChange={(v) => set({ dlssModel: v })} options={[{ value: "newest", label: "Newest" }, { value: "classic", label: "Classic" }]} />
+                      </Row>
+                    )}
+                    {!usesDlss && up !== "off" && (
+                      <Row title="FSR sharpness" hint="How much FSR sharpens. Higher is crisper; too high shows halos on edges.">
                         <Range value={g.fsrSharpness} min={0} max={1} step={0.05} onChange={(v) => setG({ fsrSharpness: v })} format={(v) => v.toFixed(2)} />
                       </Row>
                     )}
@@ -249,16 +295,19 @@ export function Settings({
                     <Row
                       title="Frame generation"
                       hint={
-                        !rtx
-                          ? "AMD FSR frame generation, 2x."
+                        "Adds a made-up frame between real ones: smoother motion on screen, but the game still reacts at its real frame rate. Needs an upscaler on. " +
+                        (!rtx
+                          ? "This card uses AMD FSR frame generation, 2x."
                           : rtx30
-                          ? "On an RTX 30, DLSS uses a community mod Leila sets up for you (experimental). FSR 3 needs DLSS on."
-                          : "DLSS needs an RTX 30 or newer. FSR 3 needs DLSS on."
+                          ? "On an RTX 30, DLSS uses a community mod Leila sets up for you (experimental)."
+                          : rtx40
+                          ? "DLSS or FSR, 2x."
+                          : "DLSS frame generation needs an RTX 30 or newer; FSR works here.")
                       }
                     >
                       <Choice
                         value={o.frameGen}
-                        disabled={rtx && o.dlss === "off"}
+                        disabled={up === "off"}
                         onChange={(v) => set({ frameGen: v })}
                         options={[
                           { value: "off", label: "Off" },
@@ -272,17 +321,38 @@ export function Settings({
                         <Choice value={o.frameGenX} onChange={(v) => set({ frameGenX: v })} options={[{ value: 2, label: "2x" }, { value: 3, label: "3x", disabled: !rtx50 }, { value: 4, label: "4x", disabled: !rtx50 }]} />
                       </Row>
                     )}
-                    <Row title="Frame pacing" hint="The game runs at 30 fps at most.">
+                    {o.frameGen === "dlss" && (rtx40 || rtx50) && (
+                      <Row
+                        title="Frame pacing"
+                        hint="Who shows the made-up frames. NVIDIA Streamline is the one to use: it shows every generated frame evenly. Leila's own is only for testing; with it the counter can say 50 fps while it feels like 25."
+                      >
+                        <Choice
+                          value={o.framePacing === "leila" ? "leila" : "streamline"}
+                          onChange={(v) => set({ framePacing: v })}
+                          options={[
+                            { value: "streamline", label: "NVIDIA Streamline (recommended)" },
+                            { value: "leila", label: "Leila's own" },
+                          ]}
+                        />
+                      </Row>
+                    )}
+                    <Row title="Frame rate" hint="Unlocked runs as fast as your PC can. Steady 30 holds 30 for evenly spaced frames, smoother on PCs that swing above and below it.">
                       <Choice value={o.fpsCap === 30 ? 30 : 0} onChange={(v) => set({ fpsCap: v })} options={[{ value: 30, label: "Steady 30" }, { value: 0, label: "Unlocked" }]} />
                     </Row>
                   </Card>
                   <Card title="Picture">
-                    <Row title="Brightness">
+                    <Row title="Brightness" hint="The game's gamma. 15 is the game's default.">
                       <Range value={g.gamma} min={0} max={30} step={1} onChange={(v) => setG({ gamma: v })} />
                     </Row>
                   </Card>
                   <Card title="Window and controls">
                     <Toggle title="Fullscreen" hint="Borderless, over the whole screen." checked={o.fullscreen} onChange={(v) => set({ fullscreen: v })} />
+                    <Toggle
+                      title="HDR"
+                      hint="For HDR screens. Turn on Windows HDR first (Win + Alt + B), then the game shows its HDR options in Display settings."
+                      checked={o.hdr}
+                      onChange={(v) => set({ hdr: v })}
+                    />
                     <Toggle
                       title="Mouse and keyboard"
                       hint="Play without a controller. The mouse stays in the window. Change keys in the game with F1, Key bindings."
@@ -295,25 +365,26 @@ export function Settings({
                       checked={o.englishKeyboard}
                       onChange={(v) => set({ englishKeyboard: v })}
                     />
+                    <GameOptions />
                   </Card>
                 </>
               )}
 
               {tab === "world" && (
                 <Card title="World detail">
-                  <Row title="Detail distance" hint="Biggest effect on performance.">
+                  <Row title="Detail distance" hint="How far out buildings, cars and props keep their full detail. The biggest effect on frame rate.">
                     <Range value={g.detailDistance} min={0.3} max={1.2} step={0.05} onChange={(v) => setG({ detailDistance: v })} format={pct} />
                   </Row>
-                  <Row title="Grass">
+                  <Row title="Grass" hint="How much grass and ground plants are drawn, mostly outside the city.">
                     <Range value={g.grass} min={0} max={1} step={0.05} onChange={(v) => setG({ grass: v })} format={pct} />
                   </Row>
-                  <Row title="Small object culling" hint="Higher hides more far away objects.">
+                  <Row title="Small object culling" hint="Leaves out small objects in the distance. Higher hides more of them for more frames.">
                     <Range value={g.smallObjects} min={0.5} max={3} step={0.1} onChange={(v) => setG({ smallObjects: v })} format={(v) => v.toFixed(1)} />
                   </Row>
-                  <Row title="Decorations">
+                  <Row title="Decorations" hint="The resolution of decals and surface decorations. Full is the sharpest.">
                     <Choice value={g.decorations} onChange={(v) => setG({ decorations: v })} options={[{ value: 0, label: "Full" }, { value: 1, label: "Half" }, { value: 2, label: "Quarter" }, { value: 3, label: "Eighth" }]} />
                   </Row>
-                  <Row title="Texture sharpness" hint="Sharper uses more video memory.">
+                  <Row title="Texture sharpness" hint="How crisp surfaces stay at an angle and in the distance. Sharper uses a little more video memory.">
                     <Choice
                       value={g.textureSharpness}
                       onChange={(v) => setG({ textureSharpness: v })}
@@ -325,54 +396,50 @@ export function Settings({
                       ]}
                     />
                   </Row>
-                  <Toggle title="Tree tessellation" checked={g.treeTessellation} onChange={(v) => setG({ treeTessellation: v })} />
-                  <Toggle title="Damage models" checked={g.damageModels} onChange={(v) => setG({ damageModels: v })} />
+                  <Row title="Texture detail" hint="The resolution of textures. Full is the console's. Lower only if the game runs out of video memory (stutter, blurry spots that stay).">
+                    <Choice value={o.textureDetail} onChange={(v) => set({ textureDetail: v })} options={[{ value: 0, label: "Full" }, { value: 1, label: "High" }, { value: 2, label: "Medium" }]} />
+                  </Row>
+                  <Toggle title="Tree tessellation" hint="Rounder, more detailed trees up close." checked={g.treeTessellation} onChange={(v) => setG({ treeTessellation: v })} />
+                  <Toggle title="Damage models" hint="Dents, broken glass and torn parts on cars and objects." checked={g.damageModels} onChange={(v) => setG({ damageModels: v })} />
                 </Card>
               )}
 
               {tab === "light" && (
                 <>
-                  <Card title="Fog and light">
-                    <Row title="Fog and volumetrics">
-                      <Choice value={g.fog} onChange={(v) => setG({ fog: v })} options={[{ value: "standard", label: "Standard" }, { value: "high", label: "High" }]} />
-                    </Row>
-                    <Toggle title="Water lighting" hint="Off is a little faster." checked={o.waterLight} onChange={(v) => set({ waterLight: v })} />
+                  <Card title="Light">
                     <Toggle
-                      title="Ray-traced lighting"
-                      hint="The game's own ray tracing: real light in rooms and shadows. Much slower and needs about 3 GB more memory; for fast PCs with 32 GB of RAM. The ambient light setting has no effect while it is on."
-                      checked={o.rayTracing}
-                      onChange={(v) => set({ rayTracing: v })}
+                      title="Ray-traced shadows"
+                      hint="The game's own ray-traced shadows from moving things, as on console. Off is faster and less accurate."
+                      checked={o.rtShadows}
+                      onChange={(v) => set({ rtShadows: v })}
                     />
-                    <Row title="Ambient light">
-                      <Range value={o.ambient} min={0.4} max={1.4} step={0.05} onChange={(v) => set({ ambient: v })} format={(v) => v.toFixed(2)} />
-                    </Row>
-                    <Row title="Ambient occlusion samples">
+                    <Row title="Ambient occlusion samples" hint="Soft contact shadows in corners and under objects. More samples are smoother and cost more.">
                       <Choice value={g.ambientOcclusion} onChange={(v) => setG({ ambientOcclusion: v })} options={[1, 2, 3, 4].map((n) => ({ value: n, label: String(n) }))} />
                     </Row>
                   </Card>
                   <Card title="Shadows">
-                    <Toggle title="Long shadows" checked={g.longShadows} onChange={(v) => setG({ longShadows: v })} />
-                    <Toggle title="Particle shadows" checked={g.particleShadows} onChange={(v) => setG({ particleShadows: v })} />
-                    <Toggle title="Tinted shadows"  checked={g.tintedShadows} onChange={(v) => setG({ tintedShadows: v })} />
+                    <Toggle title="Long shadows" hint="Shadows reach farther into the distance, at sunrise and sunset most of all." checked={g.longShadows} onChange={(v) => setG({ longShadows: v })} />
+                    <Toggle title="Particle shadows" hint="Smoke, dust and fire cast shadows." checked={g.particleShadows} onChange={(v) => setG({ particleShadows: v })} />
+                    <Toggle title="Tinted shadows" hint="Shadows of see-through surfaces, like coloured glass, take their colour." checked={g.tintedShadows} onChange={(v) => setG({ tintedShadows: v })} />
                   </Card>
                   <Card title="Reflections">
-                    <Row title="Water reflections">
+                    <Row title="Water reflections" hint="How much of the world shows in water. High is the clearest and costs the most near the sea.">
                       <Choice value={g.waterReflections} onChange={(v) => setG({ waterReflections: v })} options={[{ value: "lowest", label: "Lowest" }, { value: "low", label: "Low" }, { value: "medium", label: "Medium" }, { value: "high", label: "High" }]} />
                     </Row>
-                    <Toggle title="Screen space reflections" checked={g.screenReflections} onChange={(v) => setG({ screenReflections: v })} />
+                    <Toggle title="Water screen reflections" hint="Water also reflects what is on screen: cars, people, lights." checked={g.screenReflections} onChange={(v) => setG({ screenReflections: v })} />
                   </Card>
                 </>
               )}
 
               {tab === "effects" && (
                 <Card title="Post processing">
-                  <Toggle title="Motion blur" checked={g.motionBlur} onChange={(v) => setG({ motionBlur: v })} />
+                  <Toggle title="Motion blur" hint="Blurs fast movement. Some like it at low frame rates; off is crisper." checked={g.motionBlur} onChange={(v) => setG({ motionBlur: v })} />
                   {g.motionBlur && (
                     <Row title="Motion blur strength">
                       <Range value={g.motionBlurStrength} min={0.2} max={1.5} step={0.1} onChange={(v) => setG({ motionBlurStrength: v })} format={(v) => v.toFixed(1)} />
                     </Row>
                   )}
-                  <Toggle title="Sharpening" checked={g.sharpen} onChange={(v) => setG({ sharpen: v })} />
+                  <Toggle title="Sharpening" hint="The game's own sharpening on the final picture." checked={g.sharpen} onChange={(v) => setG({ sharpen: v })} />
                   {g.sharpen && (
                     <Row title="Sharpening strength">
                       <Range value={g.sharpenStrength} min={0.1} max={2} step={0.1} onChange={(v) => setG({ sharpenStrength: v })} format={(v) => v.toFixed(1)} />
@@ -385,14 +452,6 @@ export function Settings({
                 <>
                   <Card title="Stability">
                     <Toggle title="Don't close on slow loads" hint="Recommended on slower PCs." checked={o.watchdogOff} onChange={(v) => set({ watchdogOff: v })} />
-                  </Card>
-                  <Card title="Starter pipelines">
-                    <Toggle
-                      title="Build pipelines ahead"
-                      hint="Leila's list of the pipelines the game uses while loading and playing, built before your first session so it plays smoothly. Names and settings only; the shaders come from your own game files."
-                      checked={o.starterPipelines === true}
-                      onChange={(v) => set({ starterPipelines: v })}
-                    />
                   </Card>
                   <Card title="Mod menu">
                     <Toggle title="Leila mod menu" hint="F4 in the game opens it. Off: nothing of it is in the game." checked={o.modMenu} onChange={(v) => set({ modMenu: v })} />
@@ -415,6 +474,8 @@ export function Settings({
                   </Card>
                 </>
               )}
+
+              {tab === "share" && <SharePanel />}
 
               {tab === "about" && (
                 <>
