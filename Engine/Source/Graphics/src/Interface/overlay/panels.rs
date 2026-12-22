@@ -1,0 +1,133 @@
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    SmallDetail = 0,
+}
+
+pub const PARTS: [(Part, &str); 1] = [(Part::SmallDetail, "panel_small_detail")];
+
+const UNREAD: u32 = u32::MAX;
+static HIDDEN: AtomicU32 = AtomicU32::new(UNREAD);
+static CORNER: AtomicU8 = AtomicU8::new(u8::MAX);
+static OPACITY: AtomicU8 = AtomicU8::new(u8::MAX);
+static COLOUR: AtomicU8 = AtomicU8::new(u8::MAX);
+
+pub const COLOURS: [(&str, [[f32; 3]; 4]); 10] = [
+    ("black", [[0.0, 0.0, 0.0], [22.0, 22.0, 26.0], [0.0, 0.0, 0.0], [8.0, 8.0, 10.0]]),
+    ("plum", [[90.0, 46.0, 99.0], [146.0, 77.0, 138.0], [69.0, 36.0, 86.0], [91.0, 37.0, 101.0]]),
+    ("graphite", [[38.0, 40.0, 44.0], [62.0, 65.0, 70.0], [30.0, 32.0, 35.0], [44.0, 46.0, 50.0]]),
+    ("navy", [[14.0, 24.0, 58.0], [32.0, 52.0, 104.0], [10.0, 18.0, 44.0], [18.0, 30.0, 70.0]]),
+    ("petrol", [[8.0, 50.0, 60.0], [18.0, 88.0, 100.0], [6.0, 38.0, 46.0], [10.0, 58.0, 68.0]]),
+    ("forest", [[16.0, 52.0, 30.0], [34.0, 90.0, 52.0], [12.0, 40.0, 22.0], [20.0, 58.0, 34.0]]),
+    ("wine", [[76.0, 14.0, 30.0], [124.0, 30.0, 52.0], [58.0, 10.0, 22.0], [86.0, 18.0, 34.0]]),
+    ("violet", [[52.0, 26.0, 96.0], [90.0, 52.0, 150.0], [40.0, 18.0, 76.0], [60.0, 30.0, 106.0]]),
+    ("brown", [[64.0, 40.0, 22.0], [104.0, 70.0, 42.0], [50.0, 30.0, 16.0], [72.0, 46.0, 26.0]]),
+    ("midnight", [[10.0, 12.0, 30.0], [26.0, 30.0, 64.0], [6.0, 8.0, 22.0], [14.0, 16.0, 38.0]]),
+];
+
+pub fn background() -> [[f32; 3]; 4] {
+    let mut i = COLOUR.load(Ordering::Relaxed);
+    if i == u8::MAX {
+        let wanted = var("panel_color").unwrap_or_default();
+        i = COLOURS.iter().position(|c| c.0 == wanted.trim()).unwrap_or(0) as u8;
+        COLOUR.store(i, Ordering::Relaxed);
+    }
+    COLOURS[usize::from(i).min(COLOURS.len() - 1)].1
+}
+
+
+fn var(key: &str) -> Option<String> {
+    std::env::var(format!("LEILA_{}", key.to_ascii_uppercase())).ok().filter(|v| !v.trim().is_empty())
+}
+
+fn corner_of(value: &str) -> u8 {
+    match value.trim() {
+        "top-right" | "right" => 1,
+        "bottom-left" => 2,
+        "bottom-right" => 3,
+        _ => 0,
+    }
+}
+
+fn opacity_of(value: &str) -> u8 {
+    value.trim().parse::<u32>().map_or(50, |p| p.min(100) as u8)
+}
+
+fn off(value: &str) -> bool {
+    matches!(value.trim(), "0" | "off" | "false")
+}
+
+fn hidden() -> u32 {
+    let h = HIDDEN.load(Ordering::Acquire);
+    if h != UNREAD {
+        return h;
+    }
+    let read = PARTS.iter().fold(0, |acc, (part, key)| match var(key) {
+        Some(v) if off(&v) => acc | 1 << *part as u32,
+        _ => acc,
+    });
+    let _ = HIDDEN.compare_exchange(UNREAD, read, Ordering::AcqRel, Ordering::Acquire);
+    HIDDEN.load(Ordering::Acquire)
+}
+
+pub fn shows(part: Part) -> bool {
+    hidden() & 1 << part as u32 == 0
+}
+
+pub fn sides() -> (bool, bool) {
+    let mut c = CORNER.load(Ordering::Relaxed);
+    if c == u8::MAX {
+        c = corner_of(&var("panel_corner").unwrap_or_default());
+        CORNER.store(c, Ordering::Relaxed);
+    }
+    (c & 1 != 0, c & 2 != 0)
+}
+
+pub fn opacity() -> f32 {
+    let mut p = OPACITY.load(Ordering::Relaxed);
+    if p == u8::MAX {
+        p = var("panel_opacity").map_or(50, |v| opacity_of(&v));
+        OPACITY.store(p, Ordering::Relaxed);
+    }
+    f32::from(p) / 100.0
+}
+
+static SCALE: AtomicU8 = AtomicU8::new(u8::MAX);
+
+fn percent(at: &AtomicU8, key: &str) -> f32 {
+    let mut p = at.load(Ordering::Relaxed);
+    if p == u8::MAX {
+        p = var(key).and_then(|v| v.trim().parse::<u32>().ok()).map_or(100, |v| v.clamp(50, 200) as u8);
+        at.store(p, Ordering::Relaxed);
+    }
+    f32::from(p) / 100.0
+}
+
+pub fn scale() -> f32 {
+    percent(&SCALE, "panel_scale")
+}
+
+pub fn set(key: &str, value: &str) -> bool {
+    match key {
+        "panel_corner" => CORNER.store(corner_of(value), Ordering::Relaxed),
+        "panel_opacity" => OPACITY.store(opacity_of(value), Ordering::Relaxed),
+        "panel_scale" => SCALE.store(value.trim().parse::<u32>().map_or(100, |v| v.clamp(50, 200)) as u8, Ordering::Relaxed),
+        "panel_color" => COLOUR.store(COLOURS.iter().position(|c| c.0 == value.trim()).unwrap_or(0) as u8, Ordering::Relaxed),
+        _ => {
+            let Some(&(part, _)) = PARTS.iter().find(|(_, k)| *k == key) else { return false };
+            let bit = 1 << part as u32;
+            let now = hidden();
+            let _ = HIDDEN.compare_exchange(now, if off(value) { now | bit } else { now & !bit }, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+    true
+}
+
+pub(crate) fn place((w, h): (u32, u32), (width, height): (u32, u32), margin: u32) -> (u32, u32) {
+    let (right, bottom) = sides();
+    let (room_x, room_y) = (width.saturating_sub(w), height.saturating_sub(h));
+    let x = if right { room_x.saturating_sub(margin) } else { margin.min(room_x) };
+    let y = if bottom { room_y.saturating_sub(margin) } else { margin.min(room_y) };
+    (x, y)
+}

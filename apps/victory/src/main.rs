@@ -2,7 +2,7 @@
 
 // Compile Leila's original graphical launcher, including its hardware presets.
 // Its bundled engine is built separately from the unchanged engine workspace.
-include!("../../../launcher/src-tauri/src/lib.rs");
+include!("../../../Launcher/src-tauri/src/lib.rs");
 
 mod xsemu;
 

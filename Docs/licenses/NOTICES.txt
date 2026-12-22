@@ -1,0 +1,619 @@
+THIRD-PARTY NOTICES
+
+Leila is licensed under GPL-3.0-or-later (see LICENSE). The files below contain
+work ported or adapted from, or based on, other projects. Each project is listed
+with its licence, its copyright or author line where one was given, and the files.
+
+------------------------------------------------------------------------------
+AMD D3D12 Memory Allocator
+Licence: MIT
+Copyright: Copyright (c) 2019-2026 Advanced Micro Devices, Inc. All rights reserved.
+Full text: Engine/Source/Graphics/d3d12ma/LICENSE.txt. Further notices: Engine/Source/Graphics/d3d12ma/NOTICES.txt.
+Files:
+  Engine/Source/Graphics/d3d12ma/D3D12MemAlloc.cpp
+  Engine/Source/Graphics/d3d12ma/D3D12MemAlloc.h
+
+------------------------------------------------------------------------------
+NVIDIA Image Scaling SDK 1.0.3
+Licence: MIT
+Copyright: Copyright(c) 2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Full text: Engine/Source/Graphics/src/Upscaling/nis/LICENSE.txt.
+Files:
+  Engine/Source/Graphics/src/Upscaling/nis/NIS_Main.hlsl
+  Engine/Source/Graphics/src/Upscaling/nis/NIS_Scaler.h
+  Engine/Source/Graphics/src/Upscaling/sharpen.rs
+
+------------------------------------------------------------------------------
+AMD address library (addrlib), as shipped in Mesa
+Licence: MIT
+Copyright: Copyright (C) 2007-2026 Advanced Micro Devices, Inc. All rights reserved.
+Notice [1] below.
+Files:
+  Engine/Source/Formats/src/texture.rs
+
+------------------------------------------------------------------------------
+Mesa 22.3.0 (src/amd/compiler/aco_opcodes.py)
+Licence: MIT
+Copyright: Copyright (c) 2018 Valve Corporation
+Notice [2] below. The opcode names are generated from that file.
+Files:
+  Engine/Source/Shader/src/gfx10/opcodes.rs
+
+------------------------------------------------------------------------------
+FFmpeg (wmaprodec.c, wmaprodata.h)
+Licence: LGPL-2.1-or-later, used here under GPL-3.0-or-later
+Files:
+  Engine/Source/Formats/src/xma.rs
+  Engine/Source/Formats/src/xma/tables.rs
+
+------------------------------------------------------------------------------
+Frame Warp for ReShade (chasmlol/reflex2-framewarp-reshade)
+Licence: MIT
+Copyright: Copyright (c) 2026 chasmlol
+Full text: Docs/licenses/chasmlol-frame-warp.txt.
+Files:
+  Engine/Source/Graphics/src/FrameGeneration/latewarp/latewarp.rs
+
+------------------------------------------------------------------------------
+LarpCeption (https://github.com/larpalpatin/LarpCeption)
+Licence: GPL-3.0-or-later
+Copyright: copyright larpalpatin
+Adapted in 2026.
+Files:
+  Engine/Source/Formats/src/bcpack.rs
+
+------------------------------------------------------------------------------
+larp (larpcity/larp)
+Licence: GPL-3.0-or-later
+Authors named for single parts: pedrovl97-netizen (hairtables.rs), zeldapkmn (fullres_reflections.rs), Nipeno (heapfeed/direct.rs).
+Files:
+  Engine/Source/App/src/Commands/nvprofile.rs
+  Engine/Source/App/src/Tweaks/reflection_filters.rs
+  Engine/Source/Graphics/src/Device/affinity.rs
+  Engine/Source/Graphics/src/Device/host/host.rs
+  Engine/Source/Graphics/src/Device/perf_flags.rs
+  Engine/Source/Graphics/src/Draw/cullfirst.rs
+  Engine/Source/Graphics/src/Draw/draw.rs
+  Engine/Source/Graphics/src/Draw/hairtables.rs
+  Engine/Source/Graphics/src/FrameGeneration/fsrfg.rs
+  Engine/Source/Graphics/src/FrameGeneration/slfg/slfg.rs
+  Engine/Source/Graphics/src/Heaps/heapfeed/direct.rs
+  Engine/Source/Graphics/src/Heaps/heapfeed/heapfeed.rs
+  Engine/Source/Graphics/src/Heaps/resource.rs
+  Engine/Source/Graphics/src/HostCopies/shadow/shadow.rs
+  Engine/Source/Graphics/src/Memory/regions.rs
+  Engine/Source/Graphics/src/Pacing/antilag.rs
+  Engine/Source/Graphics/src/Pacing/frame.rs
+  Engine/Source/Graphics/src/Pipelines/pipeline/make.rs
+  Engine/Source/Graphics/src/Present/hud_layout.rs
+  Engine/Source/Graphics/src/Submission/barriers/barriers.rs
+  Engine/Source/Graphics/src/Submission/list/list.rs
+  Engine/Source/Graphics/src/Submission/submitahead.rs
+  Engine/Source/Graphics/src/Textures/detile_gpu.rs
+  Engine/Source/Graphics/src/Textures/pager/pager.rs
+  Engine/Source/Graphics/src/Textures/texevents.rs
+  Engine/Source/Graphics/src/Upscaling/mip_bias.rs
+  Engine/Source/Loader/src/Image/prepare.rs
+  Engine/Source/Platform/src/Config/settings/settings.rs
+  Engine/Source/Platform/src/SystemApi/modules/AudioVideo/apu.rs
+  Engine/Source/Platform/src/SystemApi/modules/AudioVideo/audio.rs
+  Engine/Source/Platform/src/SystemApi/modules/Data/dstorage/dstorage.rs
+  Engine/Source/Platform/src/SystemApi/modules/Data/files/opens.rs
+  Engine/Source/Shader/src/emit/bitcode.rs
+  Engine/Source/Shader/src/emit/by_hash.rs
+  Engine/Source/Shader/src/emit/by_hash/alpha_resolve_grid.rs
+  Engine/Source/Shader/src/emit/by_hash/fullres_reflections.rs
+  Engine/Source/Shader/src/emit/lower.rs
+  Engine/Source/Shader/src/emit/mod.rs
+  Engine/Source/Shader/src/emit/partial_wave_tests.rs
+  Engine/Source/Shader/src/emit/sites.rs
+  Engine/Source/Shader/tests/fullres_reflections.rs
+
+------------------------------------------------------------------------------
+larp-frontier
+Licence: GPL-3.0-or-later
+Files:
+  Engine/Source/App/src/Hooks/copyback.rs
+  Engine/Source/App/src/Tweaks/effects.rs
+  Engine/Source/App/src/Tweaks/hair.rs
+  Engine/Source/App/src/Tweaks/weather.rs
+  Engine/Source/Graphics/src/Device/arc_lists.rs
+  Engine/Source/Graphics/src/Device/host/host.rs
+  Engine/Source/Graphics/src/Device/perf_flags.rs
+  Engine/Source/Graphics/src/Draw/draw.rs
+  Engine/Source/Graphics/src/Draw/indirect.rs
+  Engine/Source/Graphics/src/FrameGeneration/dlssfg.rs
+  Engine/Source/Graphics/src/Heaps/heapfeed/heapfeed.rs
+  Engine/Source/Graphics/src/Heaps/heaps.rs
+  Engine/Source/Graphics/src/Heaps/inplace.rs
+  Engine/Source/Graphics/src/HostCopies/watch.rs
+  Engine/Source/Graphics/src/Memory/cardmem.rs
+  Engine/Source/Graphics/src/Pacing/frame.rs
+  Engine/Source/Graphics/src/Pacing/present_latency.rs
+  Engine/Source/Graphics/src/Pipelines/pipeline/host.rs
+  Engine/Source/Graphics/src/Pipelines/pipeline/make.rs
+  Engine/Source/Graphics/src/Present/planes.rs
+  Engine/Source/Graphics/src/RayTracing/rt/rt.rs
+  Engine/Source/Graphics/src/Textures/texheap.rs
+  Engine/Source/Graphics/src/Upscaling/dlss/dlss.rs
+  Engine/Source/Graphics/src/Upscaling/nr.rs
+  Engine/Source/Graphics/src/shader_cache.rs
+  Engine/Source/Platform/src/Config/settings/settings.rs
+  Engine/Source/Platform/src/Fixes/rr_raw.rs
+  Engine/Source/Platform/src/Fixes/rtultra.rs
+  Engine/Source/Platform/src/Input/mousehook.rs
+  Engine/Source/Platform/src/SystemApi/modules/AudioVideo/audio.rs
+  Engine/Source/Platform/src/SystemApi/modules/Data/files/opens.rs
+  Engine/Source/Platform/src/SystemApi/modules/Platform/xmem.rs
+  Engine/Source/Shader/src/emit/buffer_tests.rs
+  Engine/Source/Shader/src/emit/lower.rs
+  Engine/Source/Shader/src/emit/mod.rs
+
+------------------------------------------------------------------------------
+hdr-larp (sov87/hdr-larp)
+Licence: GPL-3.0-or-later
+By way of larp-frontier.
+Files:
+  Compiled shaders in the released leila.exe
+
+------------------------------------------------------------------------------
+larp-rt-ultra 2.0 (sov87)
+Licence: GPL-3.0-or-later
+By way of larp-frontier.
+Files:
+  Engine/Source/Graphics/src/Draw/indirect.rs
+  Engine/Source/Platform/src/Fixes/rr_raw.rs
+  Engine/Source/Platform/src/Fixes/rtultra.rs
+
+------------------------------------------------------------------------------
+GIMZZY larp
+Licence: GPL-3.0-or-later
+By way of larp-frontier.
+Files:
+  Engine/Source/App/src/Hooks/copyback.rs
+  Engine/Source/Graphics/src/Present/planes.rs
+  Engine/Source/Graphics/src/Textures/texevents.rs
+  Engine/Source/Platform/src/SystemApi/modules/Data/files/opens.rs
+
+------------------------------------------------------------------------------
+larp-dilih, DropItLikeItsHot (RicerBoy/DropItLikeItsHot)
+Licence: GPL-3.0-or-later
+Files:
+  Engine/Source/Graphics/src/Device/drivercache.rs
+  Engine/Source/Graphics/src/Draw/cullfirst.rs
+  Engine/Source/Graphics/src/FrameGeneration/dlssfg.rs
+  Engine/Source/Graphics/src/Heaps/heapfeed/direct.rs
+  Engine/Source/Graphics/src/Pipelines/pipeline/host.rs
+  Engine/Source/Graphics/src/Submission/submitahead.rs
+  Engine/Source/Graphics/src/shader_cache.rs
+  Engine/Source/Platform/src/SystemApi/modules/AudioVideo/audio.rs
+  Engine/Source/Shader/src/emit/lower.rs
+  Engine/Source/Shader/src/emit/meshexact.rs
+  Engine/Source/Shader/src/emit/mod.rs
+
+------------------------------------------------------------------------------
+larp-more-better
+Licence: GPL-3.0-or-later
+By way of Tequila or larp-frontier.
+Files:
+  Engine/Source/Graphics/src/RayTracing/rt/rt.rs
+  Engine/Source/Graphics/src/Upscaling/dlss/dlss.rs
+  Engine/Source/Graphics/src/Upscaling/dlss/mask_combine.rs
+  Engine/Source/Shader/src/emit/cube_array.rs
+
+------------------------------------------------------------------------------
+larp-amd
+Licence: not stated in the source comments
+Files:
+  Engine/Source/Graphics/src/Descriptors/descriptor/descriptor.rs
+  Engine/Source/Graphics/src/Memory/pagetable.rs
+  Engine/Source/Graphics/src/Pipelines/pipeline/make.rs
+  Engine/Source/Graphics/src/RayTracing/rt/opt.rs
+  Engine/Source/Shader/src/emit/bitcode.rs
+  Engine/Source/Shader/src/emit/bitcode/opt.rs
+  Engine/Source/Shader/src/emit/lower.rs
+  Engine/Source/Shader/src/emit/mod.rs
+  Engine/Source/Shader/src/emit/shader.rs
+
+------------------------------------------------------------------------------
+San-AMD-Enhanced
+Licence: GPL-3.0-or-later
+Files:
+  Engine/Source/App/src/Hooks/rage_opt.rs
+  Engine/Source/App/src/Hooks/subrender_lpt.rs
+  Engine/Source/Graphics/src/Descriptors/descriptor/descriptor.rs
+  Engine/Source/Graphics/src/Device/host/host.rs
+  Engine/Source/Graphics/src/Draw/indirect.rs
+  Engine/Source/Graphics/src/Memory/pagetable.rs
+  Engine/Source/Graphics/src/RayTracing/rt/opt.rs
+  Engine/Source/Platform/src/SystemApi/modules/Platform/kernel.rs
+  Engine/Source/Platform/src/SystemApi/modules/Platform/placement.rs
+  Engine/Source/Shader/src/emit/lower.rs
+  Engine/Source/Shader/src/emit/shader.rs
+
+------------------------------------------------------------------------------
+VODKA (skuza-oss/vodka)
+Licence: GPL-3.0-or-later
+Authors named for single parts: sanleesam (hairtables.rs), motixo (local_wave_body.rs), MarkPorohnja (fullres_reflections.rs), weedude12 (effects.rs).
+Files:
+  Engine/Source/App/src/Hooks/subrender.rs
+  Engine/Source/App/src/Tweaks/effects.rs
+  Engine/Source/Graphics/src/Descriptors/descriptor/host.rs
+  Engine/Source/Graphics/src/Descriptors/descriptor/stage.rs
+  Engine/Source/Graphics/src/Device/host/host.rs
+  Engine/Source/Graphics/src/Draw/hairtables.rs
+  Engine/Source/Graphics/src/Draw/indirect.rs
+  Engine/Source/Graphics/src/Pipelines/shader_replace/retired_shaders.rs
+  Engine/Source/Graphics/src/RayTracing/rt/rt.rs
+  Engine/Source/Graphics/src/Submission/list/thin.rs
+  Engine/Source/Graphics/src/Submission/queues.rs
+  Engine/Source/Graphics/src/Textures/detile_gpu.rs
+  Engine/Source/Graphics/src/Textures/pager/pager.rs
+  Engine/Source/Graphics/src/Textures/texevents.rs
+  Engine/Source/Graphics/src/Upscaling/xess.rs
+  Engine/Source/Platform/src/SystemApi/modules/Data/dstorage/inflate_cache.rs
+  Engine/Source/Shader/src/emit/bitcode.rs
+  Engine/Source/Shader/src/emit/bitcode/opt.rs
+  Engine/Source/Shader/src/emit/bitcode/opt/licm.rs
+  Engine/Source/Shader/src/emit/bitcode/opt/place.rs
+  Engine/Source/Shader/src/emit/bitcode/opt/profiles.rs
+  Engine/Source/Shader/src/emit/bitcode/opt/range.rs
+  Engine/Source/Shader/src/emit/bitcode/opt/select_trees.rs
+  Engine/Source/Shader/src/emit/bitcode/opt/uniform.rs
+  Engine/Source/Shader/src/emit/bitcode/opt/wave_gates.rs
+  Engine/Source/Shader/src/emit/bitcode/opt/wide.rs
+  Engine/Source/Shader/src/emit/by_hash.rs
+  Engine/Source/Shader/src/emit/by_hash/alpha_resolve_grid.rs
+  Engine/Source/Shader/src/emit/by_hash/fullres_reflections.rs
+  Engine/Source/Shader/src/emit/by_hash/local_wave_body.rs
+  Engine/Source/Shader/src/emit/cube_array.rs
+  Engine/Source/Shader/src/emit/lower.rs
+  Engine/Source/Shader/src/emit/meshexact.rs
+  Engine/Source/Shader/src/emit/mod.rs
+  Engine/Source/Shader/tests/alpha_resolve_grid.rs
+  Engine/Source/Shader/tests/fullres_reflections.rs
+
+------------------------------------------------------------------------------
+MiniXS (Androtim/MiniXS) and VODKA hand-written shader set
+Licence: GPL-3.0-or-later
+Files:
+  Compiled shaders in the released leila.exe
+
+------------------------------------------------------------------------------
+MiniXS (Androtim/MiniXS), engine code; wizardslop (wizard369op/wizardslop)
+Licence: GPL-3.0-or-later
+Files:
+  Engine/Source/Graphics/src/Heaps/sparse.rs
+  Engine/Source/Shader/src/emit/lower.rs
+
+------------------------------------------------------------------------------
+vodka-rdna (VGLALALA/vodka-rdna)
+Licence: not stated in the source comments
+It also carried larp pull request 5502, which is GPL-3.0-or-later.
+Files:
+  Engine/Source/Graphics/src/Device/host/host.rs
+  Engine/Source/Graphics/src/Pipelines/pipeline/make.rs
+  Engine/Source/Graphics/src/RayTracing/rt/rt.rs
+  Engine/Source/Graphics/src/Submission/barriers/barriers.rs
+
+------------------------------------------------------------------------------
+Whiskey 0.1.1 (nerofrizzy/Whiskey)
+Licence: GPL-3.0-or-later
+Files:
+  Engine/Source/Graphics/src/Device/host/host.rs
+  Engine/Source/Graphics/src/Device/perf_flags.rs
+  Engine/Source/Graphics/src/Pipelines/pipeline/blobs.rs
+  Engine/Source/Graphics/src/Pipelines/pipeline/make.rs
+  Engine/Source/Graphics/src/Submission/barriers/barriers.rs
+  Engine/Source/Graphics/src/Textures/mips.rs
+  Engine/Source/Platform/src/Input/mousehook.rs
+  Engine/Source/Shader/src/emit/bitcode/opt.rs
+  Engine/Source/Shader/src/emit/bitcode/opt/profiles.rs
+  Engine/Source/Shader/src/emit/bitcode/opt/wave_gates.rs
+  Engine/Source/Shader/src/emit/by_hash.rs
+  Engine/Source/Shader/src/emit/by_hash/code.rs
+  Engine/Source/Shader/src/emit/by_hash/fullres_reflections.rs
+  Engine/Source/Shader/src/emit/mod.rs
+  Engine/Source/Shader/tests/fullres_reflections.rs
+  Engine/Source/Shader/tests/sun_tile_pack.rs
+
+------------------------------------------------------------------------------
+Tequila (recompdev/tequila)
+Licence: GPL-3.0-or-later
+Files:
+  Engine/Source/Graphics/src/RayTracing/rr/convert.rs
+  Engine/Source/Graphics/src/Submission/list/thin.rs
+  Engine/Source/Graphics/src/Upscaling/dlss/dlss.rs
+  Engine/Source/Graphics/src/Upscaling/dlss/mask_combine.rs
+  Engine/Source/Graphics/src/Upscaling/dlss/sanitize.rs
+  Engine/Source/Shader/src/emit/cube_array.rs
+
+------------------------------------------------------------------------------
+NEAT v0.2.0
+Licence: GPL-3.0-or-later
+By way of Tequila.
+Files:
+  Engine/Source/Graphics/src/RayTracing/rr/convert.rs
+
+------------------------------------------------------------------------------
+PandaChanMan, pull request 1221
+Licence: GPL-3.0
+Files:
+  Engine/Source/Shader/src/emit/cube_array.rs
+
+------------------------------------------------------------------------------
+Fidelity (rr/gbuffer.rs), by way of LarpSandwich
+Licence: GPL-3.0-or-later
+Files:
+  Engine/Source/Graphics/src/RayTracing/rr/gbuffer.rs
+
+------------------------------------------------------------------------------
+Darner (TrustNo1/Darner, tyr0nsur/Darner)
+Licence: GPL-3.0-or-later
+Files:
+  Engine/Source/App/src/Commands/nvprofile.rs
+  Engine/Source/App/src/Hooks/hooks.rs
+  Engine/Source/Formats/src/bcpack.rs
+  Engine/Source/Graphics/src/Descriptors/descriptor/host/stripes.rs
+  Engine/Source/Graphics/src/Device/arc_lists.rs
+  Engine/Source/Graphics/src/FrameGeneration/slfg/slfg.rs
+  Engine/Source/Graphics/src/HostCopies/watch.rs
+  Engine/Source/Graphics/src/Interface/overlay/overlay.rs
+  Engine/Source/Graphics/src/Interface/overlay/painted.rs
+  Engine/Source/Graphics/src/Interface/overlay/painted/canvas.rs
+  Engine/Source/Graphics/src/Interface/overlay/painted/paint.rs
+  Engine/Source/Graphics/src/Pipelines/pipeline/make.rs
+  Engine/Source/Graphics/src/Pipelines/pipeline/samplers.rs
+  Engine/Source/Graphics/src/Present/hdr.rs
+  Engine/Source/Graphics/src/Submission/list/list.rs
+  Engine/Source/Loader/src/Patching/callhook.rs
+  Engine/Source/Platform/src/Input/mapmouse.rs
+  Engine/Source/Platform/src/Input/mousehook.rs
+  Engine/Source/Platform/src/Input/vehicle.rs
+  Engine/Source/Platform/src/SystemApi/modules/Devices/gameinput/gameinput.rs
+  Engine/Source/Platform/src/SystemApi/modules/Platform/theme.rs
+  Engine/Source/Shader/src/emit/lower.rs
+  Engine/Source/Shader/src/ir.rs
+  Engine/Source/Title/src/Player/prompts/font.rs
+
+------------------------------------------------------------------------------
+VIctory-xmem (Victory-xmem, lobomfz/VIctory-xmem)
+Licence: GPL-3.0-or-later (stated for hooks.rs), GPL-3.0 (stated for present_pace.rs); not stated for the others
+Author: the range allocator fixes in hooks.rs are by vMohammad24; bink.rs is by C-GDev
+Files:
+  Engine/Source/App/src/Hooks/hooks.rs
+  Engine/Source/Title/src/Engine/hooks.rs
+  Engine/Source/Graphics/src/HostCopies/shadow/shadow.rs
+  Engine/Source/Graphics/src/Pacing/present_pace.rs
+  Engine/Source/Platform/src/SystemApi/modules/AudioVideo/bink.rs
+  Engine/Source/Platform/src/SystemApi/modules/Devices/gameinput/haptics.rs
+  Engine/Source/Platform/src/SystemApi/modules/Devices/gameinput/playstation.rs
+  Engine/Source/Platform/src/SystemApi/modules/Devices/gameinput/ps5_trigger.rs
+
+------------------------------------------------------------------------------
+VIctory, with its cool_fox, VIctory-RTX and VIctory-INTEL variants
+Licence: not stated in the source comments
+Files:
+  Engine/Source/Graphics/src/Descriptors/descriptor/host.rs
+  Engine/Source/Graphics/src/Interface/overlay/painted.rs
+  Engine/Source/Graphics/src/Interface/overlay/painted/paint.rs
+  Engine/Source/Platform/src/SystemApi/modules/Platform/lifecycle.rs
+  Engine/Source/Shader/src/emit/bitcode.rs
+  Engine/Source/Shader/src/emit/buffer_tests.rs
+  Engine/Source/Shader/src/emit/lower.rs
+  Engine/Source/Shader/src/emit/shader.rs
+  Engine/Source/Shader/src/ir.rs
+
+------------------------------------------------------------------------------
+ReVIctory (ReTerryDavis/ReVIctory)
+Licence: not stated in the source comments
+Files:
+  Engine/Source/Graphics/src/Descriptors/descriptor/host.rs
+  Engine/Source/Graphics/src/Descriptors/descriptor/host/stripes.rs
+  Engine/Source/Graphics/src/RayTracing/rt/rt.rs
+  Engine/Source/Shader/src/emit/mod.rs
+
+------------------------------------------------------------------------------
+VIscosity (FrancescoGelosoEterea/VIscosity)
+Licence: GPL-3.0
+Author: gameinput/hid.rs is by marquezini
+Files:
+  Engine/Source/Platform/src/SystemApi/modules/Devices/gameinput/playstation.rs
+
+------------------------------------------------------------------------------
+ApexSenseBridge (ReynArts/ApexSenseBridge)
+Licence: GPL-3.0-or-later
+Files:
+  Engine/Source/Platform/src/SystemApi/modules/Devices/gameinput/flydigi.rs
+
+------------------------------------------------------------------------------
+Zettrox's controller hold patch (Z-ROX)
+Licence: GPL-3.0
+Files:
+  Engine/Source/Platform/src/SystemApi/modules/Devices/gameinput/gameinput.rs
+
+------------------------------------------------------------------------------
+JAXE (including eikkapine/jaxe) and bandaid
+Licence: GPL-3.0-or-later
+Files:
+  Engine/Source/Graphics/src/Heaps/inplace.rs
+  Engine/Source/Graphics/src/Memory/titleviews.rs
+  Engine/Source/Graphics/src/Pacing/antilag.rs
+  Engine/Source/Graphics/src/Pipelines/pipeline/make.rs
+  Engine/Source/Graphics/src/RayTracing/rt/rt.rs
+  Engine/Source/Platform/src/Fixes/joinwake.rs
+
+------------------------------------------------------------------------------
+SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO)
+Licence: GPL-3.0
+Files:
+  Engine/Source/App/src/Hooks/hooks.rs
+  Engine/Source/Title/src/Engine/hooks.rs
+
+------------------------------------------------------------------------------
+DriveLab's letterbox patch site
+Licence: MIT
+Files:
+  Engine/Source/App/src/Tweaks/effects.rs
+
+------------------------------------------------------------------------------
+VI-Patch (https://github.com/ZiZc3/VI-Patch)
+Licence: not stated in the source comments
+Author: Weather fix by ZiZc3, TaPiOn- and idarius
+Found again in this version of the title and written here in Rust.
+Files:
+  Engine/Source/App/src/Tweaks/weather.rs
+  Engine/Source/App/src/Tweaks/weather_chapters.rs
+
+------------------------------------------------------------------------------
+CNF-Leila
+Licence: not stated in the source comments
+Files:
+  Engine/Source/Graphics/src/Device/host/host.rs
+
+------------------------------------------------------------------------------
+CNF larp
+Licence: not stated in the source comments
+By way of larp-frontier.
+Files:
+  Engine/Source/App/src/Tweaks/weather.rs
+
+------------------------------------------------------------------------------
+Kelvaroq, host memory floor
+Licence: not stated in the source comments
+Files:
+  Engine/Source/Graphics/src/Device/host/host.rs
+  Engine/Source/Graphics/src/HostCopies/shadow/shadow.rs
+
+------------------------------------------------------------------------------
+nrkfo/larp
+Licence: not stated in the source comments
+Files:
+  Engine/Source/Graphics/src/Memory/cardmem.rs
+  Engine/Source/Graphics/src/Textures/mips.rs
+  Engine/Source/Platform/src/SystemApi/modules/Data/dstorage/dstorage.rs
+
+------------------------------------------------------------------------------
+xroneyaa/larp
+Licence: not stated in the source comments
+Files:
+  Engine/Source/Graphics/src/FrameGeneration/mvfg.rs
+
+------------------------------------------------------------------------------
+that-corych/larp-hdd-loadboost
+Licence: not stated in the source comments
+Files:
+  Engine/Source/Graphics/src/Draw/draw.rs
+
+------------------------------------------------------------------------------
+VIda-LARP (Zelbrad/VIda-LARP)
+Licence: not stated in the source comments
+Files:
+  Engine/Source/Graphics/src/Pacing/frame.rs
+
+------------------------------------------------------------------------------
+SFL-Larp
+Licence: not stated in the source comments
+Files:
+  Engine/Source/Graphics/src/Descriptors/byteviews.rs
+
+------------------------------------------------------------------------------
+LARP-no-rtx-fix (gleb4456)
+Licence: not stated in the source comments
+By way of larp.
+Files:
+  Engine/Source/Shader/src/emit/sites.rs
+
+------------------------------------------------------------------------------
+lex021/PIVOPASCAL
+Licence: not stated in the source comments
+Files:
+  Engine/Source/Graphics/src/Textures/mips.rs
+
+------------------------------------------------------------------------------
+DelusionFix
+Licence: not stated in the source comments
+By way of larp-frontier.
+Files:
+  Engine/Source/Graphics/src/Draw/draw.rs
+  Engine/Source/Graphics/src/Pipelines/pipeline/host.rs
+  Engine/Source/Graphics/src/Textures/mips.rs
+
+------------------------------------------------------------------------------
+Legend
+Licence: not stated in the source comments
+By way of larp-frontier.
+Files:
+  Engine/Source/Graphics/src/Heaps/heaps.rs
+  Engine/Source/Graphics/src/HostCopies/watch.rs
+  Engine/Source/Shader/src/emit/buffer_tests.rs
+  Engine/Source/Shader/src/emit/lower.rs
+
+------------------------------------------------------------------------------
+longroad, slatefield
+Licence: not stated in the source comments
+Files:
+  Engine/Source/Shader/src/emit/lower.rs
+  Engine/Source/Shader/src/ir.rs
+
+------------------------------------------------------------------------------
+DexNom/VIctory, pull request 62
+Licence: not stated in the source comments
+Files:
+  Engine/Source/Shader/src/emit/lower.rs
+
+------------------------------------------------------------------------------
+mothercore
+Licence: not stated in the source comments
+By way of larp.
+Files:
+  Engine/Source/Shader/src/emit/by_hash.rs
+
+------------------------------------------------------------------------------
+ps5-mvfg (native/m3b3/mvfg.comp)
+Licence: not stated in the source comments
+Files:
+  Engine/Source/Graphics/src/FrameGeneration/mvfg.hlsl
+  Engine/Source/Graphics/src/FrameGeneration/mvfg.rs
+
+------------------------------------------------------------------------------
+[1] AMD address library
+
+Copyright (C) 2007-2026 Advanced Micro Devices, Inc. All rights reserved.
+SPDX-License-Identifier: MIT
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the
+following conditions: the above copyright notice and this permission
+notice shall be included in all copies or substantial portions of the
+Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED.
+
+
+------------------------------------------------------------------------------
+[2] Mesa, src/amd/compiler/aco_opcodes.py
+
+Copyright (c) 2018 Valve Corporation
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice (including the next
+paragraph) shall be included in all copies or substantial portions of the
+Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+IN THE SOFTWARE.

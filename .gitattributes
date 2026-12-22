@@ -1,5 +1,5 @@
-* text=auto
-*.patch -text
-*.png binary
-*.ico binary
-*.webp binary
+Engine/Source/Shader/src/**/*.rs text eol=lf
+Engine/Source/Graphics/src/shader_cache.rs text eol=lf
+Engine/Source/Formats/src/bcpack.rs -text
+Engine/Source/Formats/src/bcpack/*.rs -text
+Engine/Source/Formats/src/bcpack-tables.bin binary

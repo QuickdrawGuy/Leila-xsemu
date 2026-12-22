@@ -83,7 +83,10 @@ fn fidelityfx(out: &Path) -> Result<()> {
 
 fn sdl(out: &Path, work: &Path) -> Result<()> {
     let dll_sha = "66844f10251cc1c10619ed5d8e4e3224f564900ee6d69ba87d63de782addae40";
-    if fs::read(out.join("SDL3.dll")).ok().is_some_and(|b| digest(&b) == dll_sha) {
+    if fs::read(out.join("SDL3.dll"))
+        .ok()
+        .is_some_and(|b| digest(&b) == dll_sha)
+    {
         return Ok(());
     }
     let archive = work.join("SDL3-3.4.20-win32-x64.zip");
@@ -115,19 +118,41 @@ pub fn run(root: &Path) -> Result<()> {
     if target != "x86_64-pc-windows-msvc" {
         return Err("The XSEmu Leila launcher requires --target x86_64-pc-windows-msvc".into());
     }
-    // Watch only inputs: engine/work contains generated sources and artifacts.
-    for input in ["engine/BASE", "engine/rename.py", "engine/patches", "apps/victory/frontend"] {
+    // Watch source inputs only. Generated targets and bundled resources are
+    // deliberately excluded, so the nested build cannot invalidate itself.
+    for input in [
+        "Engine/Cargo.toml",
+        "Engine/Cargo.lock",
+        "Engine/rust-toolchain.toml",
+        "Engine/.cargo",
+        "Engine/Source",
+        "Engine/Scripts/get-d3d12.ps1",
+        "Shaders",
+        "LICENSE",
+        "apps/victory/frontend",
+    ] {
         println!("cargo:rerun-if-changed={}", root.join(input).display());
     }
     println!("cargo:rerun-if-env-changed=DXC");
-    println!("cargo:warning=Preparing Leila v2.1.0's original pinned engine and patches");
-    let engine = crate::engine_source::prepare(root)?;
+    println!("cargo:warning=Preparing Leila v2.2.0's original engine and launcher");
+    let engine = root.join("Engine");
     let target_dir = engine.join("target");
-    // Keep the engine's own workspace, lockfile and release profile. A separate
-    // target directory prevents nested Cargo from waiting on its parent.
+    // Match upstream build.ps1: separate workspace/lockfile/release profile,
+    // AVX2 baseline, and a separate target directory from the parent Cargo.
     let status = Command::new(std::env::var_os("CARGO").ok_or("Cargo executable missing")?)
         .current_dir(&engine)
-        .args(["build", "--release", "--locked", "--target", &target, "--target-dir"])
+        // Cargo supplies encoded parent flags to build scripts; let the
+        // engine use upstream build.ps1's CPU flags instead of the GUI CRT flags.
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env("RUSTFLAGS", "-C target-cpu=x86-64-v3")
+        .args([
+            "build",
+            "--release",
+            "--locked",
+            "--target",
+            &target,
+            "--target-dir",
+        ])
         .arg(&target_dir)
         .args(["-p", "leila"])
         .status()?;
@@ -135,27 +160,48 @@ pub fn run(root: &Path) -> Result<()> {
         return Err(format!("Leila engine build failed: {status}").into());
     }
     let built = target_dir.join(&target).join("release");
-    let out = root.join("launcher/src-tauri/resources/engine");
-    // Remove obsolete resources from an older Leila installation of the source.
-    for name in ["starter-pipelines.bin", "THIRD-PARTY-NOTICES.txt"] {
-        let old = out.join(name);
-        if old.is_file() { fs::remove_file(old)?; }
+    let out = root.join("Launcher/src-tauri/resources/engine");
+    // Match upstream's clean packaging, including removal of retired engines
+    // and shader replacements when a previously built checkout is updated.
+    if out.exists() {
+        fs::remove_dir_all(&out)?;
     }
+    fs::create_dir_all(&out)?;
     copy(&built.join("leila.exe"), &out.join("leila.exe"))?;
-    copy(&engine.join("LICENSE"), &out.join("LICENSE.txt"))?;
-    let shaders = out.join("shader-replace");
-    if shaders.exists() { fs::remove_dir_all(&shaders)?; }
-    copy_tree(&target_dir.join("shader-replace"), &shaders)?;
-    sdl(&out, &root.join("engine/work"))?;
+    copy(&root.join("LICENSE"), &out.join("LICENSE.txt"))?;
+    let status = Command::new("powershell.exe")
+        // A PowerShell 7 parent can otherwise mask Windows PowerShell's
+        // standard modules. This changes only the child process environment.
+        .env_remove("PSModulePath")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(engine.join("Scripts/get-d3d12.ps1"))
+        .arg("-To")
+        .arg(out.join("D3D12"))
+        .status()?;
+    if !status.success() {
+        return Err(format!("Leila's Direct3D 12 preparation failed: {status}").into());
+    }
+    let shaders = target_dir.join("shader-replace");
+    if shaders.is_dir() {
+        copy_tree(&shaders, &out.join("shader-replace"))?;
+    }
+    // Retain the same pinned SDL/FSR runtimes provided by the existing adapter.
+    // Upstream build.ps1 describes these as optional extras for source builds.
+    let downloads = target_dir.join("xsemu-downloads");
+    fs::create_dir_all(&downloads)?;
+    sdl(&out, &downloads)?;
     fidelityfx(&out)?;
-    let commit = crate::engine_source::git(&engine, &["rev-parse", "HEAD"])?;
-    let shader = crate::engine_source::git(&engine, &["rev-parse", "HEAD:crates/leila-shader"])?;
-    let shaders = crate::engine_source::git(&engine, &["rev-parse", "HEAD:shaders"])?;
     let engine_hash = digest(&fs::read(out.join("leila.exe"))?);
-    fs::write(out.join("engine.txt"), format!("{commit}\n{engine_hash}\n{shader}{shaders}"))?;
-    // Original production UI, checked in so XSEmu does not require Node.js.
-    let dist = root.join("launcher/dist");
-    if dist.exists() { fs::remove_dir_all(&dist)?; }
+    fs::write(
+        out.join("engine.txt"),
+        format!("leila\nlocal-{}\nlocal\n", &engine_hash[..8]),
+    )?;
+    // Production UI generated from the unchanged upstream sources and lockfile;
+    // checking it in keeps Node.js out of XSEmu's install requirements.
+    let dist = root.join("Launcher/dist");
+    if dist.exists() {
+        fs::remove_dir_all(&dist)?;
+    }
     copy_tree(&root.join("apps/victory/frontend"), &dist)?;
     Ok(())
 }

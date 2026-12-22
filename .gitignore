@@ -1,8 +1,9 @@
+target
+**/*.rs.bk
+
 node_modules/
 dist/
-launcher/src-tauri/target/
-launcher/src-tauri/gen/
-launcher/src-tauri/resources/engine/
-engine/work/
-*.log
-launcher/src/assets/local/
+Launcher/src-tauri/gen/
+Launcher/src-tauri/resources/engine/
+
+/extras/
