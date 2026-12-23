@@ -113,6 +113,49 @@ fn sdl(out: &Path, work: &Path) -> Result<()> {
     Ok(())
 }
 
+fn release_shaders(out: &Path, downloads: &Path) -> Result<()> {
+    use crate::release_assets::{RELEASE_BYTES, RELEASE_SHA256, RELEASE_URL};
+    let archive = downloads.join("Leila.V2.2.exe");
+    let bytes = match fs::read(&archive) {
+        Ok(bytes) if bytes.len() == RELEASE_BYTES && digest(&bytes) == RELEASE_SHA256 => bytes,
+        _ => {
+            println!("cargo:warning=Fetching the pinned official Leila v2.2.0 shader assets");
+            let bytes = ureq::get(RELEASE_URL)
+                .call()?
+                .body_mut()
+                .with_config()
+                .limit((RELEASE_BYTES + 1) as u64)
+                .read_to_vec()?;
+            if bytes.len() != RELEASE_BYTES || digest(&bytes) != RELEASE_SHA256 {
+                return Err("Official Leila v2.2.0 does not match its pinned SHA-256; refusing to bundle shader assets".into());
+            }
+            fs::write(&archive, &bytes)?;
+            bytes
+        }
+    };
+    let files = crate::release_assets::shaders(&bytes)?;
+    let inventory: std::collections::BTreeMap<_, _> = files
+        .iter()
+        .map(|(name, data)| (name.as_str(), digest(data)))
+        .collect();
+    let inventory_path = std::path::PathBuf::from(
+        std::env::var_os("OUT_DIR").ok_or("Cargo build output folder missing")?,
+    )
+    .join("xsemu_shader_manifest.json");
+    fs::write(inventory_path, serde_json::to_vec(&inventory)?)?;
+    for (relative, data) in &files {
+        let path = out.join("shader-replace").join(relative);
+        fs::create_dir_all(path.parent().ok_or("shader destination missing")?)?;
+        fs::write(path, data)?;
+    }
+    println!(
+        "cargo:warning=Bundled {} original v2.2.0 shader assets ({} DXIL programs)",
+        files.len(),
+        crate::release_assets::DXIL_FILES
+    );
+    Ok(())
+}
+
 pub fn run(root: &Path) -> Result<()> {
     let target = std::env::var("TARGET")?;
     if target != "x86_64-pc-windows-msvc" {
@@ -130,6 +173,7 @@ pub fn run(root: &Path) -> Result<()> {
         "Shaders",
         "LICENSE",
         "apps/victory/frontend",
+        "apps/victory/release_assets.rs",
     ] {
         println!("cargo:rerun-if-changed={}", root.join(input).display());
     }
@@ -181,14 +225,14 @@ pub fn run(root: &Path) -> Result<()> {
     if !status.success() {
         return Err(format!("Leila's Direct3D 12 preparation failed: {status}").into());
     }
-    let shaders = target_dir.join("shader-replace");
-    if shaders.is_dir() {
-        copy_tree(&shaders, &out.join("shader-replace"))?;
-    }
     // Retain the same pinned SDL/FSR runtimes provided by the existing adapter.
     // Upstream build.ps1 describes these as optional extras for source builds.
     let downloads = target_dir.join("xsemu-downloads");
     fs::create_dir_all(&downloads)?;
+    // The public source omits the replacement programs used by the default
+    // launcher settings. Bundle that exact release's complete shader set;
+    // never replace our source-built engine with the downloaded executable.
+    release_shaders(&out, &downloads)?;
     sdl(&out, &downloads)?;
     fidelityfx(&out)?;
     let engine_hash = digest(&fs::read(out.join("leila.exe"))?);

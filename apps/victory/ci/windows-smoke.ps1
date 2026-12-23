@@ -76,6 +76,11 @@ try {
         'amd\amd_fidelityfx_framegeneration_dx12.dll') {
         if (-not (Test-Path (Join-Path $pack $file))) { throw "Bundled engine file missing: $file" }
     }
+    $shaderFiles = @(Get-ChildItem (Join-Path $pack 'shader-replace') -File -Recurse)
+    if ($shaderFiles.Count -ne 446 -or @($shaderFiles | Where-Object Extension -eq '.dxil').Count -ne 374) {
+        throw 'The original v2.2.0 replacement shader bundle is missing or incomplete'
+    }
+    Write-Host 'PASS: complete original v2.2.0 replacement shader bundle is packaged'
     & (Join-Path $pack 'leila.exe') --help
     if ($LASTEXITCODE -ne 0) { throw 'Native engine CLI failed' }
     Write-Host 'PASS: source-built engine CLI and SDL/FSR/Agility runtime package'
