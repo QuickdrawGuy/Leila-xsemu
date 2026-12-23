@@ -6,6 +6,9 @@ include!("../../../Launcher/src-tauri/src/lib.rs");
 
 mod xsemu;
 
+#[cfg(test)]
+mod bundled_assets;
+
 fn main() {
     let result =
         xsemu::game_dir(std::env::args_os().skip(1).collect(), GAME_EXE).and_then(|game_dir| {

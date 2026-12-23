@@ -44,6 +44,9 @@ jobs:
         run: |
           cargo test --locked --release --target x86_64-pc-windows-msvc --target-dir "$env:RUNNER_TEMP/leila-target" --workspace -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'Launcher or compatibility tests failed' }
+      - name: Validate packaged shaders using the original engine loader
+        shell: pwsh
+        run: ./apps/victory/ci/shader-loader.ps1
       - name: Verify original GUI, selected folder, settings and engine package
         shell: pwsh
         run: ./apps/victory/ci/windows-smoke.ps1 -Runner "$env:RUNNER_TEMP/leila-target/x86_64-pc-windows-msvc/release/victory.exe"

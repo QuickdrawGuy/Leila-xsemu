@@ -56,7 +56,19 @@ npm run build
 
 Replace `apps/victory/frontend/` with the resulting `Launcher/dist/` contents.
 
-As upstream's README explains, its public source omits some ready-made shaders
-included in the official executable. This adapter does not invent replacements
-or transplant shaders from a different engine version. Its native engine and
-launcher sources match the public v2.2.0 release tag.
+## Official release shader assets
+
+The public v2.2.0 source omits the compiled replacement shaders that the
+launcher's default settings require. The adapter downloads the **official
+Leila.V2.2.exe** from upstream's v2.2.0 release, checks its published SHA-256
+and size, and reads only its shader resources without running that executable.
+All 446 original shader files (374 DXIL programs plus view/interface metadata
+and their variants) are bundled unchanged beside our source-built engine.
+The download is cached under `Engine/target/xsemu-downloads/`.
+
+The build fails if that pinned release is unavailable, changed or incomplete.
+It never falls back to disabling replacement shaders, an empty shader folder,
+a different release's shaders, or the downloaded engine. Upstream engine and
+launcher source files remain unchanged. Tests check the complete installed
+shader inventory and use the original shader loader, including an empty-folder
+regression that would have caught the earlier startup failure.
