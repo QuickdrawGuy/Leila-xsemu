@@ -1,51 +1,13 @@
 name: Leila XSEmu Windows validation
 
 on:
-  push:
-    branches: [update-leila-v2.2.0]
-    paths: [.github/workflows/leila-xsemu.yml, .xsemu-source.patch.gz]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  prepare:
-    if: github.repository == 'QuickdrawGuy/Leila-xsemu' && github.actor == 'QuickdrawGuy'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    outputs:
-      sha: ${{ steps.source.outputs.sha }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Apply the reviewed release update
-        id: source
-        shell: bash
-        run: |
-          set -euo pipefail
-          git config core.autocrlf false
-          git config core.hooksPath /dev/null
-          git merge-base --is-ancestor 942f030f55faa46d935ff5bf199767c80b18a5fd HEAD
-          python3 - <<'PY'
-          import gzip, hashlib, pathlib
-          data = pathlib.Path('.xsemu-source.patch.gz').read_bytes()
-          assert hashlib.sha256(data).hexdigest() == '761d5fcbfda2a08438e259b963df54f75b8719d8dfa1f936220ec20918675755'
-          pathlib.Path('/tmp/leila-v220-source.patch').write_bytes(gzip.decompress(data))
-          PY
-          git apply --index --whitespace=nowarn /tmp/leila-v220-source.patch
-          git fetch --depth=1 https://github.com/tshadofr/Leila.git 8c58ecf9ff15c9615b618f4cffc4d0be7b1da4df
-          python3 apps/victory/ci/verify-upstream.py "$(git write-tree)"
-          git rm .xsemu-source.patch.gz
-          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Update original Leila to v2.2.0 and preserve XSEmu launcher integration'
-          git push origin HEAD:update-leila-v2.2.0
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
   windows:
-    needs: prepare
-    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     runs-on: windows-latest
     timeout-minutes: 75
     env:
@@ -56,8 +18,6 @@ jobs:
         shell: pwsh
         run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.prepare.outputs.sha }}
       - name: Verify original release source and locked dependencies
         shell: pwsh
         run: |
@@ -76,7 +36,7 @@ jobs:
       - name: Save built runner before launch validation
         uses: actions/upload-artifact@v4
         with:
-          name: leila-v2.2.0-xsemu-${{ needs.prepare.outputs.sha }}
+          name: leila-v2.2.0-xsemu-${{ github.sha }}
           path: ${{ runner.temp }}/leila-target/x86_64-pc-windows-msvc/release/victory.exe
           if-no-files-found: error
       - name: Run original launcher tests and compatibility format tests
