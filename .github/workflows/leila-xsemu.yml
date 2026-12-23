@@ -1,13 +1,50 @@
 name: Leila XSEmu Windows validation
 
 on:
+  push:
+    branches: [fix-v220-release-shaders]
+    paths: [.github/workflows/leila-xsemu.yml, .xsemu-source.patch.gz]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  prepare:
+    if: github.repository == 'QuickdrawGuy/Leila-xsemu' && github.actor == 'QuickdrawGuy'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Apply the reviewed shader packaging fix
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config core.autocrlf false
+          git merge-base --is-ancestor 54c9093f1f4ce24aecb1ac5f9fd0e11ec147d4fb HEAD
+          python3 - <<'PYCODE'
+          import gzip, hashlib, pathlib
+          data = pathlib.Path('.xsemu-source.patch.gz').read_bytes()
+          assert hashlib.sha256(data).hexdigest() == 'e9ac758abddd6b33a59ec7e425d0acc0acbafeff658529ecc88f7c6921882889'
+          pathlib.Path('/tmp/leila-shader-fix.patch').write_bytes(gzip.decompress(data))
+          PYCODE
+          git apply --index --whitespace=nowarn /tmp/leila-shader-fix.patch
+          git fetch --depth=1 https://github.com/tshadofr/Leila.git 8c58ecf9ff15c9615b618f4cffc4d0be7b1da4df
+          python3 apps/victory/ci/verify-upstream.py "$(git write-tree)"
+          git rm .xsemu-source.patch.gz
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Bundle the original v2.2.0 shaders and validate native shader startup'
+          git push origin HEAD:fix-v220-release-shaders
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
   windows:
+    needs: prepare
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     runs-on: windows-latest
     timeout-minutes: 75
     env:
@@ -18,6 +55,8 @@ jobs:
         shell: pwsh
         run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
       - name: Verify original release source and locked dependencies
         shell: pwsh
         run: |
@@ -36,7 +75,7 @@ jobs:
       - name: Save built runner before launch validation
         uses: actions/upload-artifact@v4
         with:
-          name: leila-v2.2.0-xsemu-${{ github.sha }}
+          name: leila-v2.2.0-xsemu-${{ needs.prepare.outputs.sha }}
           path: ${{ runner.temp }}/leila-target/x86_64-pc-windows-msvc/release/victory.exe
           if-no-files-found: error
       - name: Run original launcher tests and compatibility format tests
@@ -44,6 +83,9 @@ jobs:
         run: |
           cargo test --locked --release --target x86_64-pc-windows-msvc --target-dir "$env:RUNNER_TEMP/leila-target" --workspace -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'Launcher or compatibility tests failed' }
+      - name: Validate packaged shaders using the original engine loader
+        shell: pwsh
+        run: ./apps/victory/ci/shader-loader.ps1
       - name: Verify original GUI, selected folder, settings and engine package
         shell: pwsh
         run: ./apps/victory/ci/windows-smoke.ps1 -Runner "$env:RUNNER_TEMP/leila-target/x86_64-pc-windows-msvc/release/victory.exe"
