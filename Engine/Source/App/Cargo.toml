@@ -1,0 +1,42 @@
+[package]
+name = "leila"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+leila-core.workspace = true
+leila-pe.workspace = true
+leila-loader.workspace = true
+leila-hle.workspace = true
+leila-shader = { workspace = true, features = ["host"] }
+leila-game.workspace = true
+leila-gpu.workspace = true
+mimalloc.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+iced-x86.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+leila-tracy.workspace = true
+tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
+
+[features]
+diagnostics = [
+    "leila-core/diagnostics",
+    "leila-gpu/diagnostics",
+    "leila-hle/diagnostics",
+    "leila-loader/diagnostics",
+    "leila-shader/diagnostics",
+]
+tracy = ["leila-tracy/tracy"]
+aftermath = ["leila-hle/aftermath"]
+
+[lints]
+workspace = true

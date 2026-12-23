@@ -1,0 +1,192 @@
+use std::path::{Path, PathBuf};
+
+const SHOWN: [(&str, &str, &[&str]); 2] = [("reflex", "picture", &["off", "on", "boost"]), ("first_person", "picture", &["off", "on"])];
+
+fn shown(key: &str) -> Option<(&'static str, &'static [&'static str])> {
+    SHOWN.iter().find(|(k, _, _)| *k == key).map(|&(_, section, values)| (section, values))
+}
+
+fn path(data: &Path) -> Option<PathBuf> {
+    crate::share::title_dir(data).ok().map(|d| d.join("settings.ini"))
+}
+
+fn entry(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim();
+    if line.starts_with([';', '#', '[']) {
+        return None;
+    }
+    let (key, value) = line.split_once('=')?;
+    let value = value.split([';', '#']).next().unwrap_or("").trim();
+    Some((key.trim(), value))
+}
+
+pub fn read(data: &Path) -> Result<String, String> {
+    let Some(file) = path(data) else { return Ok(String::new()) };
+    read_file(&file)
+}
+
+pub(crate) fn read_file(file: &Path) -> Result<String, String> {
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(e.to_string()),
+    };
+    if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+        let decode = if bytes[0] == 0xff { u16::from_le_bytes } else { u16::from_be_bytes };
+        let units: Vec<_> = bytes[2..].chunks_exact(2).map(|p| decode([p[0], p[1]])).collect();
+        return Ok(String::from_utf16_lossy(&units));
+    }
+    Ok(String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').to_owned())
+}
+
+pub fn value_in(text: &str, key: &str) -> Option<String> {
+    text.lines().filter_map(entry).find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.to_ascii_lowercase())
+}
+
+pub fn changed_by_player(data: &Path, key: &str) -> Option<String> {
+    let file = path(data)?;
+    let written = std::fs::read_to_string(file.with_extension("ini.leila")).ok()?;
+    let now = value_in(&read_file(&file).ok()?, key)?;
+    (value_in(&written, key)? != now).then_some(now)
+}
+
+fn with_value(text: &str, section: &str, key: &str, value: &str) -> String {
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    if key == "stream_budget" && value == "0" {
+        lines.retain(|l| !entry(l).is_some_and(|(k, _)| k.eq_ignore_ascii_case(key)));
+    } else if let Some(i) = lines.iter().position(|l| entry(l).is_some_and(|(k, _)| k.eq_ignore_ascii_case(key))) {
+        let comment = lines[i].find([';', '#']).map(|at| format!(" {}", &lines[i][at..])).unwrap_or_default();
+        lines[i] = format!("{key} = {value}{comment}");
+    } else {
+        let header = format!("[{section}]");
+        match lines.iter().position(|l| l.trim().eq_ignore_ascii_case(&header)) {
+            Some(at) => {
+                let end = lines[at + 1..].iter().position(|l| l.trim().starts_with('[')).map_or(lines.len(), |n| at + 1 + n);
+                let end = (at + 1..end).rev().find(|&i| !lines[i].trim().is_empty()).map_or(at + 1, |i| i + 1);
+                lines.insert(end, format!("{key} = {value}"));
+            }
+            None => {
+                if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                    lines.push(String::new());
+                }
+                lines.push(header);
+                lines.push(format!("{key} = {value}"));
+            }
+        }
+    }
+    let mut out = lines.join(newline);
+    out.push_str(newline);
+    out
+}
+
+pub fn get(data: &Path) -> Vec<(String, Option<String>)> {
+    let text = read(data).unwrap_or_default();
+    SHOWN.iter().map(|(k, _, _)| (k.to_string(), value_in(&text, k))).collect()
+}
+
+pub fn set(data: &Path, key: &str, value: &str) -> Result<(), String> {
+    let (section, values) = shown(key).ok_or("not an option the launcher sets")?;
+    if !values.contains(&value) {
+        return Err(format!("{value} is not a value of {key}"));
+    }
+    write(data, &[(section, key, value.to_owned())])
+}
+
+pub fn write(data: &Path, values: &[(&str, &str, String)]) -> Result<(), String> {
+    let file = match path(data) {
+        Some(p) => p,
+        None => {
+            let d = data.join("7952987A");
+            std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+            d.join("settings.ini")
+        }
+    };
+    let before = read_file(&file)?;
+    let mut text = before.clone();
+    for (section, key, value) in values {
+        text = with_value(&text, section, key, value);
+    }
+    let ours = file.with_extension("ini.leila");
+    let known = std::fs::read_to_string(&ours).ok();
+    let same = known.as_deref() == Some(before.as_str());
+    if text == before && (same || known.is_none()) {
+        return Ok(());
+    }
+    if !before.is_empty() && !same {
+        std::fs::write(file.with_extension("ini.backup"), &before).map_err(|e| e.to_string())?;
+    }
+    if text == before {
+        let _ = std::fs::write(&ours, &before);
+        return Ok(());
+    }
+    let temp = file.with_extension("ini.part");
+    std::fs::write(&temp, &text).map_err(|e| e.to_string())?;
+    std::fs::rename(&temp, &file).map_err(|e| e.to_string())?;
+    let _ = std::fs::write(&ours, &text);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hand_made_settings_are_copied_before_a_change() {
+        let data = std::env::temp_dir().join(format!("leila-ini-backup-{}", std::process::id()));
+        let dir = data.join("7952987A");
+        std::fs::create_dir_all(&dir).unwrap();
+        let hand = "[picture]\nreflex = on\nresolution = 3440x1440\n";
+        std::fs::write(dir.join("settings.ini"), hand).unwrap();
+        set(&data, "reflex", "boost").unwrap();
+        let backup = || std::fs::read_to_string(dir.join("settings.ini.backup")).unwrap();
+        assert_eq!(backup(), hand);
+        set(&data, "reflex", "off").unwrap();
+        assert_eq!(backup(), hand);
+        assert!(std::fs::read_to_string(dir.join("settings.ini")).unwrap().contains("reflex = off"));
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn a_setting_changed_in_the_game_can_be_changed_back_there() {
+        let data = std::env::temp_dir().join(format!("leila-ini-back-{}", std::process::id()));
+        let dir = data.join("7952987A");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.ini");
+        let gamma = |v: &str| write(&data, &[("picture", "gamma", v.to_owned())]).unwrap();
+        let in_game = |from: &str, to: &str| {
+            let text = std::fs::read_to_string(&file).unwrap();
+            std::fs::write(&file, text.replace(&format!("gamma = {from}"), &format!("gamma = {to}"))).unwrap();
+        };
+        gamma("15");
+        assert_eq!(changed_by_player(&data, "gamma"), None);
+        in_game("15", "20");
+        assert_eq!(changed_by_player(&data, "gamma").as_deref(), Some("20"));
+        gamma("20");
+        assert_eq!(changed_by_player(&data, "gamma"), None);
+        assert!(std::fs::read_to_string(dir.join("settings.ini.backup")).unwrap().contains("gamma = 20"));
+        in_game("20", "15");
+        assert_eq!(changed_by_player(&data, "gamma").as_deref(), Some("15"));
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn a_value_replaces_its_line_and_keeps_the_comment() {
+        let text = "[picture]\r\nreflex = on ; low latency\r\nfirst_person = off\r\n";
+        assert_eq!(with_value(text, "picture", "reflex", "boost"), "[picture]\r\nreflex = boost ; low latency\r\nfirst_person = off\r\n");
+        assert_eq!(value_in(text, "reflex").as_deref(), Some("on"));
+    }
+
+    #[test]
+    fn automatic_streaming_clears_only_the_saved_override() {
+        let ini = "[layer]\r\nstream_budget = 2048\r\ncard_budget = 6000\r\n";
+        assert_eq!(with_value(ini, "layer", "stream_budget", "0"), "[layer]\r\ncard_budget = 6000\r\n");
+    }
+
+    #[test]
+    fn a_missing_value_goes_into_its_section_or_a_new_one() {
+        let text = "[picture]\nlanguage = en\n\n[untested]\ncvv = off\n";
+        assert_eq!(with_value(text, "picture", "first_person", "on"), "[picture]\nlanguage = en\nfirst_person = on\n\n[untested]\ncvv = off\n");
+        assert_eq!(with_value("", "picture", "reflex", "off"), "[picture]\nreflex = off\n");
+    }
+}

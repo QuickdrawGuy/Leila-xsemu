@@ -1,0 +1,55 @@
+name: Leila XSEmu Windows validation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    env:
+      CARGO_TERM_COLOR: always
+      LEILA_CHANNEL: release
+    steps:
+      - name: Preserve upstream source line endings
+        shell: pwsh
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Verify original release source and locked dependencies
+        shell: pwsh
+        run: |
+          git fetch --depth=1 https://github.com/tshadofr/Leila.git 8c58ecf9ff15c9615b618f4cffc4d0be7b1da4df
+          if ($LASTEXITCODE -ne 0) { throw 'Upstream release fetch failed' }
+          python apps/victory/ci/verify-upstream.py
+          if ($LASTEXITCODE -ne 0) { throw 'Upstream source preservation failed' }
+          rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain setup failed' }
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Build using XSEmu's locked release command
+        shell: pwsh
+        run: |
+          cargo build --locked --release --target x86_64-pc-windows-msvc --target-dir "$env:RUNNER_TEMP/leila-target" -p victory --bin victory
+          if ($LASTEXITCODE -ne 0) { throw 'XSEmu release build failed' }
+      - name: Save built runner before launch validation
+        uses: actions/upload-artifact@v4
+        with:
+          name: leila-v2.2.0-xsemu-${{ github.sha }}
+          path: ${{ runner.temp }}/leila-target/x86_64-pc-windows-msvc/release/victory.exe
+          if-no-files-found: error
+      - name: Run original launcher tests and compatibility format tests
+        shell: pwsh
+        run: |
+          cargo test --locked --release --target x86_64-pc-windows-msvc --target-dir "$env:RUNNER_TEMP/leila-target" --workspace -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'Launcher or compatibility tests failed' }
+      - name: Verify original GUI, selected folder, settings and engine package
+        shell: pwsh
+        run: ./apps/victory/ci/windows-smoke.ps1 -Runner "$env:RUNNER_TEMP/leila-target/x86_64-pc-windows-msvc/release/victory.exe"
+      - name: Confirm original sources remain unchanged after build
+        shell: pwsh
+        run: |
+          git diff --exit-code
+          if ($LASTEXITCODE -ne 0) { throw 'Build changed tracked source files' }
+          (Get-FileHash "$env:RUNNER_TEMP/leila-target/x86_64-pc-windows-msvc/release/victory.exe" -Algorithm SHA256).Hash

@@ -1,0 +1,210 @@
+[
+  {
+    "switch": "LEILA_AMD_CUTSCENE_COMPUTE",
+    "title": "Black cutscenes on Radeon RX 6000",
+    "description": "Brings back an effect that Leila skips on Radeon cards. Turn it off again if the game crashes in a cutscene.",
+    "cost": "Can crash the game in a cutscene",
+    "cards": "Radeon RX 6000 only",
+    "vendor": "AMD",
+    "manualOnly": true,
+    "experimental": true,
+    "default": false,
+    "on": "1",
+    "off": null
+  },
+  {
+    "switch": "LEILA_WATER_UNWRITTEN",
+    "title": "Specks or blue outlines on water",
+    "description": "Cleans up water reflections so stray bright or coloured dots and outlines do not show.",
+    "cost": "The first start after a change takes longer",
+    "cards": "All GPUs",
+    "experimental": true,
+    "default": false,
+    "on": "1",
+    "off": null
+  },
+  {
+    "switch": "LEILA_DOF",
+    "title": "Blurry flickering",
+    "description": "Turns off depth of field, and makes the graphics card finish each step in a stricter order.",
+    "cost": "Backgrounds stay sharp in close-up shots and cutscenes, and FPS may drop a little",
+    "cards": "All GPUs",
+    "default": false,
+    "on": "0",
+    "off": null
+  },
+  {
+    "switch": "LEILA_SAFE_PICTURE",
+    "title": "Grainy water or strange lighting",
+    "description": "Turns off all of our own speed-ups and custom effects code for the picture. Try this if water, reflections or lighting look grainy or wrong.",
+    "cost": "Lower FPS, rooms may look too dark or too bright, and the first start after a change takes much longer",
+    "cards": "All GPUs",
+    "experimental": true,
+    "default": false,
+    "on": "1",
+    "off": null
+  },
+  {
+    "switch": "LEILA_FIX_SHORELINE",
+    "title": "Coloured edges near water",
+    "description": "Stops blue, purple or green edges where plants and rocks meet water at dusk or night.",
+    "cost": "May use more VRAM on 6–8 GB cards",
+    "cards": "All GPUs",
+    "experimental": true,
+    "default": false,
+    "on": "1",
+    "off": "0"
+  },
+  {
+    "switch": "LEILA_ALIAS_SHARE",
+    "title": "Green or red water edges",
+    "description": "Stops colours bleeding at the waterline, using about 1.4 GB more graphics memory.",
+    "cost": "About 1.4 GB more VRAM",
+    "cards": "Mostly cards under 10 GB",
+    "manualOnly": true,
+    "experimental": true,
+    "default": false,
+    "on": "0",
+    "off": null
+  },
+  {
+    "switch": "LEILA_ALLOW_NO_RT",
+    "title": "Will not start on a card without ray tracing",
+    "description": "Tries to start on a graphics card without ray tracing, with weaker lighting and possible crashes.",
+    "cost": "Reduced lighting, possible stalls or crashes",
+    "cards": "GPUs without DXR only",
+    "experimental": true,
+    "default": false,
+    "on": "1",
+    "off": "0"
+  },
+  {
+    "switch": "LEILA_PACK_COPIES",
+    "title": "Low graphics memory",
+    "description": "Packs small pieces of data together to save graphics memory on 4–6 GB cards.",
+    "cost": "No picture or FPS change",
+    "cards": "All GPUs · automatic on AMD cards under 10 GB on Windows",
+    "experimental": true,
+    "default": false,
+    "on": "1",
+    "off": null
+  },
+  {
+    "switch": "LEILA_KEEP_WORLD_LOAD",
+    "title": "Hitches right after loading",
+    "description": "Keeps what the game prepared while loading so the first moments in the world run smoother.",
+    "cost": "Some system RAM",
+    "cards": "All GPUs",
+    "experimental": true,
+    "default": false,
+    "on": "1",
+    "off": null
+  },
+  {
+    "switch": "LEILA_AMD_GLASS_PREPASS",
+    "title": "Black or flickering car glass on Radeon built-in graphics",
+    "description": "Fixes car glass on Radeon graphics built into the processor, but do not use it on RX 9000 cards.",
+    "cost": "One extra prepass pipeline",
+    "cards": "Radeon 780M/680M/760M/660M/740M (RDNA 2/3 integrated) · not RX 9000",
+    "vendor": "AMD",
+    "experimental": true,
+    "default": false,
+    "on": "1",
+    "off": null
+  },
+  {
+    "switch": "LEILA_DS_TRIGGERS",
+    "title": "Missing DualSense trigger resistance",
+    "description": "Turns on trigger resistance when the controller is not detected on its own.",
+    "cost": "None for VRAM or FPS",
+    "cards": "All GPUs · DualSense on build 1.0.2.1",
+    "default": false,
+    "on": "1",
+    "off": null
+  },
+  {
+    "switch": "LEILA_CVV",
+    "title": "Faster uploads on NVIDIA with Resizable BAR",
+    "description": "Writes small per-frame data straight into graphics memory when Resizable BAR is on.",
+    "cost": "Uses a little VRAM for small per-frame buffers; loads nvapi64.dll and stays inactive unless Resizable BAR is on and BAR1 is above 256 MiB",
+    "cards": "NVIDIA RTX 20 (Turing); also Windows 10 or pre-24H2 RTX 30-50 with Resizable BAR",
+    "vendor": "NVIDIA",
+    "experimental": true,
+    "default": false,
+    "on": "1",
+    "off": null
+  },
+  {
+    "switch": "LEILA_CORES",
+    "title": "Stutter on some processors",
+    "description": "Keeps the game's main work together on the same processor cores, which may lower speed.",
+    "cost": "May lower FPS",
+    "cards": "Any GPU · dual-chiplet Ryzen X3D CPUs",
+    "experimental": true,
+    "default": false,
+    "on": "together",
+    "off": "fast"
+  },
+  {
+    "switch": "LEILA_NO_TEARING",
+    "title": "Tearing in fullscreen",
+    "description": "Stops the picture splitting into two halves, but can turn off variable refresh rate.",
+    "cost": "Can interfere with variable refresh rate",
+    "cards": "Any GPU · leave off for VRR",
+    "default": false,
+    "on": "1",
+    "off": null
+  },
+  {
+    "switch": "LEILA_FG_HUDLESS",
+    "title": "Ghosting around menus with frame generation",
+    "description": "Keeps menus and the on-screen display sharp when frames are added.",
+    "cost": "Extra frame capture, FPS impact varies",
+    "cards": "GPUs using DLSS or FSR frame generation",
+    "default": true,
+    "on": "1",
+    "off": "0"
+  },
+  {
+    "switch": "LEILA_KEEP_DRAWN_PIPELINES",
+    "title": "Hitches when you come back to an area",
+    "description": "Keeps effects you have already seen ready in memory so they do not pause again.",
+    "cost": "More system RAM, with a low-memory cutoff",
+    "cards": "All GPUs",
+    "default": true,
+    "on": "1",
+    "off": "0"
+  },
+  {
+    "switch": "LEILA_QUAD_PREWARM",
+    "title": "Hitches when things fade in",
+    "description": "Gets the fade-in look of every effect ready ahead of time, using more memory.",
+    "cost": "More system RAM for the kept variants",
+    "cards": "All GPUs",
+    "experimental": true,
+    "default": false,
+    "on": "1"
+  },
+  {
+    "switch": "LEILA_INFLATE_CACHE",
+    "title": "Texture pop-in on slow drives",
+    "description": "Keeps recently loaded textures in spare memory so they are not read from the drive again.",
+    "cost": "Up to about 192–768 MB of system RAM depending on installed RAM",
+    "cards": "All GPUs · SATA SSD or hard drive installs",
+    "experimental": true,
+    "default": false,
+    "on": "1",
+    "off": null
+  },
+  {
+    "switch": "LEILA_DSTORAGE_CACHE_GB",
+    "title": "Stalls when Leila's files are on a hard disk",
+    "description": "Stops extra texture writes to a hard disk so loading is not slowed down.",
+    "cost": "More CPU decoding; keep it off when the cache is on an SSD",
+    "cards": "All GPUs · hard drive cache folder",
+    "experimental": true,
+    "default": false,
+    "on": "0",
+    "off": null
+  }
+]

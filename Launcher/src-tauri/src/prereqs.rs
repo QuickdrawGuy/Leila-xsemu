@@ -1,0 +1,343 @@
+use crate::config::{Config, GAME_EXE};
+use crate::launch::{emit_progress, streamline_dir};
+use crate::{download, engine, shell, system};
+use serde::Serialize;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use tauri::AppHandle;
+use winreg::enums::HKEY_LOCAL_MACHINE;
+use winreg::RegKey;
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Check {
+    pub id: String,
+    pub name: String,
+    pub ok: bool,
+    pub required: bool,
+    pub detail: String,
+    pub fix: Option<String>,
+}
+
+fn check(id: &str, name: &str, ok: bool, required: bool, detail: impl Into<String>, fix: Option<&str>) -> Check {
+    Check { id: id.into(), name: name.into(), ok, required, detail: detail.into(), fix: fix.filter(|_| !ok).map(String::from) }
+}
+
+fn vc_runtime() -> Option<String> {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    for path in [
+        r"SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\X64",
+        r"SOFTWARE\WOW6432Node\Microsoft\VisualStudio\14.0\VC\Runtimes\X64",
+    ] {
+        if let Ok(key) = hklm.open_subkey(path) {
+            let installed: u32 = key.get_value("Installed").unwrap_or(0);
+            if installed == 1 {
+                return Some(key.get_value::<String, _>("Version").unwrap_or_else(|_| "installed".into()));
+            }
+        }
+    }
+    None
+}
+
+const PAGE_FILE_MB: u64 = 24 * 1024;
+const TOTAL_MB: u64 = 31 * 1024;
+const FREE_MB: u64 = 23 * 1024;
+const FREE_MANAGED_MB: u64 = 8 * 1024;
+
+const PAGE_FILE_STEPS: &str = "Set it to 24 GB (24576 MB) or more: press Open settings, then Advanced, then Change. Restart Windows after.";
+
+fn enough_free(managed: bool, free_mb: u64) -> bool {
+    free_mb >= if managed { FREE_MANAGED_MB } else { FREE_MB }
+}
+
+fn free_memory(managed: bool, free_mb: u64) -> Check {
+    let ok = enough_free(managed, free_mb);
+    let need = match (ok, managed) {
+        (true, _) => "",
+        (false, true) => " Close other programs before you play.",
+        (false, false) => " The game needs about 23 GB. Close other programs, or set the page file to 24 GB or more.",
+    };
+    check("commit", "Free memory", ok, false, format!("{} GB free right now, including the page file.{need}", free_mb / 1024), None)
+}
+
+fn page_file(file: Option<system::PageFile>, drive: &str, room_mb: Option<u64>) -> (bool, String) {
+    let Some(file) = file else { return (false, "Could not read the page file setting".into()) };
+    if !file.configured {
+        return (false, format!("Windows has no page file. {PAGE_FILE_STEPS}"));
+    }
+    if file.managed {
+        let short = file.commit_limit_mb.zip(room_mb).map_or(0, |(now, room)| TOTAL_MB.saturating_sub(now + room));
+        return if short == 0 {
+            (true, "Managed by Windows".into())
+        } else {
+            (false, format!("Windows makes it bigger when needed, but drive {drive} is too full for that. Free about {} GB more there.", short.div_ceil(1024)))
+        };
+    }
+    let gb = file.max_mb / 1024;
+    if file.max_mb < PAGE_FILE_MB {
+        (false, format!("Up to {gb} GB now. {PAGE_FILE_STEPS}"))
+    } else {
+        (true, format!("Up to {gb} GB"))
+    }
+}
+
+pub fn pagefile() -> Check {
+    let drive = system::page_file_drive();
+    let (ok, detail) = page_file(system::page_file(), &drive, free_space_mb(Path::new(&format!("{drive}\\"))));
+    check("pagefile", "Page file", ok, false, detail, Some("pagefile"))
+}
+
+fn free_space_gb(path: &Path) -> Option<u64> {
+    free_space_mb(path).map(|mb| mb / 1024)
+}
+
+pub fn free_space_mb(path: &Path) -> Option<u64> {
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        probe = probe.parent()?.to_path_buf();
+    }
+    let wide: Vec<u16> = probe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut free = 0u64;
+    unsafe {
+        windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            windows::core::PCWSTR(wide.as_ptr()),
+            Some(&mut free),
+            None,
+            None,
+        )
+        .ok()?;
+    }
+    Some(free / (1024 * 1024))
+}
+
+fn storage(id: &str, name: &str, path: &Path) -> Check {
+    let (ok, detail) = match system::storage_of(path) {
+        system::Storage::Nvme => (true, "Fast SSD."),
+        system::Storage::Sata => (true, "SSD."),
+        system::Storage::Hdd => (false, "Hard disk. The game may pause while the city loads. Move it to an SSD if you can."),
+        system::Storage::Unknown => (true, "Leila could not tell what kind of drive this is. An SSD works best."),
+    };
+    check(id, name, ok, false, format!("{} · {detail}", path.display()), None)
+}
+
+fn memory(ram_mb: u64) -> Check {
+    let ok = ram_mb >= 15000;
+    let gb = (ram_mb + 512) / 1024;
+    let detail = if ok { format!("{gb} GB") } else { format!("{gb} GB. With less than 16 GB the game may stutter or close.") };
+    check("ram", "16 GB of memory", ok, false, detail, None)
+}
+
+pub fn checks() -> Vec<Check> {
+    let cfg = Config::load();
+    let specs = system::specs();
+    let mut out = Vec::new();
+
+    let game = cfg.game_dir.as_ref().is_some_and(|d| d.join(GAME_EXE).is_file());
+    out.push(check(
+        "build",
+        "Game folder",
+        game,
+        true,
+        if game { cfg.game_dir.as_ref().unwrap().display().to_string() } else { "Add the folder that holds the game's files".into() },
+        None,
+    ));
+
+    let handheld = crate::hardware::handheld(&specs);
+    let windows_ok = specs.os_build >= 19041;
+    out.push(check("windows", "Windows 10 2004 or newer", windows_ok, true, specs.os.clone(), None));
+    let gpu_ok = specs.gpu.as_ref().is_some_and(|g| system::gpu_memory_mb(&specs, g) >= 3500);
+    out.push(check(
+        "gpu",
+        "DirectX 12 graphics card",
+        gpu_ok,
+        true,
+        specs.gpu.as_ref().map(|g| if handheld {
+            format!("{} ({} GB shared with the PC)", g.name, (g.shared_mb.max(g.vram_mb) + 512) / 1024)
+        } else {
+            format!("{} ({} GB)", g.name, (g.vram_mb + 512) / 1024)
+        }).unwrap_or_else(|| "No graphics card found".into()),
+        Some("driver"),
+    ));
+
+    out.push(check("avx2", "Processor", specs.avx2, true,
+        if specs.avx2 { "Supported" } else { "This processor is too old to start the game." }, None));
+    if let Some(gpu) = &specs.gpu {
+        if gpu.rdna1() {
+            out.push(check(
+                "rdna1",
+                "Radeon RX 5000 card",
+                false,
+                false,
+                "These cards are missing something the game needs, so it will probably not start.",
+                None,
+            ));
+        }
+        let mb = system::gpu_memory_mb(&specs, gpu);
+        let need = if cfg.options.console == "series-x" { 11000 }
+            else if cfg.options.texture_detail == 0 || cfg.options.rt_shadows { 9500 }
+            else if cfg.options.texture_detail == 1 { 7500 } else { 3500 };
+        let advice = if mb < need { "That is little for your settings. Pick the recommended preset." } else { "Enough for your settings." };
+        let kind = if handheld { "shared with the PC" } else { "on the card" };
+        out.push(check("vram", "Video memory", mb >= need, false,
+            format!("{} GB {kind}. {advice}", (mb + 512) / 1024), None));
+    }
+    if let Some(path) = cfg.game_dir.as_ref() {
+        out.push(storage("game-ssd", "Game storage", path));
+    }
+    out.push(storage("cache-ssd", "Leila's folder", &cfg.install_dir));
+
+    if cfg.options.fixes.get("LEILA_ALIAS_SHARE") == Some(&true) {
+        out.push(check("alias-vram", "Water-edge fix", false, false,
+            "This fix uses about 1.4 GB more video memory. Turn it off under Fixes if the game stutters.", None));
+    }
+
+    let vc = vc_runtime();
+    out.push(check(
+        "vcredist",
+        "Microsoft Visual C++ Runtime",
+        vc.is_some(),
+        true,
+        vc.unwrap_or_else(|| "Not installed".into()),
+        Some("vcredist"),
+    ));
+
+    let ram_mb = system::installed_ram_mb(&specs);
+    let ram_gb = (ram_mb + 512) / 1024;
+    out.push(memory(ram_mb));
+
+    if ram_gb >= 16 && ram_gb < 32 {
+        out.push(check("ram-advice", "Recommended memory", false, false,
+            "32 GB is best. Close other programs before you play.", None));
+    }
+    if let Some(mb) = system::available_commit_mb() {
+        out.push(free_memory(system::page_file().is_some_and(|f| f.managed), mb));
+    }
+    out.push(pagefile());
+
+    let free = free_space_gb(&cfg.install_dir);
+    out.push(check(
+        "space",
+        "20 GB of free space",
+        free.is_some_and(|f| f >= 20),
+        false,
+        free.map(|f| format!("{f} GB free on {}", cfg.install_dir.display())).unwrap_or_else(|| "Unknown".into()),
+        None,
+    ));
+
+    let nvidia = specs.gpu.as_ref().is_some_and(|g| g.vendor == "NVIDIA" && g.name.to_uppercase().contains("RTX"));
+    if nvidia {
+        let dir = streamline_dir(&cfg);
+        let main = download::streamline_ready(&dir);
+        let ready = main && download::ray_reconstruction_ready(&dir);
+        out.push(check(
+            "dlss",
+            "NVIDIA DLSS files",
+            ready,
+            false,
+            if ready { "Downloaded" } else if main { "One file for Ray Reconstruction is missing" } else { "About 120 MB from NVIDIA" },
+            Some("dlss"),
+        ));
+    }
+
+    let engine_ok = engine::ready(&cfg.install_dir);
+    out.push(check(
+        "engine",
+        "Leila's files",
+        engine::bundled(),
+        true,
+        if !engine::bundled() { "Missing. Download Leila again." } else if engine_ok { "Ready" } else { "Set up when you first play" },
+        None,
+    ));
+    out
+}
+
+pub fn fix(app: &AppHandle, id: &str) -> Result<(), String> {
+    let cfg = Config::load();
+    match id {
+        "vcredist" => {
+            let to = std::env::temp_dir().join("leila-vc_redist.x64.exe");
+            let mut report = |got: u64, total: u64| {
+                emit_progress(app, "fix", "Downloading Visual C++ Runtime", format!("{:.1} MB", got as f64 / 1_048_576.0), got, total);
+                true
+            };
+            download::file(download::VC_REDIST, &to, &mut report)?;
+            emit_progress(app, "fix", "Installing Visual C++ Runtime", String::new(), 0, 0);
+            let status = std::process::Command::new(&to).args(["/install", "/passive", "/norestart"]).status().map_err(|e| e.to_string())?;
+            let _ = std::fs::remove_file(&to);
+            if status.success() || status.code() == Some(3010) || status.code() == Some(1638) {
+                Ok(())
+            } else {
+                crate::journal::note(&cfg.logs_dir(), &format!("runtime installer ended with {status}"));
+                Err("The runtime could not be installed. Restart Windows, then try again.".into())
+            }
+        }
+        "dlss" => {
+            let mut report = |got: u64, total: u64| {
+                emit_progress(app, "fix", "Downloading NVIDIA DLSS files", format!("{:.1} MB", got as f64 / 1_048_576.0), got, total);
+                true
+            };
+            let dir = streamline_dir(&cfg);
+            if download::streamline_ready(&dir) && !download::ray_reconstruction_ready(&dir) {
+                return download::ray_reconstruction(&dir, &mut report);
+            }
+            download::streamline(&dir, &mut report)
+        }
+        "engine" => {
+            emit_progress(app, "fix", "Setting up Leila's files", String::new(), 0, 0);
+            engine::unpack(&cfg.install_dir).map(|_| ())
+        }
+        "pagefile" => shell::open(&shell::system32("SystemPropertiesPerformance.exe")),
+        "driver" => {
+            let specs = system::specs();
+            let url = match specs.gpu.map(|g| g.vendor).as_deref() {
+                Some("NVIDIA") => "https://www.nvidia.com/en-us/drivers/",
+                Some("AMD") => "https://www.amd.com/en/support/download/drivers.html",
+                Some("Intel") => "https://www.intel.com/content/www/us/en/download-center/home.html",
+                _ => "https://www.nvidia.com/en-us/drivers/",
+            };
+            tauri_plugin_opener::open_url(url, None::<&str>).map_err(|e| e.to_string())
+        }
+        _ => Err("Nothing to fix".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn little_memory_warns_and_never_blocks() {
+        for mb in [7900, 12_100, 14_000] {
+            let c = memory(mb);
+            assert!(!c.ok && !c.required && c.detail.contains("may stutter or close"), "{mb}");
+        }
+        assert!(memory(15_900).ok);
+    }
+
+    #[test]
+    fn the_page_file_must_leave_room_for_the_game() {
+        let managed = |limit: u64| Some(system::PageFile { configured: true, managed: true, max_mb: 0, commit_limit_mb: Some(limit * 1024) });
+        let fixed = |max: u64| Some(system::PageFile { configured: true, managed: false, max_mb: max * 1024, commit_limit_mb: Some(20 * 1024) });
+        let ok = |file| page_file(file, "C:", Some(500 * 1024)).0;
+        assert!(ok(managed(18)) && ok(managed(37)), "Windows makes it bigger when needed");
+        let full = |limit, room: u64| page_file(managed(limit), "D:", Some(room * 1024));
+        assert!(!full(18, 5).0 && full(18, 13).0 && full(32, 0).0);
+        assert!(full(18, 5).1.contains("drive D:") && full(18, 5).1.contains("8 GB more"));
+        assert!(page_file(managed(18), "C:", None).0, "no warning about a drive that cannot be read");
+        assert!(!ok(fixed(16)) && ok(fixed(24)) && ok(fixed(32)));
+        assert!(!ok(Some(system::PageFile::default())) && !ok(None));
+        for file in [fixed(16), Some(system::PageFile::default())] {
+            assert!(page_file(file, "C:", None).1.contains(PAGE_FILE_STEPS));
+        }
+    }
+
+    #[test]
+    fn free_memory_depends_on_who_sets_the_page_file() {
+        assert!(enough_free(true, 20 * 1024) && enough_free(true, 8 * 1024));
+        assert!(!enough_free(false, 20 * 1024) && enough_free(false, 23 * 1024));
+        assert!(!enough_free(true, 6 * 1024));
+        let c = free_memory(true, 6 * 1024);
+        assert!(!c.ok && !c.required && !c.detail.contains("page file to"));
+        assert!(free_memory(false, 20 * 1024).detail.contains("24 GB or more"));
+    }
+}

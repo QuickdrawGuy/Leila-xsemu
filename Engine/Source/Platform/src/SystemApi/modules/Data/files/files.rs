@@ -1,0 +1,1232 @@
+#![allow(non_snake_case)]
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+#![allow(clippy::too_many_arguments)]
+
+use std::ffi::{CStr, c_char, c_void};
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
+use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
+
+use crate::{HleExport, HleModule, hle_export};
+
+mod opens;
+
+macro_rules! host {
+    ($dll:literal, $name:literal: $ty:ty) => {{
+        static ADDRESS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let address = *ADDRESS.get_or_init(|| {
+            crate::host::function($dll, $name)
+                .unwrap_or_else(|| panic!("the host lacks {}!{}", $dll, $name))
+        });
+        unsafe { std::mem::transmute::<usize, $ty>(address) }
+    }};
+}
+pub(crate) use host;
+
+static DRIVES: RwLock<[Option<Vec<u16>>; 26]> = RwLock::new([const { None }; 26]);
+static MOUNTED_MASK: AtomicU32 = AtomicU32::new(0);
+static CLEAN_TAIL: LazyLock<bool> =
+    LazyLock::new(|| leila_core::switch::on("LEILA_FILES_CLEAN_TAIL"));
+
+fn drives_read() -> RwLockReadGuard<'static, [Option<Vec<u16>>; 26]> {
+    DRIVES.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn drives_write() -> RwLockWriteGuard<'static, [Option<Vec<u16>>; 26]> {
+    DRIVES.write().unwrap_or_else(|e| e.into_inner())
+}
+
+#[inline]
+fn drive_index(letter: u8) -> Option<usize> {
+    letter
+        .is_ascii_alphabetic()
+        .then(|| usize::from(letter.to_ascii_uppercase() - b'A'))
+}
+
+#[inline]
+fn is_mounted(index: usize) -> bool {
+    MOUNTED_MASK.load(Ordering::Acquire) & (1u32 << index) != 0
+}
+
+pub fn mount(root: &Path) -> Option<char> {
+    let wide = root_wide(root);
+    let mut drives = drives_write();
+    if let Some(idx) = drives.iter().position(|r| r.as_ref() == Some(&wide)) {
+        return Some((b'A' + idx as u8) as char);
+    }
+    let host = unsafe { GetLogicalDrives() };
+    let letter = (b'D'..=b'Z').rev().find(|&l| {
+        let idx = usize::from(l - b'A');
+        host >> idx & 1 == 0 && drives[idx].is_none()
+    })?;
+    let idx = usize::from(letter - b'A');
+    tracing::debug!(drive = %char::from(letter), root = %root.display(), "virtual drive: mounted");
+    drives[idx] = Some(wide);
+    MOUNTED_MASK.fetch_or(1u32 << idx, Ordering::Release);
+    Some(letter.into())
+}
+
+pub fn mount_at(letter: char, root: &Path) {
+    let letter = letter.to_ascii_uppercase();
+    let Some(index) = u32::from(letter)
+        .checked_sub(u32::from('A'))
+        .filter(|i| *i < 26)
+    else {
+        return;
+    };
+    let hides_host_drive = unsafe { GetLogicalDrives() } >> index & 1 != 0;
+    tracing::debug!(drive = %letter, root = %root.display(), hides_host_drive, "virtual drive: mounted");
+    let mut drives = drives_write();
+    drives[index as usize] = Some(root_wide(root));
+    MOUNTED_MASK.fetch_or(1u32 << index, Ordering::Release);
+}
+
+fn root_wide(root: &Path) -> Vec<u16> {
+    let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
+    let mut wide: Vec<u16> = root.as_os_str().encode_wide().collect();
+    while wide.len() > 3 && wide.last().is_some_and(|c| SEPARATORS.contains(c)) {
+        wide.pop();
+    }
+    wide
+}
+
+const SEPARATORS: [u16; 2] = [b'\\' as u16, b'/' as u16];
+const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+
+const LONG: usize = 248;
+
+fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
+    let backslash = u16::from(b'\\');
+    let mut out = if root.starts_with(&VERBATIM) {
+        root.to_vec()
+    } else if let Some(unc) = root.strip_prefix(&[backslash; 2][..]) {
+        let mut out = VERBATIM.to_vec();
+        out.extend("UNC\\".encode_utf16());
+        out.extend_from_slice(unc);
+        out
+    } else {
+        [&VERBATIM[..], root].concat()
+    };
+    while out.last() == Some(&backslash) {
+        out.pop();
+    }
+    let dot = u16::from(b'.');
+    let mut parts: Vec<&[u16]> = Vec::new();
+    for part in tail.split(|c| SEPARATORS.contains(c)) {
+        match part {
+            [] => {}
+            [d] if *d == dot => {}
+            [d, e] if [*d, *e] == [dot; 2] => drop(parts.pop()),
+            _ => parts.push(part),
+        }
+    }
+    for part in parts {
+        out.push(backslash);
+        out.extend_from_slice(part);
+    }
+    if out.last() == Some(&u16::from(b':')) {
+        out.push(backslash);
+    }
+    out
+}
+
+fn clean_tail(tail: &[u16]) -> Vec<u16> {
+    let backslash = u16::from(b'\\');
+    let dot = u16::from(b'.');
+    let mut parts: Vec<&[u16]> = Vec::new();
+    for part in tail.split(|c| SEPARATORS.contains(c)) {
+        match part {
+            [] => {}
+            [d] if *d == dot => {}
+            [d, e] if [*d, *e] == [dot; 2] => drop(parts.pop()),
+            _ => parts.push(part),
+        }
+    }
+    let mut out = Vec::with_capacity(tail.len() + 1);
+    for part in &parts {
+        out.push(backslash);
+        out.extend_from_slice(part);
+    }
+    if out.is_empty() || tail.last().is_some_and(|c| SEPARATORS.contains(c)) {
+        out.push(backslash);
+    }
+    out
+}
+
+fn verbatim_clean(root: &[u16], tail: &[u16]) -> Vec<u16> {
+    let backslash = u16::from(b'\\');
+    let mut out = if root.starts_with(&VERBATIM) {
+        root.to_vec()
+    } else if let Some(unc) = root.strip_prefix(&[backslash; 2][..]) {
+        let mut out = VERBATIM.to_vec();
+        out.extend("UNC\\".encode_utf16());
+        out.extend_from_slice(unc);
+        out
+    } else {
+        [&VERBATIM[..], root].concat()
+    };
+    while out.last() == Some(&backslash) {
+        out.pop();
+    }
+    out.extend(clean_tail(tail));
+    out
+}
+
+fn rewrite_with_root_cleaned(root: &[u16], is_verbatim: bool, tail: &[u16]) -> Vec<u16> {
+    let mut base = root;
+    while let [rest @ .., last] = base
+        && SEPARATORS.contains(last)
+    {
+        base = rest;
+    }
+    let clean = clean_tail(tail);
+    if is_verbatim || base.len() + clean.len() >= LONG {
+        let mut out = verbatim_clean(root, tail);
+        out.push(0);
+        return out;
+    }
+    let mut out = Vec::with_capacity(base.len() + clean.len() + 1);
+    out.extend_from_slice(base);
+    out.extend(clean);
+    out.push(0);
+    out
+}
+
+fn rewrite_with_root(root: &[u16], is_verbatim: bool, tail: &[u16]) -> Vec<u16> {
+    if *CLEAN_TAIL {
+        rewrite_with_root_cleaned(root, is_verbatim, tail)
+    } else {
+        rewrite_with_root_uncleaned(root, is_verbatim, tail)
+    }
+}
+
+fn rewrite_with_root_uncleaned(root: &[u16], is_verbatim: bool, tail: &[u16]) -> Vec<u16> {
+    let needs_sep = !tail.first().is_some_and(|c| SEPARATORS.contains(c));
+    if is_verbatim || root.len() + usize::from(needs_sep) + tail.len() >= LONG {
+        let mut out = verbatim(root, tail);
+        out.push(0);
+        return out;
+    }
+    let mut out = Vec::with_capacity(root.len() + usize::from(needs_sep) + tail.len() + 1);
+    out.extend_from_slice(root);
+    if needs_sep && !root.last().is_some_and(|c| SEPARATORS.contains(c)) {
+        out.push(b'\\'.into());
+    }
+    out.extend_from_slice(tail);
+    out.push(0);
+    out
+}
+
+pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
+    let (is_verbatim, rest) = match path.strip_prefix(&VERBATIM[..]) {
+        Some(rest) => (true, rest),
+        None => (false, path),
+    };
+    let &[letter, colon, ..] = rest else {
+        return None;
+    };
+    if colon != u16::from(b':') {
+        return None;
+    }
+    let index = u8::try_from(letter).ok().and_then(drive_index)?;
+    if !is_mounted(index) {
+        return None;
+    }
+    let drives = drives_read();
+    let root = drives[index].as_deref()?;
+    let tail = &rest[2..];
+    Some(rewrite_with_root(root, is_verbatim, tail))
+}
+
+struct Wide(*const u16, Option<Vec<u16>>);
+
+impl Wide {
+    fn ptr(&self) -> *const u16 {
+        self.1.as_ref().map_or(self.0, |p| p.as_ptr())
+    }
+}
+
+fn wide(path: *const u16) -> Wide {
+    if path.is_null() {
+        return Wide(path, None);
+    }
+    let path_slice = unsafe {
+        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        std::slice::from_raw_parts(path, len)
+    };
+    let host = translate(path_slice);
+    trace(path_slice, host.as_deref());
+    Wide(path, host)
+}
+
+fn trace(path: &[u16], host: Option<&[u16]>) {
+    tracing::trace!(
+        path = %String::from_utf16_lossy(path),
+        host = host.map(|h| String::from_utf16_lossy(&h[..h.len() - 1])),
+        "title path: passed to the host"
+    );
+}
+
+fn narrow(path: *const c_char) -> Option<Vec<u16>> {
+    if path.is_null() {
+        return None;
+    }
+    let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
+    match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
+        [letter, b':', ..] if drive_index(*letter).is_some_and(is_mounted) => {}
+        _ => {
+            tracing::trace!(path = %String::from_utf8_lossy(bytes), "title path: passed to the host");
+            return None;
+        }
+    }
+    let len = i32::try_from(bytes.len()).ok()?;
+    let wide = unsafe {
+        let n = MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
+        let mut wide = vec![0u16; usize::try_from(n).ok()?];
+        MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n);
+        wide
+    };
+    let host = translate(&wide);
+    trace(&wide, host.as_deref());
+    host
+}
+
+fn widen(mode: *const c_char) -> Vec<u16> {
+    if mode.is_null() {
+        return vec![0];
+    }
+    let bytes = unsafe { CStr::from_ptr(mode) }.to_bytes();
+    bytes.iter().map(|&b| u16::from(b)).chain([0]).collect()
+}
+
+type Handle = *mut c_void;
+type File = *mut c_void;
+
+pub extern "system" fn CreateFileW(
+    path: *const u16,
+    access: u32,
+    share: u32,
+    security: *const c_void,
+    disposition: u32,
+    flags: u32,
+    template: Handle,
+) -> Handle {
+    create_file_w(path, access, share, security, disposition, flags, template, opens::buffered())
+}
+
+fn create_file_w(
+    path: *const u16,
+    access: u32,
+    share: u32,
+    security: *const c_void,
+    disposition: u32,
+    flags: u32,
+    template: Handle,
+    buffered: bool,
+) -> Handle {
+    let given = opens::flags_for(access, flags, buffered);
+    opens::note(access, flags, given);
+    open_w_as_given(path, access, share, security, disposition, given, template)
+}
+
+pub(crate) fn open_w_as_given(
+    path: *const u16,
+    access: u32,
+    share: u32,
+    security: *const c_void,
+    disposition: u32,
+    flags: u32,
+    template: Handle,
+) -> Handle {
+    let p = wide(path);
+    host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+        p.ptr(),
+        access,
+        share,
+        security,
+        disposition,
+        flags,
+        template,
+    )
+}
+
+pub extern "system" fn CreateFileA(
+    path: *const c_char,
+    access: u32,
+    share: u32,
+    security: *const c_void,
+    disposition: u32,
+    flags: u32,
+    template: Handle,
+) -> Handle {
+    create_file_a(path, access, share, security, disposition, flags, template, opens::buffered())
+}
+
+fn create_file_a(
+    path: *const c_char,
+    access: u32,
+    share: u32,
+    security: *const c_void,
+    disposition: u32,
+    flags: u32,
+    template: Handle,
+    buffered: bool,
+) -> Handle {
+    let given = opens::flags_for(access, flags, buffered);
+    opens::note(access, flags, given);
+    match narrow(path) {
+        Some(p) => {
+            host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+                p.as_ptr(),
+                access,
+                share,
+                security,
+                disposition,
+                given,
+                template,
+            )
+        }
+        None => {
+            host!("kernel32.dll", "CreateFileA": extern "system" fn(*const c_char, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+                path,
+                access,
+                share,
+                security,
+                disposition,
+                given,
+                template,
+            )
+        }
+    }
+}
+
+pub extern "system" fn CreateFile2(
+    path: *const u16,
+    access: u32,
+    share: u32,
+    disposition: u32,
+    params: *const c_void,
+) -> Handle {
+    create_file2(path, access, share, disposition, params, opens::buffered())
+}
+
+fn create_file2(
+    path: *const u16,
+    access: u32,
+    share: u32,
+    disposition: u32,
+    params: *const c_void,
+    buffered: bool,
+) -> Handle {
+    use windows_sys::Win32::Storage::FileSystem::CREATEFILE2_EXTENDED_PARAMETERS;
+    const SIZE: usize = size_of::<CREATEFILE2_EXTENDED_PARAMETERS>();
+    let whole =
+        !params.is_null() && unsafe { params.cast::<u32>().read_unaligned() } as usize == SIZE;
+    let mut own = None;
+    if whole {
+        let mut copy = unsafe {
+            params
+                .cast::<CREATEFILE2_EXTENDED_PARAMETERS>()
+                .read_unaligned()
+        };
+        let flags = copy.dwFileFlags;
+        let given = opens::flags_for(access, flags, buffered);
+        opens::note(access, flags, given);
+        if given != flags {
+            copy.dwFileFlags = given;
+            own = Some(copy);
+        }
+    }
+    let params = own
+        .as_ref()
+        .map_or(params, |c| std::ptr::from_ref(c).cast());
+    let p = wide(path);
+    host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
+        p.ptr(),
+        access,
+        share,
+        disposition,
+        params,
+    )
+}
+
+pub extern "system" fn DeleteFileA(path: *const c_char) -> i32 {
+    match narrow(path) {
+        Some(p) => {
+            host!("kernel32.dll", "DeleteFileW": extern "system" fn(*const u16) -> i32)(p.as_ptr())
+        }
+        None => {
+            host!("kernel32.dll", "DeleteFileA": extern "system" fn(*const c_char) -> i32)(path)
+        }
+    }
+}
+
+pub extern "system" fn DeleteFileW(path: *const u16) -> i32 {
+    let p = wide(path);
+    host!("kernel32.dll", "DeleteFileW": extern "system" fn(*const u16) -> i32)(p.ptr())
+}
+
+pub extern "system" fn RemoveDirectoryW(path: *const u16) -> i32 {
+    let p = wide(path);
+    host!("kernel32.dll", "RemoveDirectoryW": extern "system" fn(*const u16) -> i32)(p.ptr())
+}
+
+pub extern "system" fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32 {
+    let p = wide(path);
+    host!("kernel32.dll", "SetFileAttributesW": extern "system" fn(*const u16, u32) -> i32)(
+        p.ptr(),
+        attributes,
+    )
+}
+
+pub extern "system" fn GetFileAttributesA(path: *const c_char) -> u32 {
+    match narrow(path) {
+        Some(p) => {
+            host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(
+                p.as_ptr(),
+            )
+        }
+        None => {
+            host!("kernel32.dll", "GetFileAttributesA": extern "system" fn(*const c_char) -> u32)(
+                path,
+            )
+        }
+    }
+}
+
+pub extern "system" fn CreateDirectoryW(path: *const u16, security: *const c_void) -> i32 {
+    let p = wide(path);
+    host!("kernel32.dll", "CreateDirectoryW": extern "system" fn(*const u16, *const c_void) -> i32)(
+        p.ptr(),
+        security,
+    )
+}
+
+pub extern "system" fn GetFileAttributesExW(
+    path: *const u16,
+    level: i32,
+    info: *mut c_void,
+) -> i32 {
+    let p = wide(path);
+    host!("kernel32.dll", "GetFileAttributesExW": extern "system" fn(*const u16, i32, *mut c_void) -> i32)(
+        p.ptr(),
+        level,
+        info,
+    )
+}
+
+pub extern "system" fn GetFileAttributesW(path: *const u16) -> u32 {
+    let p = wide(path);
+    host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(p.ptr())
+}
+
+pub extern "system" fn GetDiskFreeSpaceExW(
+    path: *const u16,
+    available: *mut u64,
+    total: *mut u64,
+    free: *mut u64,
+) -> i32 {
+    let p = wide(path);
+    host!("kernel32.dll", "GetDiskFreeSpaceExW": extern "system" fn(*const u16, *mut u64, *mut u64, *mut u64) -> i32)(
+        p.ptr(),
+        available,
+        total,
+        free,
+    )
+}
+
+pub extern "system" fn GetDiskFreeSpaceW(
+    root: *const u16,
+    sectors_per_cluster: *mut u32,
+    bytes_per_sector: *mut u32,
+    free_clusters: *mut u32,
+    clusters: *mut u32,
+) -> i32 {
+    let mut p = wide(root);
+    if let Some(host) = &mut p.1 {
+        let slice = host.strip_prefix(&VERBATIM[..]).unwrap_or(&host[..]);
+        if let [letter, colon, sep, ..] = *slice
+            && colon == u16::from(b':')
+            && SEPARATORS.contains(&sep)
+        {
+            *host = vec![letter, colon, sep, 0];
+        }
+    }
+    host!("kernel32.dll", "GetDiskFreeSpaceW": extern "system" fn(*const u16, *mut u32, *mut u32, *mut u32, *mut u32) -> i32)(
+        p.ptr(),
+        sectors_per_cluster,
+        bytes_per_sector,
+        free_clusters,
+        clusters,
+    )
+}
+
+pub extern "system" fn FindFirstFileW(path: *const u16, data: *mut c_void) -> Handle {
+    let p = wide(path);
+    host!("kernel32.dll", "FindFirstFileW": extern "system" fn(*const u16, *mut c_void) -> Handle)(
+        p.ptr(),
+        data,
+    )
+}
+
+pub extern "system" fn FindFirstFileExW(
+    path: *const u16,
+    level: i32,
+    data: *mut c_void,
+    search: i32,
+    filter: *mut c_void,
+    flags: u32,
+) -> Handle {
+    let p = wide(path);
+    host!("kernel32.dll", "FindFirstFileExW": extern "system" fn(*const u16, i32, *mut c_void, i32, *mut c_void, u32) -> Handle)(
+        p.ptr(),
+        level,
+        data,
+        search,
+        filter,
+        flags,
+    )
+}
+
+pub extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32 {
+    let (from, to) = (wide(from), wide(to));
+    host!("kernel32.dll", "MoveFileExW": extern "system" fn(*const u16, *const u16, u32) -> i32)(
+        from.ptr(),
+        to.ptr(),
+        flags,
+    )
+}
+
+pub extern "system" fn SetCurrentDirectoryA(path: *const c_char) -> i32 {
+    match narrow(path) {
+        Some(p) => {
+            host!("kernel32.dll", "SetCurrentDirectoryW": extern "system" fn(*const u16) -> i32)(
+                p.as_ptr(),
+            )
+        }
+        None => {
+            host!("kernel32.dll", "SetCurrentDirectoryA": extern "system" fn(*const c_char) -> i32)(
+                path,
+            )
+        }
+    }
+}
+
+pub extern "C" fn _wfopen(path: *const u16, mode: *const u16) -> File {
+    let p = wide(path);
+    host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(p.ptr(), mode)
+}
+
+pub extern "C" fn _wfopen_s(out: *mut File, path: *const u16, mode: *const u16) -> i32 {
+    let p = wide(path);
+    host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
+        out,
+        p.ptr(),
+        mode,
+    )
+}
+
+pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> File {
+    let p = wide(path);
+    host!("ucrtbase.dll", "_wfsopen": extern "C" fn(*const u16, *const u16, i32) -> File)(
+        p.ptr(),
+        mode,
+        share,
+    )
+}
+
+pub extern "system" fn ReadFile(
+    file: *mut c_void,
+    buffer: *mut u8,
+    len: u32,
+    read: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, SetLastError};
+    leila_gpu::kernel_write_begins(buffer as usize, len as usize);
+    let (done, error) = {
+        let _held = leila_gpu::title_memory_reading(buffer as usize, len as usize);
+        let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
+            file, buffer, len, read, overlapped,
+        );
+        (done, unsafe { GetLastError() })
+    };
+    if done == 0 && error == ERROR_IO_PENDING {
+        static PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = PENDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::warn!(
+                n,
+                len,
+                buffer = format_args!("{:#x}", buffer as usize),
+                "ReadFile: an overlapped read into title memory completes later; its consumers are told before its bytes are in"
+            );
+        }
+    }
+    leila_gpu::kernel_wrote(buffer as usize, len as usize);
+    unsafe { SetLastError(error) };
+    done
+}
+
+fn fread_total(size: usize, count: usize) -> Option<usize> {
+    size.checked_mul(count)
+}
+
+pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
+    let read = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize);
+    let Some(total) = fread_total(size, count) else {
+        return read(buffer, size, count, stream);
+    };
+    if buffer.is_null() || total == 0 {
+        return read(buffer, size, count, stream);
+    }
+    const CHUNK: usize = 1 << 20;
+    thread_local! {
+        static BESIDE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let cap = total.min(CHUNK);
+    let read_into = |beside: &mut Vec<u8>| {
+        if beside.len() < cap {
+            if beside.capacity() < cap {
+                let extra = cap - beside.len();
+                beside.reserve_exact(extra);
+            }
+            beside.resize(cap, 0);
+        }
+        let mut done = 0;
+        while done < total {
+            let want = (total - done).min(CHUNK);
+            let n = read(beside.as_mut_ptr(), 1, want, stream);
+            if n > 0 {
+                leila_gpu::kernel_write_begins(buffer as usize + done, n);
+                unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), buffer.add(done), n) };
+                leila_gpu::kernel_wrote(buffer as usize + done, n);
+                done += n;
+            }
+            if n < want {
+                break;
+            }
+        }
+        if beside.capacity() > CHUNK {
+            beside.clear();
+            beside.shrink_to(CHUNK);
+        }
+        done / size
+    };
+    BESIDE
+        .try_with(|cell| match cell.try_borrow_mut() {
+            Ok(mut beside) => read_into(&mut beside),
+            Err(_) => read_into(&mut vec![0u8; cap]),
+        })
+        .unwrap_or_else(|_| read_into(&mut vec![0u8; cap]))
+}
+
+pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
+    match narrow(path) {
+        Some(p) => host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(
+            p.as_ptr(),
+            widen(mode).as_ptr(),
+        ),
+        None => {
+            host!("ucrtbase.dll", "fopen": extern "C" fn(*const c_char, *const c_char) -> File)(
+                path, mode,
+            )
+        }
+    }
+}
+
+pub extern "C" fn fopen_s(out: *mut File, path: *const c_char, mode: *const c_char) -> i32 {
+    match narrow(path) {
+        Some(p) => {
+            host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
+                out,
+                p.as_ptr(),
+                widen(mode).as_ptr(),
+            )
+        }
+        None => {
+            host!("ucrtbase.dll", "fopen_s": extern "C" fn(*mut File, *const c_char, *const c_char) -> i32)(
+                out, path, mode,
+            )
+        }
+    }
+}
+
+pub extern "C" fn _open(path: *const c_char, flags: i32, mode: i32) -> i32 {
+    match narrow(path) {
+        Some(p) => host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
+            p.as_ptr(),
+            flags,
+            mode,
+        ),
+        None => host!("ucrtbase.dll", "_open": extern "C" fn(*const c_char, i32, i32) -> i32)(
+            path, flags, mode,
+        ),
+    }
+}
+
+pub extern "C" fn _wopen(path: *const u16, flags: i32, mode: i32) -> i32 {
+    let p = wide(path);
+    host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
+        p.ptr(),
+        flags,
+        mode,
+    )
+}
+
+pub extern "C" fn _wstat64(path: *const u16, stat: *mut c_void) -> i32 {
+    let p = wide(path);
+    host!("ucrtbase.dll", "_wstat64": extern "C" fn(*const u16, *mut c_void) -> i32)(p.ptr(), stat)
+}
+
+pub extern "C" fn _stat64i32(path: *const c_char, stat: *mut c_void) -> i32 {
+    match narrow(path) {
+        Some(p) => {
+            host!("ucrtbase.dll", "_wstat64i32": extern "C" fn(*const u16, *mut c_void) -> i32)(
+                p.as_ptr(),
+                stat,
+            )
+        }
+        None => {
+            host!("ucrtbase.dll", "_stat64i32": extern "C" fn(*const c_char, *mut c_void) -> i32)(
+                path, stat,
+            )
+        }
+    }
+}
+
+pub extern "C" fn remove(path: *const c_char) -> i32 {
+    match narrow(path) {
+        Some(p) => host!("ucrtbase.dll", "_wremove": extern "C" fn(*const u16) -> i32)(p.as_ptr()),
+        None => host!("ucrtbase.dll", "remove": extern "C" fn(*const c_char) -> i32)(path),
+    }
+}
+
+pub extern "C" fn _wchmod(path: *const u16, mode: i32) -> i32 {
+    let p = wide(path);
+    host!("ucrtbase.dll", "_wchmod": extern "C" fn(*const u16, i32) -> i32)(p.ptr(), mode)
+}
+
+pub extern "C" fn _wutime64(path: *const u16, times: *mut c_void) -> i32 {
+    let p = wide(path);
+    host!("ucrtbase.dll", "_wutime64": extern "C" fn(*const u16, *mut c_void) -> i32)(
+        p.ptr(),
+        times,
+    )
+}
+
+const FIOPEN: &str = "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z";
+const FIOPEN_WIDE: &str = "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z";
+
+extern "C" fn fiopen_wide(path: *const u16, mode: i32, protection: i32) -> File {
+    let p = wide(path);
+    host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> File)(
+        p.ptr(),
+        mode,
+        protection,
+    )
+}
+
+extern "C" fn fiopen(path: *const c_char, mode: i32, protection: i32) -> File {
+    match narrow(path) {
+        Some(p) => {
+            host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> File)(
+                p.as_ptr(),
+                mode,
+                protection,
+            )
+        }
+        None => {
+            host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z": extern "C" fn(*const c_char, i32, i32) -> File)(
+                path, mode, protection,
+            )
+        }
+    }
+}
+
+pub(crate) fn module() -> HleModule {
+    HleModule {
+        name: "files",
+        dlls: &[
+            "kernel32.dll",
+            "kernelbase.dll",
+            "api-ms-win-core-file-*",
+            "api-ms-win-core-processenvironment-*",
+            "ucrtbase.dll",
+            "api-ms-win-crt-stdio-*",
+            "api-ms-win-crt-filesystem-*",
+            "api-ms-win-crt-time-*",
+            "msvcp140.dll",
+        ],
+        exports: vec![
+            hle_export!(ReadFile),
+            hle_export!(fread),
+            hle_export!(CreateFileW),
+            hle_export!(CreateFileA),
+            hle_export!(CreateFile2),
+            hle_export!(DeleteFileA),
+            hle_export!(DeleteFileW),
+            hle_export!(RemoveDirectoryW),
+            hle_export!(SetFileAttributesW),
+            hle_export!(GetFileAttributesA),
+            hle_export!(CreateDirectoryW),
+            hle_export!(GetFileAttributesW),
+            hle_export!(GetFileAttributesExW),
+            hle_export!(GetDiskFreeSpaceExW),
+            hle_export!(GetDiskFreeSpaceW),
+            hle_export!(FindFirstFileW),
+            hle_export!(FindFirstFileExW),
+            hle_export!(MoveFileExW),
+            hle_export!(SetCurrentDirectoryA),
+            hle_export!(_wfopen),
+            hle_export!(_wfopen_s),
+            hle_export!(_wfsopen),
+            hle_export!(fopen),
+            hle_export!(fopen_s),
+            hle_export!(_open),
+            hle_export!(_wopen),
+            hle_export!(_wstat64),
+            hle_export!(_stat64i32),
+            hle_export!(remove),
+            hle_export!(_wchmod),
+            hle_export!(_wutime64),
+            HleExport {
+                name: FIOPEN,
+                address: fiopen as *const () as usize,
+            },
+            HleExport {
+                name: FIOPEN_WIDE,
+                address: fiopen_wide as *const () as usize,
+            },
+        ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn utf16(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    fn from_zutf16(w: &[u16]) -> String {
+        assert_eq!(w.last(), Some(&0), "translated path must be NUL-terminated");
+        String::from_utf16_lossy(&w[..w.len() - 1])
+    }
+
+    #[test]
+    fn rewrite_normal_and_relative_paths() {
+        let root = utf16(r"C:\Games\Title");
+        assert_eq!(
+            from_zutf16(&rewrite_with_root(&root, false, &utf16(r"\data\foo.rpf"))),
+            r"C:\Games\Title\data\foo.rpf"
+        );
+        assert_eq!(
+            from_zutf16(&rewrite_with_root(&root, false, &utf16("foo.rpf"))),
+            r"C:\Games\Title\foo.rpf"
+        );
+        assert_eq!(
+            from_zutf16(&rewrite_with_root(&root, false, &utf16(""))),
+            r"C:\Games\Title\"
+        );
+        let drive_root = utf16(r"C:\");
+        assert_eq!(
+            from_zutf16(&rewrite_with_root(&drive_root, false, &utf16("foo.rpf"))),
+            r"C:\foo.rpf"
+        );
+    }
+
+    #[test]
+    fn rewrite_verbatim_and_unc_roots_without_double_prefix() {
+        let vroot = utf16(r"\\?\C:\Games\Title");
+        assert_eq!(
+            from_zutf16(&rewrite_with_root(
+                &vroot,
+                true,
+                &utf16(r"\data/sub\file.bin")
+            )),
+            r"\\?\C:\Games\Title\data\sub\file.bin"
+        );
+
+        let unc_root = utf16(r"\\server\share\Title");
+        assert_eq!(
+            from_zutf16(&rewrite_with_root(
+                &unc_root,
+                true,
+                &utf16(r"\data\file.bin")
+            )),
+            r"\\?\UNC\server\share\Title\data\file.bin"
+        );
+
+        let drive_root = utf16(r"C:\");
+        assert_eq!(
+            from_zutf16(&rewrite_with_root(&drive_root, true, &utf16(""))),
+            r"\\?\C:\"
+        );
+        assert_eq!(
+            from_zutf16(&rewrite_with_root(&drive_root, true, &utf16(r"\"))),
+            r"\\?\C:\"
+        );
+
+        let root = utf16(r"C:\Games\Title");
+        assert_eq!(
+            from_zutf16(&rewrite_with_root(&root, true, &utf16(r"\a\..\b/./c"))),
+            r"\\?\C:\Games\Title\b\c"
+        );
+        assert_eq!(
+            from_zutf16(&rewrite_with_root(&root, true, &utf16(r"\..\..\escape"))),
+            r"\\?\C:\Games\Title\escape"
+        );
+    }
+
+    #[test]
+    fn long_path_boundary_accounts_for_inserted_separator() {
+        let root = utf16(r"C:\Games\Title");
+        let tail_len = LONG - root.len() - 1;
+        let tail_str = "a".repeat(tail_len);
+        let rewritten = from_zutf16(&rewrite_with_root(&root, false, &utf16(&tail_str)));
+        assert!(
+            rewritten.starts_with(r"\\?\"),
+            "expected verbatim prefix at length {}, got {rewritten}",
+            root.len() + 1 + tail_len
+        );
+        assert_eq!(rewritten, format!(r"\\?\C:\Games\Title\{tail_str}"));
+    }
+
+    #[test]
+    fn dot_dot_stops_at_the_root() {
+        assert_eq!(
+            clean_tail(&utf16(r"\..\..\Windows\win.ini")),
+            utf16(r"\Windows\win.ini")
+        );
+        assert_eq!(clean_tail(&utf16("..")), utf16(r"\"));
+        assert_eq!(clean_tail(&utf16(r"\a\..\..\b")), utf16(r"\b"));
+    }
+
+    #[test]
+    fn separators_and_dots_are_cleaned() {
+        assert_eq!(clean_tail(&utf16("a/./b/../c")), utf16(r"\a\c"));
+        assert_eq!(clean_tail(&utf16(r"\\a\\\b")), utf16(r"\a\b"));
+    }
+
+    #[test]
+    fn the_root_and_trailing_separators() {
+        assert_eq!(clean_tail(&utf16("")), utf16(r"\"));
+        assert_eq!(clean_tail(&utf16(r"\")), utf16(r"\"));
+        assert_eq!(clean_tail(&utf16(r"\dir\")), utf16(r"\dir\"));
+        assert_eq!(clean_tail(&utf16("name")), utf16(r"\name"));
+    }
+
+    #[test]
+    fn verbatim_paths_clean_the_same_way() {
+        assert_eq!(
+            verbatim_clean(&utf16(r"C:\games\title\"), &utf16(r"\..\x")),
+            utf16(r"\\?\C:\games\title\x")
+        );
+        assert_eq!(
+            verbatim_clean(&utf16(r"\\server\share"), &utf16(r"a\..\b")),
+            utf16(r"\\?\UNC\server\share\b")
+        );
+    }
+
+    #[test]
+    fn a_short_path_cannot_climb_out_of_its_root() {
+        let root = utf16(r"C:\games\title");
+        let mut want = utf16(r"C:\games\title\Windows\win.ini");
+        want.push(0);
+        assert_eq!(
+            rewrite_with_root_cleaned(&root, false, &utf16(r"\..\..\Windows\win.ini")),
+            want
+        );
+        let mut want = utf16(r"C:\games\title\x");
+        want.push(0);
+        assert_eq!(
+            rewrite_with_root_cleaned(&root, false, &utf16(r"a\..\..\x")),
+            want
+        );
+    }
+
+    #[test]
+    fn dots_and_spaces_do_not_climb_out_in_win32_parsing() {
+        use windows_sys::Win32::Storage::FileSystem::GetFullPathNameW;
+        let full = |path: &[u16]| {
+            let mut buf = vec![0u16; 1024];
+            let n = unsafe {
+                GetFullPathNameW(
+                    path.as_ptr(),
+                    buf.len() as u32,
+                    buf.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            };
+            assert!(n > 0 && (n as usize) < buf.len());
+            String::from_utf16(&buf[..n as usize]).unwrap()
+        };
+        let root = r"C:\games\title";
+        for tail in [
+            r"\.. \x",
+            r"\.. .\x",
+            r"\...\x",
+            r"\. \x",
+            r"\.. \.. \.. \x",
+            r"\.. ",
+            r"\.. .",
+            r"\...",
+            r"\a\.. \..\..\x",
+            r"\..\.. \..\x",
+        ] {
+            let host = full(&rewrite_with_root_cleaned(&utf16(root), false, &utf16(tail)));
+            assert!(
+                host.eq_ignore_ascii_case(root)
+                    || host
+                        .to_ascii_lowercase()
+                        .starts_with(&format!("{}\\", root.to_ascii_lowercase())),
+                "{tail:?} became {host:?}"
+            );
+            let verbatim = String::from_utf16(&verbatim_clean(&utf16(root), &utf16(tail))).unwrap();
+            assert!(
+                verbatim.starts_with(r"\\?\C:\games\title"),
+                "{tail:?} became {verbatim:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn verbatim_directory_tails_keep_the_separator_and_exact_nul() {
+        let root = utf16(r"C:\");
+        for (tail, expected) in [
+            (r"\data\", r"\\?\C:\data\"),
+            ("/data/", r"\\?\C:\data\"),
+            (r"\data\file.bin", r"\\?\C:\data\file.bin"),
+        ] {
+            let mut expected = utf16(expected);
+            expected.push(0);
+            assert_eq!(
+                rewrite_with_root_cleaned(&root, true, &utf16(tail)),
+                expected,
+                "tail {tail:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_overflowing_fread_request_has_no_total() {
+        assert_eq!(fread_total(4, 1024), Some(4096));
+        assert_eq!(fread_total(0, usize::MAX), Some(0));
+        assert_eq!(fread_total(usize::MAX, 2), None);
+        assert_eq!(fread_total(usize::MAX / 2 + 1, 2), None);
+    }
+
+    #[test]
+    fn mount_at_translates_wide_and_narrow_and_skips_unmounted() {
+        mount_at('Q', Path::new(r"C:\LeilaTestRoot"));
+        assert!(translate(&utf16(r"A:\windows\win.ini")).is_none());
+        let wide_out = translate(&utf16(r"q:\data\pack.rpf")).expect("mounted Q:");
+        assert_eq!(from_zutf16(&wide_out), r"C:\LeilaTestRoot\data\pack.rpf");
+
+        let unmounted = std::ffi::CString::new(r"A:\windows\win.ini").unwrap();
+        assert!(narrow(unmounted.as_ptr()).is_none());
+        let mounted = std::ffi::CString::new(r"Q:\data\pack.rpf").unwrap();
+        let narrow_out = narrow(mounted.as_ptr()).expect("narrow Q:");
+        assert_eq!(from_zutf16(&narrow_out), r"C:\LeilaTestRoot\data\pack.rpf");
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_translate_and_narrow_fast_path() {
+        use std::sync::Mutex;
+        use std::time::Instant;
+
+        mount_at('Q', Path::new(r"C:\LeilaTestRoot"));
+        let threads = 8usize;
+        let iters = 200_000usize;
+        let unmounted_w = utf16(r"A:\Windows\System32\kernel32.dll");
+        let mounted_w = utf16(r"Q:\data\levels\world\textures.rpf");
+        let unmounted_a = std::ffi::CString::new(r"A:\Windows\System32\kernel32.dll").unwrap();
+
+        let old_drives: Mutex<Vec<(u16, Vec<u16>)>> = Mutex::new(vec![
+            (u16::from(b'G'), utf16(r"C:\LeilaGame")),
+            (u16::from(b'T'), utf16(r"C:\LeilaTemp")),
+            (u16::from(b'Q'), utf16(r"C:\LeilaTestRoot")),
+        ]);
+        let old_translate = |path: &[u16]| -> Option<Vec<u16>> {
+            let &[letter, colon, ..] = path else {
+                return None;
+            };
+            if colon != u16::from(b':') {
+                return None;
+            }
+            let letter = u16::from(
+                u8::try_from(letter)
+                    .ok()
+                    .filter(u8::is_ascii_alphabetic)?
+                    .to_ascii_uppercase(),
+            );
+            let drives = old_drives.lock().unwrap();
+            let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
+            Some(rewrite_with_root(root, false, &path[2..]))
+        };
+        let old_narrow = |cstr: *const c_char| -> Option<Vec<u16>> {
+            let bytes = unsafe { CStr::from_ptr(cstr) }.to_bytes();
+            match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
+                [letter, b':', ..] if letter.is_ascii_alphabetic() => {}
+                _ => return None,
+            }
+            let len = i32::try_from(bytes.len()).ok()?;
+            let wide = unsafe {
+                let n =
+                    MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
+                let mut wide = vec![0u16; usize::try_from(n).ok()?];
+                MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n);
+                wide
+            };
+            old_translate(&wide)
+        };
+
+        let run_mt = |f: &(dyn Fn() -> usize + Sync)| -> std::time::Duration {
+            let t0 = Instant::now();
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| {
+                        let mut acc = 0usize;
+                        for _ in 0..iters {
+                            acc = acc.wrapping_add(f());
+                        }
+                        std::hint::black_box(acc);
+                    });
+                }
+            });
+            t0.elapsed()
+        };
+
+        let old_unmounted_w = run_mt(&|| usize::from(old_translate(&unmounted_w).is_some()));
+        let new_unmounted_w = run_mt(&|| usize::from(translate(&unmounted_w).is_some()));
+
+        let old_mounted_w = run_mt(&|| old_translate(&mounted_w).map_or(0, |v| v.len()));
+        let new_mounted_w = run_mt(&|| translate(&mounted_w).map_or(0, |v| v.len()));
+
+        let old_unmounted_a = run_mt(&|| usize::from(old_narrow(unmounted_a.as_ptr()).is_some()));
+        let new_unmounted_a = run_mt(&|| usize::from(narrow(unmounted_a.as_ptr()).is_some()));
+
+        eprintln!(
+            "8T x {iters} calls:\n\
+             wide   unmounted: old={:.2} ms -> new={:.2} ms, speedup={:.2}x\n\
+             wide   mounted:   old={:.2} ms -> new={:.2} ms, speedup={:.2}x\n\
+             narrow unmounted: old={:.2} ms -> new={:.2} ms, speedup={:.2}x",
+            old_unmounted_w.as_secs_f64() * 1e3,
+            new_unmounted_w.as_secs_f64() * 1e3,
+            old_unmounted_w.as_secs_f64() / new_unmounted_w.as_secs_f64(),
+            old_mounted_w.as_secs_f64() * 1e3,
+            new_mounted_w.as_secs_f64() * 1e3,
+            old_mounted_w.as_secs_f64() / new_mounted_w.as_secs_f64(),
+            old_unmounted_a.as_secs_f64() * 1e3,
+            new_unmounted_a.as_secs_f64() * 1e3,
+            old_unmounted_a.as_secs_f64() / new_unmounted_a.as_secs_f64(),
+        );
+    }
+}
