@@ -301,9 +301,21 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             .sum()
     };
     let (placed, offsets) = if limit_overlap {
-        pack(&items, heaps_n, |i, j| {
+        let limited = pack(&items, heaps_n, |i, j| {
             allowed_overlap(common_bytes[i][j], ones[i].bytes, ones[i].size, ones[j].bytes, ones[j].size)
-        })
+        });
+        let without = pack(&items, heaps_n, |i, j| {
+            if may_overlap(common[i][j], ones[i].pages, ones[j].pages, false) { u64::MAX } else { 0 }
+        });
+        let (cost_limited, cost_any) = (whole_bytes(&limited.0), whole_bytes(&without.0));
+        tracing::info!(
+            with_limit_mb = cost_limited >> 20,
+            without_limit_mb = cost_any >> 20,
+            extra_mb = cost_limited.saturating_sub(cost_any) >> 20,
+            budget_mb = crate::cardmem::figures().map_or(0, |f| f.budget >> 20),
+            "alias pool: the overlap limit's heaps for this reservation (LEILA_ALIAS_OVERLAP_LIMIT)"
+        );
+        limited
     } else {
         let share_allow = |whole_only: bool| {
             pack(&items, heaps_n, |i, j| {

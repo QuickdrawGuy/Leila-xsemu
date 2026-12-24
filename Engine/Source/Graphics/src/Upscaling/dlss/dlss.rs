@@ -2298,7 +2298,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                             .map_or((std::ptr::null(), std::ptr::null()), |(w, c)| (w.as_ptr().cast(), c.as_ptr().cast()));
                         map.set_pointer(c"WorldToViewMatrix", world_to_view);
                         map.set_pointer(c"ViewToClipMatrix", clip);
-                        let result = unsafe { (ngx.evaluate)(raw, f.handle as *const c_void, map.params, std::ptr::null()) };
+                        let result = if crate::ablate::left_out(crate::flip::NO_UPSCALE) {
+                            1
+                        } else {
+                            unsafe { (ngx.evaluate)(raw, f.handle as *const c_void, map.params, std::ptr::null()) }
+                        };
                         f.history.evaluated(dispatch, result);
                         (result, reset)
                     };
@@ -2367,7 +2371,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         let mask = reactive.as_ref().map(|m| m.texture.as_raw());
                         map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", sr_bias_mask(true, mask));
                     }
-                    let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
+                    let result = if crate::ablate::left_out(crate::flip::NO_UPSCALE) {
+                        1
+                    } else {
+                        unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
+                    };
                     feature.history.evaluated(dispatch, result);
                     (result, reset)
                 };

@@ -1,18 +1,18 @@
-//! Read shader assets from the SHA-256-pinned official v2.2.0 launcher.
+//! Read shader assets from the SHA-256-pinned official v2.3.0 launcher.
 //! The caller verifies the complete release before this read-only extraction;
 //! the downloaded executable is never run or used as our engine.
 use std::collections::BTreeSet;
 
 pub const RELEASE_URL: &str =
-    "https://github.com/tshadofr/Leila/releases/download/v2.2.0/Leila.V2.2.exe";
-pub const RELEASE_SHA256: &str = "fc7040d08e680ad7e83a0e806c1394bf9b6c05f4493133cd186a8fc3ec20bf61";
-pub const RELEASE_BYTES: usize = 157_411_840;
-pub const SHADER_FILES: usize = 446;
-pub const DXIL_FILES: usize = 374;
+    "https://github.com/tshadofr/Leila/releases/download/v2.3.0/Leila.V2.3.exe";
+pub const RELEASE_SHA256: &str = "78dff7b7b321ec296f34ec5ceb5bb2a788d244f4afcf3d4040481aee0d3b5f5d";
+pub const RELEASE_BYTES: usize = 166_251_520;
+pub const SHADER_FILES: usize = 497;
+pub const DXIL_FILES: usize = 425;
 
 // Location of the original engine_files.rs slice in that exact pinned release.
 // Each x64 entry is (&str, &[u8]): name VA/length and contents VA/length.
-const SHADER_TABLE_OFFSET: usize = 0x0940_4788;
+const SHADER_TABLE_OFFSET: usize = 0x09c6_d6a8;
 type Result<T> = std::result::Result<T, String>;
 
 fn take(bytes: &[u8], at: usize, len: usize) -> Result<&[u8]> {
@@ -162,7 +162,7 @@ fn read_table(bytes: &[u8], table: usize, count: usize) -> Result<Vec<(String, &
 
 pub fn shaders(verified_release: &[u8]) -> Result<Vec<(String, &[u8])>> {
     if verified_release.len() != RELEASE_BYTES {
-        return Err("official Leila v2.2.0 release has the wrong size".into());
+        return Err("official Leila v2.3.0 release has the wrong size".into());
     }
     let files = read_table(verified_release, SHADER_TABLE_OFFSET, SHADER_FILES)?;
     if files
@@ -171,7 +171,7 @@ pub fn shaders(verified_release: &[u8]) -> Result<Vec<(String, &[u8])>> {
         .count()
         != DXIL_FILES
     {
-        return Err("official Leila v2.2.0 shader set is incomplete".into());
+        return Err("official Leila v2.3.0 shader set is incomplete".into());
     }
     Ok(files)
 }

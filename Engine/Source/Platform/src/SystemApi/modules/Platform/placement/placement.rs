@@ -9,6 +9,8 @@ use std::sync::{Mutex, OnceLock};
 use crate::modules::files::host;
 use crate::{HleModule, hle_export};
 
+mod jobs;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct GroupAffinity {
@@ -240,6 +242,10 @@ fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
 }
 
 pub fn start() {
+    if jobs::on() {
+        leila_gpu::on_recording_thread(recording_thread);
+        leila_gpu::on_placement_line(jobs::line);
+    }
     if bound_to().is_some() {
         leila_gpu::on_frame_thread(frame_thread);
         if apart().is_some() {
@@ -421,7 +427,10 @@ fn frame_thread() {
 }
 
 fn recording_thread() {
-    bind(current_thread(), Side::Recording);
+    jobs::records();
+    if apart().is_some() {
+        bind(current_thread(), Side::Recording);
+    }
 }
 
 #[cfg(feature = "diagnostics")]
@@ -454,6 +463,7 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
+    let title_start_at = start;
     let (start, parameter, wrapped) = if !start.is_null() && denormals_enabled() {
         let routine = unsafe { std::mem::transmute::<*const c_void, extern "system" fn(*mut c_void) -> u32>(start) };
         let wrapped = Box::into_raw(Box::new(Start { start: routine, parameter }));
@@ -469,7 +479,7 @@ pub extern "system" fn CreateThread(
         }
         thread
     };
-    if bound_to().is_none() {
+    if bound_to().is_none() && !jobs::on() {
         return free_if_not_made(create(attributes, stack, start, parameter, flags, id));
     }
     let thread = free_if_not_made(create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id));
@@ -477,6 +487,7 @@ pub extern "system" fn CreateThread(
         return thread;
     }
     bind(thread, Side::Title);
+    jobs::made(thread, title_start_at);
     if flags & CREATE_SUSPENDED == 0 {
         host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
     }

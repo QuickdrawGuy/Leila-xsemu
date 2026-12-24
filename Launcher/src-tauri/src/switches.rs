@@ -55,7 +55,7 @@ pub const PERFORMANCE: &[(&str, &str)] = &[
     ("LEILA_UPLOAD_SINGLEFLIGHT", "1"),
     ("LEILA_FINITE_MUL", "1"),
     ("LEILA_SHIFT_CLAMP", "1"),
-    ("LEILA_REPLACE_VODKA_SET", "1"),
+    ("LEILA_REPLACE_SMALL_SET", "1"),
     ("LEILA_RETENTION_RAM_FLOOR_MB", "1536"),
     ("LEILA_PIPELINE_PHYSICAL_GUARD", "1"),
     ("LEILA_DRIVER_CACHE_QUIET", "1"),
@@ -94,6 +94,32 @@ pub const PERFORMANCE: &[(&str, &str)] = &[
     ("LEILA_BRANCH_GRADIENTS", "1"),
     ("LEILA_WIDE_VIEWS", "1"),
     ("LEILA_UNIFORM_JOINS", "1"),
+    ("LEILA_COMPARE_WATCH", "1"),
+    ("LEILA_COMPARE_ONCE", "1"),
+    ("LEILA_HEAP_STREAM", "1"),
+    ("LEILA_VIDEO_DIRECT", "1"),
+    ("LEILA_ARENA_WARM", "1"),
+    ("LEILA_LISTS_WORDS", "1"),
+    ("LEILA_LISTS_STATE", "1"),
+    ("LEILA_HEAP_PAGES", "1"),
+    ("LEILA_HEAP_FROZEN", "1"),
+];
+
+pub const SLOW_CORES: &[(&str, &str)] = &[("LEILA_JOB_CORES", "ready")];
+
+pub const PLAIN_SPEED: &str = "LEILA_PLAIN_SPEED";
+
+pub const PLAIN_SPEED_OFF: &[&str] = &[
+    "LEILA_JOB_CORES",
+    "LEILA_COMPARE_WATCH",
+    "LEILA_COMPARE_ONCE",
+    "LEILA_HEAP_STREAM",
+    "LEILA_VIDEO_DIRECT",
+    "LEILA_ARENA_WARM",
+    "LEILA_LISTS_WORDS",
+    "LEILA_LISTS_STATE",
+    "LEILA_HEAP_PAGES",
+    "LEILA_HEAP_FROZEN",
 ];
 
 pub const ALWAYS: &[(&str, &str)] = &[("LEILA_LAUNCHER", "1"), ("LEILA_ALLOW_NO_MESH", "1")];
@@ -114,7 +140,7 @@ pub const OLDER_RADEON_OFF: &[&str] = &[
     "LEILA_COALESCE_LIST_BARRIERS",
     "LEILA_BUFOBJ_LEAN",
     "LEILA_GLOBAL_TABLE_PARALLEL",
-    "LEILA_REPLACE_VODKA_SET",
+    "LEILA_REPLACE_SMALL_SET",
 ];
 
 pub const FAST_MATH: &[&str] = &[
@@ -137,17 +163,18 @@ pub fn measured(vendor: Option<&str>, threads: usize) -> impl Iterator<Item = (&
 
 pub const SAFE_PICTURE: &str = "LEILA_SAFE_PICTURE";
 
-pub const FLICKER_FIX: (&str, &str) = ("LEILA_DOF", "0");
-
-pub const FLICKER_FIX_OFF: &[&str] = &[
-    "LEILA_ASYNC_COMPUTE",
-    "LEILA_ASYNC_COMPUTE_FEATURES",
-    "LEILA_COALESCE_LIST_BARRIERS",
-    "LEILA_BUFOBJ_LEAN",
-    "LEILA_GLOBAL_TABLE_PARALLEL",
-];
-
 pub const SAFE_PICTURE_SHADERS: (&str, &str) = ("LEILA_SHADER_REPLACE", "0");
+
+pub const SAFE_PICTURE_LEFT_OUT: &[&str] = &[
+    "LEILA_ANISO_16",
+    "LEILA_SSR_WAVEWIDE",
+    "LEILA_GI_STEADY",
+    "LEILA_SUN_ALPHA_FAR",
+    "LEILA_SUN_ALPHA_TEST",
+    "LEILA_SHADOW_COVERAGE",
+    "LEILA_ALPHA_RESOLVE_GRID",
+    "LEILA_ALPHA_RESOLVE_SOFT",
+];
 
 pub const WATER_FIX: &[&str] = &["LEILA_WATER_UNWRITTEN", "LEILA_WATER_CLEAR"];
 
@@ -168,7 +195,7 @@ pub const SAFE_PICTURE_OFF: &[&str] = &[
     "LEILA_PIXEL_TABLE",
     "LEILA_GI_RAW",
     "LEILA_PROMOTE_GI",
-    "LEILA_REPLACE_VODKA_SET",
+    "LEILA_REPLACE_SMALL_SET",
     "LEILA_ASYNC_COMPUTE",
     "LEILA_ASYNC_COMPUTE_FEATURES",
     "LEILA_BIND_DIRECT",
@@ -201,7 +228,7 @@ pub const SAFE_PICTURE_OFF: &[&str] = &[
 ];
 
 pub fn fixed(key: &str) -> bool {
-    PERFORMANCE.iter().chain(ALWAYS).chain(RADEON_WATER).any(|(k, _)| *k == key)
+    PERFORMANCE.iter().chain(ALWAYS).chain(RADEON_WATER).chain(SLOW_CORES).any(|(k, _)| *k == key)
 }
 
 #[cfg(test)]
@@ -236,7 +263,7 @@ mod tests {
 
     #[test]
     fn the_measured_set_is_whole_and_once() {
-        assert_eq!(PERFORMANCE.len(), 95);
+        assert_eq!(PERFORMANCE.len(), 104);
         let mut names: Vec<&str> = PERFORMANCE.iter().map(|(k, _)| *k).collect();
         names.sort();
         names.dedup();
@@ -275,9 +302,16 @@ mod tests {
 
     #[test]
     fn the_safe_picture_only_leaves_out_measured_switches() {
-        assert!(SAFE_PICTURE_OFF.iter().chain(FLICKER_FIX_OFF).chain(OLDER_RADEON_OFF).all(|k| PERFORMANCE.iter().any(|(p, _)| p == k)));
-        assert!(FLICKER_FIX_OFF.iter().all(|k| OLDER_RADEON_OFF.contains(k)));
+        assert!(SAFE_PICTURE_OFF.iter().chain(OLDER_RADEON_OFF).all(|k| PERFORMANCE.iter().any(|(p, _)| p == k)));
         assert!(RADEON_WATER_NEEDS.iter().all(|k| SAFE_PICTURE_OFF.contains(k) && !OLDER_RADEON_OFF.contains(k)));
+    }
+
+    #[test]
+    fn one_fix_turns_off_every_newer_speed_switch() {
+        assert_eq!(PLAIN_SPEED_OFF.len(), 10);
+        assert!(PLAIN_SPEED_OFF.iter().all(|k| PERFORMANCE.iter().chain(SLOW_CORES).any(|(p, _)| p == k)));
+        assert!(PLAIN_SPEED_OFF.iter().all(|k| !SAFE_PICTURE_OFF.contains(k) && fixed(k)));
+        assert!(!fixed(PLAIN_SPEED));
     }
 
     #[test]

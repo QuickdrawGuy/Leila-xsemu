@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 const SHOWN: [(&str, &str, &[&str]); 2] = [("reflex", "picture", &["off", "on", "boost"]), ("first_person", "picture", &["off", "on"])];
@@ -125,6 +126,24 @@ pub fn write(data: &Path, values: &[(&str, &str, String)]) -> Result<(), String>
     std::fs::rename(&temp, &file).map_err(|e| e.to_string())?;
     let _ = std::fs::write(&ours, &text);
     Ok(())
+}
+
+pub fn more_levels(data: &Path) -> BTreeSet<String> {
+    let Some(file) = path(data) else { return BTreeSet::new() };
+    std::fs::read_to_string(file.with_extension("ini.levels")).unwrap_or_default().lines().map(str::to_owned).collect()
+}
+
+pub fn keep_more_levels(data: &Path, keys: &BTreeSet<&str>) -> Result<(), String> {
+    if more_levels(data).iter().map(String::as_str).eq(keys.iter().copied()) {
+        return Ok(());
+    }
+    let file = path(data).unwrap_or_else(|| data.join("7952987A").join("settings.ini")).with_extension("ini.levels");
+    if keys.is_empty() {
+        return std::fs::remove_file(file).map_err(|e| e.to_string());
+    }
+    std::fs::create_dir_all(file.parent().unwrap_or(data)).map_err(|e| e.to_string())?;
+    let lines: Vec<&str> = keys.iter().copied().collect();
+    std::fs::write(file, lines.join("\n")).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 export const enhancements = {
   title: "Enhancements",
-  intro: "Extra picture options for some graphics cards. Default leaves them all off. Changes apply the next time the game starts.",
+  intro: "Extra picture options for some graphics cards. Default leaves them all off, and picking a preset turns them off too, except Quicker camera turns. Changes apply the next time the game starts.",
   custom: "Custom",
   current: "Current choice",
   checking: "Checking your graphics card and game files…",

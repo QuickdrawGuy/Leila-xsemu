@@ -16,7 +16,6 @@ pub(crate) fn check() -> bool {
 }
 
 const MAGIC: &[u8; 16] = b"leila dstorage\0\0";
-const FORMAT: u32 = 1;
 const HEADER: u64 = 48;
 const KEY: usize = 48;
 const INDEX_RECORD: usize = KEY + 8 + 4 + 4 + 4 + 4;
@@ -237,15 +236,19 @@ pub(crate) fn open(dir: PathBuf) {
     }
 }
 
+const IDENTITY: [[u8; 32]; 2] = [
+    [
+        0xa2, 0x99, 0x2c, 0xac, 0xb9, 0x69, 0x78, 0x03, 0xa5, 0xcc, 0x85, 0x2b, 0x69, 0xaa, 0x3a, 0x12,
+        0xda, 0xf8, 0x2a, 0xfc, 0x27, 0x89, 0xc9, 0x1c, 0x64, 0xa8, 0x7a, 0xda, 0x5a, 0x56, 0xfc, 0x99,
+    ],
+    [
+        0x55, 0x1a, 0x8a, 0xd5, 0x33, 0xb8, 0x35, 0xf0, 0x7c, 0xd3, 0x07, 0x5e, 0xe2, 0x7b, 0x9b, 0x6f,
+        0x44, 0xcf, 0x78, 0x19, 0xa1, 0x69, 0x9c, 0x2f, 0xd5, 0xf7, 0x16, 0x93, 0xb0, 0x73, 0x7f, 0xe1,
+    ],
+];
+
 fn identity() -> [u8; 32] {
-    let mut hash = blake3::Hasher::new();
-    hash.update(&FORMAT.to_le_bytes());
-    for part in leila_formats::bcpack::IDENTITY {
-        hash.update(&(part.len() as u64).to_le_bytes());
-        hash.update(part);
-    }
-    hash.update(&[u8::from(leila_formats::bcpack::old_bc7_reading())]);
-    *hash.finalize().as_bytes()
+    IDENTITY[usize::from(leila_formats::bcpack::old_bc7_reading())]
 }
 
 struct Files {
@@ -829,6 +832,26 @@ pub(crate) fn report() {
         take(&CHECKED),
         take(&DIFFERENT),
     );
+}
+
+#[cfg(test)]
+#[path = "../../../../../../Shader/tests/support/code.rs"]
+mod code;
+
+#[cfg(test)]
+#[test]
+fn a_change_of_the_decoder_is_decided() {
+    let mut hash = blake3::Hasher::new();
+    for text in [
+        include_str!("../../../../../../Formats/src/bcpack.rs"),
+        include_str!("../../../../../../Formats/src/bcpack/avx2.rs"),
+        include_str!("../../../../../../Formats/src/bcpack/avx512.rs"),
+        include_str!("../../../../../../Formats/src/bcpack/bc7_fast.rs"),
+    ] {
+        hash.update(code::code(text).as_bytes());
+    }
+    hash.update(include_bytes!("../../../../../../Formats/src/bcpack-tables.bin"));
+    assert_eq!(hash.finalize().to_hex().as_str(), "9fc37305fde81608dc156d425938a4f6dec421e96cfc36ccee3f1a30e6a141a0");
 }
 
 #[cfg(test)]

@@ -127,6 +127,20 @@ fn memory(ram_mb: u64) -> Check {
     check("ram", "16 GB of memory", ok, false, detail, None)
 }
 
+fn has_room(o: &crate::config::Options, mb: u64, shared: bool) -> bool {
+    let need = crate::presets::needed_gb(o);
+    if need == 0 { mb >= 3500 } else { !shared && (mb + 512) / 1024 >= u64::from(need) }
+}
+
+fn video_memory(o: &crate::config::Options, specs: &system::Specs, gpu: &system::Gpu) -> Check {
+    let shared = crate::hardware::facts_of(specs).shared_memory;
+    let mb = if shared { gpu.shared_mb.max(gpu.vram_mb) } else { gpu.vram_mb };
+    let enough = has_room(o, mb, shared);
+    let advice = if enough { "Enough for your settings." } else { "That is little for your settings. Pick the recommended preset." };
+    let kind = if shared { "shared with the PC" } else { "on the card" };
+    check("vram", "Video memory", enough, false, format!("{} GB {kind}. {advice}", (mb + 512) / 1024), None)
+}
+
 pub fn checks() -> Vec<Check> {
     let cfg = Config::load();
     let specs = system::specs();
@@ -172,14 +186,7 @@ pub fn checks() -> Vec<Check> {
                 None,
             ));
         }
-        let mb = system::gpu_memory_mb(&specs, gpu);
-        let need = if cfg.options.console == "series-x" { 11000 }
-            else if cfg.options.texture_detail == 0 || cfg.options.rt_shadows { 9500 }
-            else if cfg.options.texture_detail == 1 { 7500 } else { 3500 };
-        let advice = if mb < need { "That is little for your settings. Pick the recommended preset." } else { "Enough for your settings." };
-        let kind = if handheld { "shared with the PC" } else { "on the card" };
-        out.push(check("vram", "Video memory", mb >= need, false,
-            format!("{} GB {kind}. {advice}", (mb + 512) / 1024), None));
+        out.push(video_memory(&cfg.options, &specs, gpu));
     }
     if let Some(path) = cfg.game_dir.as_ref() {
         out.push(storage("game-ssd", "Game storage", path));
@@ -304,6 +311,57 @@ pub fn fix(app: &AppHandle, id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_video_memory_check_agrees_with_the_preset_warnings() {
+        use crate::presets::{apply, find, too_small, Facts, Saved, PRESETS};
+        for mb in [4_096, 6_144, 7_900, 8_192, 10_240, 12_288, 16_376] {
+            let facts = Facts { video_memory_gb: Some(((mb + 512) / 1024) as u32), ..Default::default() };
+            for p in &PRESETS {
+                let mut o = crate::config::Options::default();
+                apply(find(p.id).unwrap(), &mut o, &mut Saved::default());
+                assert_eq!(has_room(&o, mb, false), too_small(p, &facts).is_none(), "{} {mb}", p.id);
+            }
+        }
+        let mut own = crate::config::Options::default();
+        apply(find("quality").unwrap(), &mut own, &mut Saved::default());
+        own.graphics.gamma = 12;
+        own.sharpening = 0.7;
+        assert_eq!(crate::presets::current(&own), crate::presets::CUSTOM);
+        assert!(has_room(&own, 8_192, false) && !has_room(&own, 6_144, false));
+        assert!(!has_room(&own, 16_384, true));
+        own.console = "series-x".into();
+        assert!(has_room(&own, 10_240, false) && !has_room(&own, 8_192, false));
+        own.console = "series-s".into();
+        own.texture_detail = 2;
+        assert!(has_room(&own, 4_096, false) && has_room(&own, 4_096, true));
+    }
+
+    #[test]
+    fn shared_memory_is_judged_like_the_preset_warnings() {
+        use crate::presets::{apply, find, too_small, Saved, PRESETS};
+        for (cpu, name, vram_mb, shared_mb) in [
+            ("AMD Ryzen Z1 Extreme", "AMD Radeon Graphics", 4_096, 6_144),
+            ("AMD Ryzen Z2 Extreme", "AMD Radeon 890M Graphics", 8_192, 12_288),
+            ("AMD Custom APU 0405", "AMD Custom GPU 0405", 1_024, 7_680),
+            ("AMD Ryzen 7 7840U", "AMD Radeon 780M Graphics", 512, 16_384),
+            ("AMD Ryzen 7 8700G", "AMD Radeon 780M Graphics", 16_384, 8_192),
+        ] {
+            let specs = system::Specs { cpu: cpu.into(), cores: 8, threads: 16, avx2: true, avx512: false, avx2_half: false,
+                ram_mb: 16_384, os: String::new(), os_build: 26100,
+                gpu: Some(system::Gpu { name: name.into(), vendor: "AMD".into(), vram_mb, device_id: 0, shared_mb, integrated: false }),
+                hybrid: false, on_battery: false, battery_saver: false, page_file: None, platform: Default::default() };
+            let facts = crate::hardware::facts_of(&specs);
+            assert!(facts.shared_memory, "{cpu}");
+            for p in &PRESETS {
+                let mut o = crate::config::Options::default();
+                apply(find(p.id).unwrap(), &mut o, &mut Saved::default());
+                let c = video_memory(&o, &specs, specs.gpu.as_ref().unwrap());
+                assert_eq!(c.ok, too_small(p, &facts).is_none(), "{cpu} {}", p.id);
+                assert!(!c.required && c.detail.contains("shared with the PC"), "{}", c.detail);
+            }
+        }
+    }
 
     #[test]
     fn little_memory_warns_and_never_blocks() {

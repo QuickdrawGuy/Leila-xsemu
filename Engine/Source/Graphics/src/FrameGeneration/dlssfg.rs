@@ -5,14 +5,17 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BOX, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+    D3D12_BOX, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+    D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
-    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, D3D12_TEXTURE_COPY_LOCATION,
     D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12CommandAllocator, ID3D12CommandList,
-    ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
+    ID3D12CommandQueue, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R10G10B10A2_UNORM,
@@ -35,6 +38,21 @@ const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_
 
 const PICTURE_REST: D3D12_RESOURCE_STATES =
     D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_COPY_SOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0);
+
+fn picture_rest() -> D3D12_RESOURCE_STATES {
+    if beside_wanted() { D3D12_RESOURCE_STATE_COMMON } else { PICTURE_REST }
+}
+
+fn beside_configured() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEILA_FG_OFFLOAD").is_ok_and(|v| v.trim().eq_ignore_ascii_case("compute")))
+}
+
+fn beside_wanted() -> bool {
+    beside_configured() || crate::flip::switches(crate::flip::FG_COMPUTE)
+}
+
+pub(crate) static MADE_BESIDE: AtomicU64 = AtomicU64::new(0);
 
 const OVER_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 
@@ -1422,8 +1440,58 @@ struct OwnList {
     zones: crate::cardzones::OwnerLanded,
 }
 
+struct Beside {
+    queue: ID3D12CommandQueue,
+    ready: ID3D12Fence,
+    lists: Vec<OwnList>,
+    off: bool,
+}
+
+impl Beside {
+    fn new(host: &Host) -> Option<Beside> {
+        let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() };
+        let made = unsafe {
+            (|| -> windows::core::Result<Beside> {
+                Ok(Beside {
+                    queue: host.device.CreateCommandQueue(&desc)?,
+                    ready: host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                    lists: Vec::new(),
+                    off: false,
+                })
+            })()
+        };
+        made.inspect_err(|e| tracing::warn!(error = %e, "frame generation: no compute queue; on the graphics queue")).ok()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Apart {
+    No,
+    Present,
+    Compute,
+}
+
+fn apart(split: bool, compute: bool) -> Apart {
+    match (split, compute) {
+        (false, _) => Apart::No,
+        (true, true) => Apart::Compute,
+        (true, false) => Apart::Present,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_generation_goes_apart_only_with_inputs_of_its_own() {
+    assert_eq!(apart(false, true), Apart::No);
+    assert_eq!(apart(true, true), Apart::Compute);
+    assert_eq!(apart(true, false), Apart::Present);
+    assert!(!beside_wanted());
+    assert_eq!(picture_rest(), PICTURE_REST);
+}
+
 const CARD_KEPT: &str = "layer: frame generation's copies of the title's picture";
 const CARD_SHOWN: &str = "layer: frame generation's pictures into the window";
+const CARD_SMALL_PLANE: &str = "layer: frame generation's interface plane made smaller";
 
 fn ran_in_order(sent: impl Iterator<Item = u64>, finished: u64) -> Vec<usize> {
     let mut ran: Vec<(u64, usize)> = sent
@@ -1443,6 +1511,7 @@ struct Pictures {
     over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
     made_for: (u32, u32, i32),
     over_for: Vec<(u64, u32, i32)>,
+    over_small: Vec<Option<[u32; 2]>>,
 }
 
 impl Pictures {
@@ -1925,7 +1994,9 @@ struct Presenting {
     on_queue: Option<OnPresentQueue>,
     ready: Option<ID3D12Fence>,
     generation: Vec<OwnList>,
+    beside: Option<Beside>,
     last_on_present: bool,
+    last_beside: bool,
     swap_chain: IDXGISwapChain3,
     window: ([u32; 2], DXGI_FORMAT),
     fence: ID3D12Fence,
@@ -1982,13 +2053,16 @@ impl Presenting {
             }
             side
         });
-        let ready = on_queue.as_ref().filter(|_| leila_core::switch::on("LEILA_FG_OFFLOAD")).and_then(|_| {
+        let ready = on_queue.as_ref().filter(|_| !beside_configured() && leila_core::switch::on("LEILA_FG_OFFLOAD")).and_then(|_| {
             unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()
         });
+        let beside = on_queue.as_ref().filter(|_| beside_wanted()).and_then(|_| Beside::new(host));
         Some(Presenting {
             ready,
             generation: Vec::new(),
+            beside,
             last_on_present: false,
+            last_beside: false,
             on_queue,
             swap_chain: swap_chain.clone(),
             window,
@@ -2027,7 +2101,7 @@ impl Presenting {
         &mut self,
         host: &Host,
         name: &'static str,
-        split: bool,
+        split: Apart,
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded, Option<&ID3D12GraphicsCommandList>) -> OwnTouch,
     ) -> bool {
         if !self.settle_owed(host) {
@@ -2042,11 +2116,22 @@ impl Presenting {
         {
             return false;
         }
-        let second = if split {
-            let Some(i) = free_list(host, &mut self.generation, finished) else { return false };
-            Some(i)
-        } else {
-            None
+        let second = match split {
+            Apart::No => None,
+            Apart::Present => {
+                let Some(i) = free_list(host, &mut self.generation, finished) else { return false };
+                Some(i)
+            }
+            Apart::Compute => {
+                let Some(beside) = self.beside.as_mut() else { return false };
+                let kind = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+                let Some(i) = free_list_of(host, &mut beside.lists, finished, kind) else { return false };
+                Some(i)
+            }
+        };
+        let pool = match &self.beside {
+            Some(beside) if split == Apart::Compute => &beside.lists,
+            _ => &self.generation,
         };
         let own = &mut self.lists[index];
         let mut touch = OwnTouch::default();
@@ -2055,7 +2140,7 @@ impl Presenting {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
                 own.zones.begin(&own.list, name);
-                let tail = second.map(|i| &self.generation[i]);
+                let tail = second.map(|i| &pool[i]);
                 if let Some(tail) = tail {
                     tail.allocator.Reset()?;
                     tail.list.Reset(&tail.allocator, None)?;
@@ -2071,13 +2156,26 @@ impl Presenting {
         let legacy = !queued() && !self.graphics_warp_used;
         let submitted = recorded.map(|()| {
             self.last_on_present = false;
+            self.last_beside = false;
             let value = self.sent + 1;
             let Some(i) = second else {
                 return host.run_own_touch(&own.list, &self.fence, value, &touch);
             };
+            if let (Apart::Compute, Some(beside)) = (split, &self.beside) {
+                let closed = pool[i].list.cast::<ID3D12CommandList>()?;
+                host.run_own_touch(&own.list, &beside.ready, value, &touch)?;
+                unsafe {
+                    beside.queue.Wait(&beside.ready, value)?;
+                    beside.queue.ExecuteCommandLists(&[Some(closed)]);
+                    self.last_on_present = true;
+                    self.last_beside = true;
+                    MADE_BESIDE.fetch_add(1, Relaxed);
+                    return beside.queue.Signal(&self.fence, value);
+                }
+            }
             let ready = self.ready.as_ref().expect("split requires a handoff fence");
             let queue = crate::present_queue::get().expect("split requires the present queue").queue();
-            let tail = &self.generation[i].list;
+            let tail = &pool[i].list;
             let closed = tail.cast::<ID3D12CommandList>()?;
             host.run_own_touch(&own.list, ready, value, &touch)?;
             unsafe {
@@ -2114,7 +2212,10 @@ impl Presenting {
             }
         };
         if let Some(i) = second {
-            settle(&mut self.generation, i, tried, |l| &mut l.sent);
+            match self.beside.as_mut() {
+                Some(beside) if split == Apart::Compute => settle(&mut beside.lists, i, tried, |l| &mut l.sent),
+                _ => settle(&mut self.generation, i, tried, |l| &mut l.sent),
+            }
         }
         settle(&mut self.lists, index, tried, |l| &mut l.sent);
         if legacy && !matches!(tried, Tried::Sent(_)) {
@@ -2165,7 +2266,9 @@ impl Presenting {
 
     fn settle_owed(&mut self, host: &Host) -> bool {
         self.owed.settle(&mut self.sent, |value| {
-            if self.last_on_present {
+            if let (true, Some(beside)) = (self.last_beside, &self.beside) {
+                unsafe { beside.queue.Signal(&self.fence, value) }
+            } else if self.last_on_present {
                 unsafe { crate::present_queue::get().unwrap().queue().Signal(&self.fence, value) }
             } else {
                 crate::present_queue::Graphics::signal(host, &self.fence, value)
@@ -2233,7 +2336,7 @@ impl Presenting {
                             let hudless = if shown == Shown::Kept { frame.hudless.as_ref() } else { None };
                             latewarp = frame.depth.as_ref().and_then(|depth| crate::latewarp::record(
                                 host, list, depth, pose, crate::latewarp::Picture {
-                                    colour: source, format: viewed, rest: Some(PICTURE_REST),
+                                    colour: source, format: viewed, rest: Some(picture_rest()),
                                     present_queue: on_queue.is_some(),
                                     separate_hud: !pictures.over.is_empty(), hudless,
                                 },
@@ -2270,7 +2373,7 @@ impl Presenting {
             own
         };
         let ran = match on_queue {
-            None => self.run(host, CARD_SHOWN, false, |list, _, _| record(list)),
+            None => self.run(host, CARD_SHOWN, Apart::No, |list, _, _| record(list)),
             Some((made_by, _)) => self.run_on_present_queue(host, made_by, |list| {
                 let _ = record(list);
             }),
@@ -2413,15 +2516,22 @@ impl Presenting {
         wait_run(&self.fence, self.sent, self.owed, patience) && on_queue
     }
 
-    fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
+    fn pictures_for(&mut self, host: &Host, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
         let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
+        let window = self.window.0;
+        let sizes: Vec<_> = over_descs
+            .iter()
+            .zip(over)
+            .map(|(desc, plane)| crate::planes::small_plane(&host.device, desc, plane.1, window))
+            .collect();
+        let over_small: Vec<_> = sizes.iter().map(|size| size.ok()).collect();
         let set = self.on_queue.as_ref().map(OnPresentQueue::set);
         let current = match (set, &self.on_queue) {
             (Some(set), Some(side)) => side.sets[set].as_ref(),
             _ => self.pictures.as_ref(),
         };
-        if let Some(p) = current.filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for) {
+        if let Some(p) = current.filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for && p.over_small == over_small) {
             return Some(p.clone());
         }
         let desc = D3D12_RESOURCE_DESC {
@@ -2435,18 +2545,41 @@ impl Presenting {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let kept = texture(&desc, PICTURE_REST)?;
-        let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
+        let kept = texture(&desc, picture_rest())?;
+        let generated = (0..count).map(|_| texture(&desc, picture_rest())).collect::<Option<Vec<_>>>()?;
+        if crate::planes::small_planes() {
+            tracing::info!(
+                planes = ?over_for,
+                output = ?window,
+                kept = ?sizes,
+                "frame generation: the interface planes over the picture, and the size each is kept in or why it is \
+                 copied whole (LEILA_FG_SMALL_PLANE; said when its textures are made)"
+            );
+        }
         let over = over_descs
             .into_iter()
             .zip(over)
-            .map(|(mut desc, plane)| {
+            .zip(&over_small)
+            .map(|((mut desc, plane), small)| {
                 desc.Alignment = 0;
                 desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+                if let Some([width, height]) = *small {
+                    desc = D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: u64::from(width),
+                        Height: height,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: plane.1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                        ..Default::default()
+                    };
+                }
                 Some((texture(&desc, OVER_REST)?, plane.1))
             })
             .collect::<Option<Vec<_>>>()?;
-        let made = Arc::new(Pictures { kept, generated, over, scene: OnceLock::new(), guides: OnceLock::new(), made_for: key, over_for });
+        let made = Arc::new(Pictures { kept, generated, over, scene: OnceLock::new(), guides: OnceLock::new(), made_for: key, over_for, over_small });
         match (set, self.on_queue.as_mut()) {
             (Some(set), Some(side)) => {
                 if let Some(old) = side.sets[set].replace(made.clone()) {
@@ -2464,12 +2597,20 @@ impl Presenting {
 }
 
 fn free_list(host: &Host, lists: &mut Vec<OwnList>, finished: u64) -> Option<usize> {
+    free_list_of(host, lists, finished, D3D12_COMMAND_LIST_TYPE_DIRECT)
+}
+
+fn free_list_of(
+    host: &Host,
+    lists: &mut Vec<OwnList>,
+    finished: u64,
+    kind: D3D12_COMMAND_LIST_TYPE,
+) -> Option<usize> {
     free_or_new(lists, finished, |l| &mut l.sent, || {
         let made = unsafe {
             (|| -> windows::core::Result<OwnList> {
-                let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                let list: ID3D12GraphicsCommandList =
-                    host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(kind)?;
+                let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, kind, &allocator, None)?;
                 list.Close()?;
                 Ok(OwnList { allocator, list, sent: 0, zones: Default::default() })
             })()
@@ -3281,7 +3422,7 @@ pub(crate) fn present(
         }
         set
     });
-    let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
+    let Some(pictures) = p.pictures_for(host, size, format, each as usize, over) else {
         give_up(
             generator,
             format_args!("no textures for the generated frames"),
@@ -3300,7 +3441,10 @@ pub(crate) fn present(
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     let hudless = if over.is_empty() { hudless } else { None };
-    let offload = generator == Generator::Fsr && p.ready.is_some();
+    let compute = generator == Generator::Fsr
+        && p.beside.as_ref().is_some_and(|b| !b.off)
+        && (beside_configured() || crate::flip::on(crate::flip::FG_COMPUTE));
+    let offload = compute || (generator == Generator::Fsr && p.ready.is_some());
     let scene = hudless.as_ref().filter(|bare| {
         if !offload && p.warp[set.unwrap_or(0)].is_none() {
             return false;
@@ -3325,7 +3469,7 @@ pub(crate) fn present(
         pictures.guides.get_or_init(|| Some([texture(&desc[0], INPUT_REST)?, texture(&desc[1], INPUT_REST)?]))
             .as_ref().filter(|copies| copies.iter().zip(desc).all(|(copy, d)| describe(copy).0 == d))
     }).flatten();
-    let split = can_split_fsr(offload, guides.is_some(), hudless.is_some(), scene.is_some());
+    let split = apart(can_split_fsr(offload, guides.is_some(), hudless.is_some(), scene.is_some()), compute);
     let ran = p.run(host, CARD_KEPT, split, |list, zones, tail| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -3333,26 +3477,41 @@ pub(crate) fn present(
         }
         unsafe {
             let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
-            for plane in over {
-                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
+            for (plane, small) in over.iter().zip(&pictures.over_small) {
+                let reads = if small.is_some() {
+                    crate::barriers::ACCESS_SHADER_RESOURCE
+                } else {
+                    crate::barriers::ACCESS_COPY_SOURCE
+                };
+                let (there, from) = crate::barriers::bracket(plane.0, reads);
                 read.extend(there);
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
-            list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.ResourceBarrier(&[transition(&pictures.kept, picture_rest(), D3D12_RESOURCE_STATE_COPY_DEST)]);
             list.CopyResource(&pictures.kept, &shown.texture);
             if let (Some(bare), Some(scene)) = (&hudless, scene) {
                 list.ResourceBarrier(&[transition(bare, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 list.CopyResource(scene, bare);
                 list.ResourceBarrier(&[transition(bare, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
-            for ((ours, _), plane) in pictures.over.iter().zip(over) {
+            for (((ours, viewed), plane), small) in pictures.over.iter().zip(over).zip(&pictures.over_small) {
+                if let Some(small) = *small {
+                    zones.mark(list, CARD_SMALL_PLANE);
+                    list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                    crate::planes::record_small(&host.device, list, &plane.0.texture, *viewed, ours, small);
+                    list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_RENDER_TARGET, OVER_REST)]);
+                    continue;
+                }
                 list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
                 list.CopyResource(ours, &plane.0.texture);
                 list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
             }
             crate::barriers::record_textures(list, &unread);
             let (list, depth, vectors, hudless) = if let Some(tail) = tail {
+                if pictures.over_small.iter().any(Option::is_some) {
+                    zones.mark(list, CARD_KEPT);
+                }
                 let [depth, vectors] = guides.expect("split requires both snapshots");
                 for (src, dst) in [(&inputs.copies.depth, depth), (&inputs.copies.vectors, vectors)] {
                     list.ResourceBarrier(&[
@@ -3365,8 +3524,8 @@ pub(crate) fn present(
                         transition(dst, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
                     ]);
                 }
-                list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
-                tail.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, INPUT_REST)]);
+                list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_COPY_DEST, picture_rest())]);
+                tail.ResourceBarrier(&[transition(&pictures.kept, picture_rest(), INPUT_REST)]);
                 (tail, depth, vectors, scene)
             } else {
                 list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST)]);
@@ -3376,7 +3535,7 @@ pub(crate) fn present(
                 let to_write: Vec<_> = pictures
                     .generated
                     .iter()
-                    .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+                    .map(|g| transition(g, picture_rest(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
                     .collect();
                 list.ResourceBarrier(&to_write);
                 if let Some(hudless) = hudless {
@@ -3387,7 +3546,9 @@ pub(crate) fn present(
                     )]);
                 }
                 if tail.is_none() { zones.mark(list, feature.made_for.generator.card_name()); }
+                let left_out = crate::ablate::left_out(crate::flip::NO_FRAMEGEN);
                 match &feature.of {
+                    _ if left_out => {}
                     Of::Ngx(ngx) => {
                         let evaluation = Evaluation {
                             feature: ngx,
@@ -3472,7 +3633,7 @@ pub(crate) fn present(
                 let to_show: Vec<_> = pictures
                     .generated
                     .iter()
-                    .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
+                    .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, picture_rest()))
                     .collect();
                 list.ResourceBarrier(&to_show);
                 if let Some(hudless) = hudless {
@@ -3483,7 +3644,7 @@ pub(crate) fn present(
                     )]);
                 }
             }
-            list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
+            list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, picture_rest())]);
         }
         let mut own = OwnTouch::default();
         own.texture_read(shown);
@@ -3516,6 +3677,18 @@ pub(crate) fn present(
         }
         Some(None) => p.refused = Some(wanted),
         None => {}
+    }
+    if !ran && split == Apart::Compute
+        && let Some(beside) = p.beside.as_mut()
+    {
+        beside.off = true;
+        if let Some(old) = p.feature.take() {
+            p.retire(Box::new(old));
+        }
+        p.anew = true;
+        p.earlier = None;
+        tracing::warn!("frame generation: a list for the compute queue did not run; on the graphics queue from now on");
+        return aside(p, failed);
     }
     if !ran {
         give_up(
@@ -3642,6 +3815,29 @@ pub(crate) fn before_resize(host: &Host) -> bool {
         p.ran(host, RUN_WAIT)
     });
     earlier_ran(host) && ours
+}
+
+pub(crate) fn flip_line(frames: f64) {
+    if !crate::flip::switches(crate::flip::FG_COMPUTE) {
+        return;
+    }
+    static LAST: Mutex<[u64; 4]> = Mutex::new([0; 4]);
+    let now = [
+        GENERATED[Generator::Fsr.index()].load(Relaxed),
+        MADE_BESIDE.load(Relaxed),
+        LATE.load(Relaxed),
+        DROPPED.load(Relaxed),
+    ];
+    let last = std::mem::replace(&mut *held(&LAST), now);
+    let of = |i: usize| now[i].saturating_sub(last[i]) as f64 / frames.max(1.0);
+    tracing::info!(
+        "generated pictures per frame (LEILA_FLIP): {:.3} by FSR, {:.3} of them on the compute queue; {:.3} of the \
+         title's own shown late, {:.3} generated ones let go",
+        of(0),
+        of(1),
+        of(2),
+        of(3),
+    );
 }
 
 fn pace_from_made() -> bool {
@@ -4235,7 +4431,7 @@ mod pacing_tests {
 
 #[cfg(test)]
 mod card_time_tests {
-    use super::{CARD_KEPT, CARD_SHOWN, Generator, color_buffers_hdr, ran_in_order};
+    use super::{CARD_KEPT, CARD_SHOWN, CARD_SMALL_PLANE, Generator, color_buffers_hdr, ran_in_order};
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
     };
@@ -4243,7 +4439,7 @@ mod card_time_tests {
     #[test]
     fn each_generator_and_each_list_of_ours_has_a_card_name_of_its_own() {
         let mut names: Vec<&str> = Generator::ALL.iter().map(|g| g.card_name()).collect();
-        names.extend([CARD_KEPT, CARD_SHOWN]);
+        names.extend([CARD_KEPT, CARD_SHOWN, CARD_SMALL_PLANE]);
         let wanted = [
             "layer: DLSS frame generation",
             "layer: FSR frame generation",
@@ -4251,6 +4447,7 @@ mod card_time_tests {
             "layer: DittoSR frame generation",
             "layer: frame generation's copies of the title's picture",
             "layer: frame generation's pictures into the window",
+            "layer: frame generation's interface plane made smaller",
         ];
         assert_eq!(names, wanted);
     }

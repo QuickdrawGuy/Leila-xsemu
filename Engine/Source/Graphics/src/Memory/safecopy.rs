@@ -29,6 +29,40 @@ std::arch::global_asm!(
     "ret",
     ".seh_endproc",
     ".p2align 4",
+    ".globl leila_differs_avx2",
+    ".def leila_differs_avx2; .scl 2; .type 32; .endef",
+    ".seh_proc leila_differs_avx2",
+    "leila_differs_avx2:",
+    ".seh_endprologue",
+    "xor eax, eax",
+    "test r8, r8",
+    "jz 2f",
+    ".globl leila_differs_avx2_start",
+    "leila_differs_avx2_start:",
+    "1:",
+    "vmovdqu ymm0, ymmword ptr [rcx + rax]",
+    "vmovdqu ymm1, ymmword ptr [rcx + rax + 32]",
+    "vpcmpeqb ymm0, ymm0, ymmword ptr [rdx + rax]",
+    "vpcmpeqb ymm1, ymm1, ymmword ptr [rdx + rax + 32]",
+    "vpand ymm0, ymm0, ymm1",
+    "vpmovmskb r9d, ymm0",
+    "cmp r9d, -1",
+    "jne 2f",
+    "add rax, 64",
+    "cmp rax, r8",
+    "jb 1b",
+    ".globl leila_differs_avx2_end",
+    "leila_differs_avx2_end:",
+    "2:",
+    "vzeroupper",
+    "ret",
+    ".globl leila_differs_avx2_fault",
+    "leila_differs_avx2_fault:",
+    "vzeroupper",
+    "mov rax, -1",
+    "ret",
+    ".seh_endproc",
+    ".p2align 4",
     ".globl leila_read_in_place_sse2",
     ".def leila_read_in_place_sse2; .scl 2; .type 32; .endef",
     ".seh_proc leila_read_in_place_sse2",
@@ -354,6 +388,10 @@ unsafe extern "C" {
     fn leila_read_in_place_sse2(dst: *mut u8, src: *const u8, len: usize) -> u32;
     fn leila_read_in_place_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
     fn leila_read_in_place_avx512(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn leila_differs_avx2(a: *const u8, b: *const u8, len: usize) -> usize;
+    static leila_differs_avx2_start: u8;
+    static leila_differs_avx2_end: u8;
+    static leila_differs_avx2_fault: u8;
     static leila_read_in_place_at: u8;
     static leila_read_in_place_fault: u8;
     static leila_read_in_place_sse2_start: u8;
@@ -425,6 +463,11 @@ fn install() {
                 std::ptr::addr_of!(leila_read_in_place_avx512_end),
             ) {
                 Some(std::ptr::addr_of!(leila_read_in_place_avx512_fault))
+            } else if in_range(
+                std::ptr::addr_of!(leila_differs_avx2_start),
+                std::ptr::addr_of!(leila_differs_avx2_end),
+            ) {
+                Some(std::ptr::addr_of!(leila_differs_avx2_fault))
             } else if rip == std::ptr::addr_of!(leila_read_in_place_at) as usize {
                 Some(std::ptr::addr_of!(leila_read_in_place_fault))
             } else {
@@ -458,6 +501,7 @@ pub(crate) fn is_in_place_rip(rip: u64) -> bool {
             || in_range(addr_of!(leila_read_in_place_sse2_start), addr_of!(leila_read_in_place_sse2_end))
             || in_range(addr_of!(leila_read_in_place_avx2_start), addr_of!(leila_read_in_place_avx2_end))
             || in_range(addr_of!(leila_read_in_place_avx512_start), addr_of!(leila_read_in_place_avx512_end))
+            || in_range(addr_of!(leila_differs_avx2_start), addr_of!(leila_differs_avx2_end))
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -586,6 +630,9 @@ pub(crate) fn steps_line(frames: f64) {
 }
 
 pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    if crate::pager::gone(src as usize, len) || crate::pager::gone(dst as usize, len) {
+        return false;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         ready();
@@ -649,8 +696,91 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn take_changes(
+    src: *const u8,
+    was: &mut [u8],
+    block: usize,
+    changed: impl FnMut(usize, usize),
+) -> Option<bool> {
+    debug_assert!(block.is_power_of_two() && block >= 64);
+    if !std::arch::is_x86_feature_detected!("avx2") {
+        return None;
+    }
+    ready();
+    if crate::regions::in_committed_heap(src as usize, was.len()) {
+        return Some(unsafe { walk_changes(src, was, block, changed) });
+    }
+    let _held = crate::watch::title_memory_reading_now(src as usize, was.len())?;
+    if !crate::titleviews::shown(src as usize, was.len()) {
+        return None;
+    }
+    Some(unsafe { walk_changes(src, was, block, changed) })
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn walk_changes(src: *const u8, was: &mut [u8], block: usize, mut changed: impl FnMut(usize, usize)) -> bool {
+    let len = was.len();
+    let mut pos = 0usize;
+    while pos < len {
+        let whole = (len - pos) & !63;
+        let off = unsafe { leila_differs_avx2(was.as_ptr().add(pos), src.add(pos), whole) };
+        if off == usize::MAX {
+            return false;
+        }
+        let mut at = pos + off;
+        if off == whole {
+            let rest = len - at;
+            let mut last = [0u8; 64];
+            if rest != 0 && !unsafe { read_in_place(last.as_mut_ptr(), src.add(at), rest) } {
+                return false;
+            }
+            if last[..rest] == was[at..] {
+                return true;
+            }
+            at = len - rest;
+        }
+        let a = at & !(block - 1);
+        let b = (a + block).min(len);
+        if !unsafe { read_in_place(was.as_mut_ptr().add(a), src.add(a), b - a) } {
+            return false;
+        }
+        changed(a, b);
+        pos = b;
+    }
+    true
+}
+
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
+    #[test]
+    fn the_walk_in_place_takes_every_changed_block() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        super::ready();
+        for len in [0usize, 1, 63, 64, 65, 255, 256, 257, 4096, 4100, 65536 + 33] {
+            let src: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+            for step in [1usize, 97, 256, 700, 5000, usize::MAX] {
+                let mut was = src.clone();
+                for i in (0..len).step_by(step.min(len.max(1))).skip(usize::from(step == usize::MAX)) {
+                    was[i] ^= 0x40;
+                }
+                let want: Vec<(usize, usize)> = (0..len)
+                    .step_by(256)
+                    .map(|a| (a, (a + 256).min(len)))
+                    .filter(|&(a, b)| was[a..b] != src[a..b])
+                    .collect();
+                let mut got = Vec::new();
+                assert!(unsafe { super::walk_changes(src.as_ptr(), &mut was, 256, |a, b| got.push((a, b))) });
+                assert_eq!(got, want, "len {len} step {step}");
+                assert_eq!(was, src);
+            }
+        }
+        let mut was = vec![0u8; 256];
+        assert!(!unsafe { super::walk_changes(std::ptr::null(), &mut was, 256, |_, _| {}) });
+    }
+
     use super::{
         COPY_AVX2, COPY_AVX512, COPY_REP, COPY_SSE2, CopyPick, SMALL_COPY_MAX, copy_known, copy_path_for,
         copy_pick_from, leila_read_in_place, leila_read_in_place_avx2, leila_read_in_place_avx512,

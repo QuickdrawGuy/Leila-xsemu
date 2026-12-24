@@ -130,6 +130,12 @@ fn compile(
     } else if to.parent().and_then(Path::file_name).is_some_and(|name| name == "gi-raw-v1") {
         command.args(["-DLEILA_PROMOTE_GI=1", "-DLEILA_GI_RAW=1"]);
     }
+    if to.ancestors().skip(1).take(2).any(|dir| dir.file_name().is_some_and(|name| name == "gi-steady")) {
+        command.arg("-DLEILA_GI_STEADY=1");
+    }
+    if to.ancestors().skip(1).take(2).filter_map(Path::file_name).any(|name| name == "sun-alpha") {
+        command.arg("-DLEILA_SUN_ALPHA=1");
+    }
     if sixteen_bit {
         command.arg("-enable-16bit-types");
     }
@@ -263,7 +269,10 @@ fn replacements() {
         let uses_rt_counts = shader_sources::mentions(&source, &sources, "LARP_RT_COUNTS", &mut read_include);
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         let counted = out.join("rt-counts");
+        let uses_sun_alpha = shader_sources::mentions(&source, &sources, "LEILA_SUN_ALPHA", &mut read_include);
         let no_rt = source.lines().any(|line| line.trim() == "#include \"trace_shadow_rays.hlsli\"");
+        let steady_gi = source.contains("#ifdef LEILA_GI_STEADY");
+        let steady = out.join("gi-steady");
         let variants: Vec<(PathBuf, Option<u32>, &str, bool, bool)> = [
             (out.clone(), uses_layout.then_some(1_000_000), "-O3", false, false),
         ]
@@ -271,9 +280,22 @@ fn replacements() {
         .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", false, false)))
         .chain(source.contains("#ifdef LEILA_PROMOTE_GI").then(|| (out.join("gi-v1"), None, "-O3", false, false)))
         .chain(source.contains("#ifdef LEILA_GI_RAW").then(|| (out.join("gi-raw-v1"), None, "-O3", false, false)))
+        .chain(steady_gi.then(|| (steady.clone(), None, "-O3", false, false)))
+        .chain(
+            (steady_gi && source.contains("#ifdef LEILA_PROMOTE_GI"))
+                .then(|| (steady.join("gi-v1"), None, "-O3", false, false)),
+        )
+        .chain(
+            (steady_gi && source.contains("#ifdef LEILA_GI_RAW"))
+                .then(|| (steady.join("gi-raw-v1"), None, "-O3", false, false)),
+        )
         .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", false, false)))
         .chain((needs_nvidia_od && uses_layout).then(|| {
             (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", false, false)
+        }))
+        .chain(uses_sun_alpha.then(|| (out.join("sun-alpha"), uses_layout.then_some(1_000_000), "-O3", false, false)))
+        .chain((uses_sun_alpha && uses_layout).then(|| {
+            (out.join("sun-alpha").join("heap-2097152"), Some(2_097_152), "-O3", false, false)
         }))
         .chain(no_rt.then(|| (out.join("no-rt"), uses_layout.then_some(1_000_000), "-O3", false, true)))
         .chain((no_rt && uses_layout).then(|| {

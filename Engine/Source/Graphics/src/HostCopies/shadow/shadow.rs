@@ -40,6 +40,8 @@ pub(crate) struct Shadow {
     tail_zeroed: AtomicBool,
     bufobj_mirror: Mutex<Option<Vec<u8>>>,
     bufobj_unsent: std::sync::atomic::AtomicU32,
+    bufobj_watched: Mutex<compare::Watched>,
+    card_writes: AtomicBool,
     readback: Option<Arc<crate::copyback::readbacks::Readback>>,
     held: crate::finals::Held,
     slab: Option<crate::ownedslab::Placed>,
@@ -1056,6 +1058,10 @@ unsafe fn last_difference_avx512(a: &[u8], b: &[u8]) -> Option<usize> {
 
 const PIECE: usize = 64 << 10;
 
+mod compare;
+pub(crate) use compare::{idle as compare_idle, line as compare_line};
+#[cfg(not(feature = "diagnostics"))]
+mod later;
 mod wide_small;
 pub(crate) use wide_small::Work;
 
@@ -2171,6 +2177,8 @@ impl Shadow {
             tail_zeroed: AtomicBool::new(false),
             bufobj_mirror: Mutex::new(None),
             bufobj_unsent: std::sync::atomic::AtomicU32::new(0),
+            bufobj_watched: Mutex::default(),
+            card_writes: AtomicBool::new(false),
             readback: None,
             held: Default::default(),
             slab: None,
@@ -2379,6 +2387,12 @@ impl Shadow {
         Some(shadow)
     }
 
+    pub(crate) fn card_may_write(&self) {
+        if !self.card_writes.load(Ordering::Relaxed) {
+            self.card_writes.store(true, Ordering::Release);
+        }
+    }
+
     fn inside(&self, address: usize, len: usize) -> (usize, usize) {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let from = address.clamp(start, end);
@@ -2403,6 +2417,7 @@ impl Shadow {
             if self.pieces {
                 crate::pieces::gpu_written(address, len);
             }
+            self.card_may_write();
             list.hold_copy(self);
             if self.readback.is_some() {
                 list.note_readback(self, address as usize, len as usize);
@@ -3488,6 +3503,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
 }
 
 pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
+    lock_opens(object);
     let start = object.start as u64;
     let gone: Vec<Arc<Shadow>> = {
         let mut map = buffers_mut();
@@ -3509,22 +3525,48 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
     }
 }
 
-pub(crate) fn object_written_queued(object: &Arc<crate::bufobj::Object>) -> (crate::bufobj::Closed, u64) {
+fn copy_of(object: &Arc<crate::bufobj::Object>) -> Option<Arc<Shadow>> {
     let start = object.start as u64;
-    let shadow = {
-        let map = buffers();
-        map.range((start, 0)..=(start, usize::MAX))
-            .find(|(_, e)| e.object.as_ref().is_some_and(|o| Arc::ptr_eq(o, object)))
-            .and_then(|(_, e)| e.shadow.clone())
-            .filter(|s| s.uploaded.is_some())
-    };
-    match shadow {
+    let map = buffers();
+    map.range((start, 0)..=(start, usize::MAX))
+        .find(|(_, e)| e.object.as_ref().is_some_and(|o| Arc::ptr_eq(o, object)))
+        .and_then(|(_, e)| e.shadow.clone())
+        .filter(|s| s.uploaded.is_some())
+}
+
+#[inline]
+pub(crate) fn compares_wait() -> bool {
+    #[cfg(not(feature = "diagnostics"))]
+    return later::wait();
+    #[cfg(feature = "diagnostics")]
+    false
+}
+
+pub(crate) fn lock_opens(object: &Arc<crate::bufobj::Object>) {
+    #[cfg(not(feature = "diagnostics"))]
+    later::settle(object);
+    #[cfg(feature = "diagnostics")]
+    let _ = object;
+}
+
+pub(crate) fn object_written_queued(object: &Arc<crate::bufobj::Object>) -> (crate::bufobj::Closed, u64) {
+    match copy_of(object) {
         Some(shadow) => (crate::bufobj::Closed::Sent, owned_upload(&shadow, Upload::Written)),
         None => (crate::bufobj::Closed::BeforeUse, 0),
     }
 }
 
 pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufobj::Closed {
+    #[cfg(not(feature = "diagnostics"))]
+    if later::wanted()
+        && bufobj_lean()
+        && object.in_class()
+        && let Some(shadow) = copy_of(object)
+        && (BUFOBJ_DIFF_MIN..=BUFOBJ_DIFF_MAX).contains(&shadow.len)
+        && later::leave(&shadow)
+    {
+        return crate::bufobj::Closed::Sent;
+    }
     object_written_queued(object).0
 }
 
@@ -3812,6 +3854,12 @@ fn first_sends(
 }
 
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) -> u64 {
+    owned_upload_answered(shadow, why, compare::Answer::Ask)
+}
+
+fn owned_upload_answered(shadow: &Arc<Shadow>, why: Upload, answer: compare::Answer) -> u64 {
+    #[cfg(feature = "diagnostics")]
+    let _ = answer;
     let direct = direct_ptr(shadow);
     if matches!(why, Upload::Written)
         && let Some(object) = &shadow.uploaded
@@ -3819,7 +3867,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) -> u64 {
         if object.in_class() && (BUFOBJ_DIFF_MIN..=BUFOBJ_DIFF_MAX).contains(&shadow.len) {
             #[cfg(not(feature = "diagnostics"))]
             if bufobj_lean() {
-                if let Some(queued) = owned_upload_bufobj_lean(shadow, object, direct) {
+                if let Some(queued) = owned_upload_bufobj_lean(shadow, object, direct, answer) {
                     wait_unsent(shadow);
                     return queued;
                 }
@@ -3833,19 +3881,129 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) -> u64 {
         }
         clear_bufobj_mirror(shadow);
     }
+    #[cfg(not(feature = "diagnostics"))]
+    if matches!(why, Upload::Written)
+        && shadow.taken
+        && shadow.readback.is_none()
+        && compare::taken_on()
+        && let Some(queued) = taken_upload_written(shadow, direct)
+    {
+        return queued;
+    }
+    let (queued, readable) = owned_upload_whole(shadow, why, direct);
+    if !readable && shadow.taken {
+        shadow.bufobj_watched.lock().unwrap_or_else(|e| e.into_inner()).lost();
+    }
+    queued
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn taken_upload_written(shadow: &Arc<Shadow>, direct: Option<*mut u8>) -> Option<u64> {
+    let (start, len) = (shadow.start as usize, shadow.len as usize);
+    let (mut pages, mut runs) = (Vec::new(), Vec::new());
+    let mut watched = shadow.bufobj_watched.lock().unwrap_or_else(|e| e.into_inner());
+    let card_writes = shadow.card_writes.load(Ordering::Acquire);
+    let now = compare::to_send(&mut watched, start, len, card_writes, &mut pages, &mut runs)?;
+    if runs.len() > BUFOBJ_MAX_SPANS {
+        runs = vec![(runs[0].0, runs[runs.len() - 1].1)];
+    }
+    let dirty = compare::bytes(&runs);
+    if dirty < len {
+        if dirty == 0 {
+            watched.taken(now);
+            return Some(0);
+        }
+        if taken_upload_runs(shadow, direct, &runs, dirty) {
+            watched.taken(now);
+            OWNED_UPLOADS[Upload::Written as usize * 2].fetch_add(1, Ordering::Relaxed);
+            OWNED_UPLOADS[Upload::Written as usize * 2 + 1].fetch_add(dirty as u64, Ordering::Relaxed);
+            return Some(dirty as u64);
+        }
+    }
+    let (queued, readable) = owned_upload_whole(shadow, Upload::Written, direct);
+    if queued == 0 || !readable {
+        watched.lost();
+    } else {
+        watched.taken(now);
+    }
+    Some(queued)
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn taken_upload_runs(shadow: &Arc<Shadow>, direct: Option<*mut u8>, runs: &[(usize, usize)], dirty: usize) -> bool {
+    let start = shadow.start as usize;
+    let read = |at: usize, into: &mut [u8]| {
+        let readable = crate::host::read_title((start + at) as *const u8, into);
+        if !readable {
+            into.fill(0);
+        }
+        readable
+    };
+    let mut readable = true;
+    if let Some(ptr) = direct {
+        let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        for &(a, b) in runs {
+            readable &= read(a, unsafe { std::slice::from_raw_parts_mut(ptr.add(a), b - a) });
+        }
+        std::sync::atomic::fence(Ordering::SeqCst);
+        DIRECT_UPLOADS[1].fetch_add(dirty as u64, Ordering::Relaxed);
+        OWNED_WAITING.store(true, Ordering::Release);
+        drop(sends);
+        return readable;
+    }
+    let mut made: Option<crate::staging::Made> = None;
+    loop {
+        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        match sends.staging.cut_from(dirty as u64, &mut made) {
+            Ok(piece) => {
+                let crate::staging::Piece { buffer: upload, offset, data, arena, own_bytes } = piece;
+                let into = unsafe { std::slice::from_raw_parts_mut(data, dirty) };
+                let mut done = 0;
+                let mut parts = Vec::with_capacity(runs.len());
+                for &(a, b) in runs {
+                    readable &= read(a, &mut into[done..done + (b - a)]);
+                    parts.push((a as u64, offset + done as u64, (b - a) as u64));
+                    done += b - a;
+                }
+                sends.sends.push(OwnedSend {
+                    copy: shadow.clone(),
+                    upload,
+                    spans: OwnedSpans::Parts(parts),
+                    tail: 0,
+                    arena,
+                    own_bytes,
+                });
+                OWNED_WAITING.store(true, Ordering::Release);
+                drop(sends);
+                drop(made);
+                return readable;
+            }
+            Err(want) => {
+                drop(sends);
+                drop(made.take());
+                match want.make() {
+                    Some(m) => made = Some(m),
+                    None => return false,
+                }
+            }
+        }
+    }
+}
+
+fn owned_upload_whole(shadow: &Arc<Shadow>, why: Upload, direct: Option<*mut u8>) -> (u64, bool) {
     if direct.is_some() {
         let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-        owned_upload_held(sends, None, shadow, why);
-        return shadow.len;
+        let readable = owned_upload_held(sends, None, shadow, why);
+        return (shadow.len, readable);
     }
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
-                owned_upload_held(sends, Some(piece), shadow, why);
+                let readable = owned_upload_held(sends, Some(piece), shadow, why);
                 drop(made);
-                return shadow.len;
+                return (shadow.len, readable);
             }
             Err(want) => {
                 drop(sends);
@@ -3854,7 +4012,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) -> u64 {
                     Some(m) => made = Some(m),
                     None => {
                         no_upload(shadow);
-                        return 0;
+                        return (0, true);
                     }
                 }
             }
@@ -3864,7 +4022,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) -> u64 {
 
 #[cfg(not(feature = "diagnostics"))]
 fn bufobj_unchanged(shadow: &Shadow) -> bool {
-    const STEP: usize = 64 << 10;
+    let step = compare_step();
     thread_local! {
         static BESIDE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -3877,10 +4035,10 @@ fn bufobj_unchanged(shadow: &Shadow) -> bool {
     }
     BESIDE.with(|beside| {
         let mut beside = beside.borrow_mut();
-        beside.resize(STEP, 0);
+        beside.resize(step, 0);
         let mut at = 0usize;
         while at < prev.len() {
-            let n = STEP.min(prev.len() - at);
+            let n = step.min(prev.len() - at);
             let src = (shadow.start as usize + at) as *const u8;
             if !crate::host::read_title(src, &mut beside[..n]) || beside[..n] != prev[at..at + n] {
                 return false;
@@ -3889,6 +4047,55 @@ fn bufobj_unchanged(shadow: &Shadow) -> bool {
         }
         true
     })
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn compare_step() -> usize {
+    static STEP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *STEP.get_or_init(|| {
+        let kb = std::env::var("LEILA_COMPARE_STEP_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|kb| kb.is_power_of_two() && (4..=256).contains(kb))
+            .unwrap_or(64);
+        const _: () = assert!((4 << 10) % BUFOBJ_DIFF_BLOCK == 0);
+        kb << 10
+    })
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn compare_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let configured = *ON.get_or_init(|| {
+        let on = leila_core::switch::on("LEILA_COMPARE_IN_PLACE");
+        tracing::info!(on, "buffer objects: closes compared in place (LEILA_COMPARE_IN_PLACE)");
+        on
+    });
+    configured != crate::flip::on(crate::flip::COMPARE_IN_PLACE)
+}
+
+pub(crate) static COMPARED_IN_PLACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+static IN_PLACE_FAULTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+fn in_place_fault() {
+    let faults = IN_PLACE_FAULTS.fetch_add(1, Ordering::Relaxed) + 1;
+    if faults.is_power_of_two() {
+        tracing::info!(faults, "buffer objects: a compare in place met a page that was gone");
+    }
+}
+
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+fn add_span(spans: &mut Vec<(usize, usize)>, a: usize, b: usize) {
+    if let Some(last) = spans.last_mut()
+        && a <= last.1 + BUFOBJ_DIFF_BLOCK
+    {
+        last.1 = b;
+    } else {
+        spans.push((a, b));
+    }
 }
 
 #[cfg(not(feature = "diagnostics"))]
@@ -3929,52 +4136,37 @@ fn owned_upload_bufobj_lean(
     shadow: &Arc<Shadow>,
     object: &Arc<crate::bufobj::Object>,
     direct: Option<*mut u8>,
+    answer: compare::Answer,
 ) -> Option<u64> {
-    const STEP: usize = 64 << 10;
-    const _: () = assert!(STEP % BUFOBJ_DIFF_BLOCK == 0);
+    compare::take_owed().iter().for_each(upload_again);
+    let step = compare_step();
     thread_local! {
-        static BESIDE: std::cell::RefCell<(Vec<u8>, Vec<(usize, usize)>)> =
-            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        static BESIDE: std::cell::RefCell<(Vec<u8>, [Vec<(usize, usize)>; 3])> =
+            const { std::cell::RefCell::new((Vec::new(), [const { Vec::new() }; 3])) };
     }
     let len = shadow.len as usize;
     BESIDE.with(|beside| {
         let mut beside = beside.borrow_mut();
-        let (beside, spans) = &mut *beside;
-        beside.resize(STEP, 0);
+        let (beside, [spans, pages, runs]) = &mut *beside;
         spans.clear();
+        let start = shadow.start as usize;
+        let once = compare::once(start, len);
+        let begun = compare::counting().then(std::time::Instant::now);
+        let read;
         {
             let mut mirror = shadow.bufobj_mirror.lock().unwrap_or_else(|e| e.into_inner());
             let prev = mirror.as_deref_mut().filter(|p| p.len() == len)?;
-            let mut at = 0usize;
-            let mut readable = true;
-            while at < len {
-                let n = STEP.min(len - at);
-                let cur = &mut beside[..n];
-                if !crate::host::read_title((shadow.start as usize + at) as *const u8, cur) {
-                    readable = false;
-                    break;
-                }
-                let was = &mut prev[at..at + n];
-                let mut pos = 0usize;
-                while pos < n {
-                    let Some(off) = first_difference(&was[pos..], &cur[pos..]) else {
-                        break;
-                    };
-                    let diff = pos + off;
-                    let a = diff - diff % BUFOBJ_DIFF_BLOCK;
-                    let b = (a + BUFOBJ_DIFF_BLOCK).min(n);
-                    was[a..b].copy_from_slice(&cur[a..b]);
-                    let (a, b) = (at + a, at + b);
-                    if let Some(last) = spans.last_mut()
-                        && a <= last.1 + BUFOBJ_DIFF_BLOCK
-                    {
-                        last.1 = b;
-                    } else {
-                        spans.push((a, b));
-                    }
-                    pos = b - at;
-                }
-                at += n;
+            if compare::left_out(len, object.bind()) {
+                compare::owe(shadow);
+                return Some(0);
+            }
+            let mut watched = shadow.bufobj_watched.lock().unwrap_or_else(|e| e.into_inner());
+            let asked = compare::to_compare(&mut watched, start, len, answer, pages, runs);
+            read = compare::bytes(runs);
+            let how = compare::How::new(once, step, compare_in_place());
+            let readable = compare::walk(start, prev, runs, how, beside, spans);
+            if readable && let Some(asked) = asked {
+                watched.taken(asked);
             }
             if !readable {
                 if let Some(old) = mirror.take() {
@@ -3986,8 +4178,10 @@ fn owned_upload_bufobj_lean(
                 shadow.bufobj_unsent.fetch_add(1, Ordering::AcqRel);
             }
         }
+        compare::took(begun);
+        compare::compared(start, len, object.bind(), object.lock_open(), read, once, spans);
         if crate::faultlog::on() {
-            crate::faultlog::compared(len, spans.iter().map(|&(a, b)| b - a).sum());
+            crate::faultlog::compared(read, spans.iter().map(|&(a, b)| b - a).sum());
         }
         if spans.is_empty() {
             crate::bufobj::sent_partial(object, &[], 0);
@@ -4306,7 +4500,8 @@ fn owned_upload_held(
     piece: Option<crate::staging::Piece>,
     shadow: &Arc<Shadow>,
     why: Upload,
-) {
+) -> bool {
+    let mut readable = true;
     let len = shadow.len;
     let (data, send) = match piece {
         Some(crate::staging::Piece { buffer, offset, data, arena, own_bytes }) => {
@@ -4317,7 +4512,7 @@ fn owned_upload_held(
             None => {
                 drop(sends);
                 no_upload(shadow);
-                return;
+                return false;
             }
         },
     };
@@ -4341,6 +4536,7 @@ fn owned_upload_held(
             {
                 if !crate::host::read_title(shadow.start as *const u8, into) {
                     into.fill(0);
+                    readable = false;
                 }
                 crate::bufobj::sent(object, why, into);
             }
@@ -4355,6 +4551,10 @@ fn owned_upload_held(
                 crate::copyback::readbacks::sent_up(rb, &beside);
             } else if !crate::host::read_title(shadow.start as *const u8, into) {
                 into.fill(0);
+                readable = false;
+            }
+            if crate::traffic::same_on() {
+                crate::traffic::seen(crate::traffic::TAKEN, shadow.start as usize, len as usize);
             }
             if !matches!(why, Upload::Readback) {
                 let i = why as usize * 2;
@@ -4368,7 +4568,7 @@ fn owned_upload_held(
         DIRECT_UPLOADS[usize::from(shadow.uploaded.is_none())].fetch_add(len, Ordering::Relaxed);
         OWNED_WAITING.store(true, Ordering::Release);
         drop(sends);
-        return;
+        return readable;
     };
     let first = shadow.unzeroed && !shadow.tail_zeroed.swap(true, Ordering::Relaxed);
     let tail = if first { unfilled_tail(shadow.host_shape().0, len) } else { 0 };
@@ -4381,6 +4581,7 @@ fn owned_upload_held(
         own_bytes,
     });
     OWNED_WAITING.store(true, Ordering::Release);
+    readable
 }
 
 fn unfilled_tail(width: u64, len: u64) -> u64 {
@@ -4388,6 +4589,8 @@ fn unfilled_tail(width: u64, len: u64) -> u64 {
 }
 
 pub(crate) fn owned_sends_waiting() -> bool {
+    #[cfg(not(feature = "diagnostics"))]
+    later::settle_all();
     OWNED_WAITING.load(Ordering::Acquire)
 }
 
@@ -4938,7 +5141,9 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             entry.shadow = Some(copy.clone());
             drop(map);
             match sends {
-                Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
+                Some((sends, piece)) => {
+                    owned_upload_held(sends, piece, &copy, Upload::First);
+                }
                 None if first => {
                     if direct_ptr(&copy).is_none() {
                         no_upload(&copy);

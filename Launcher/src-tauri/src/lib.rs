@@ -13,6 +13,7 @@ mod journal;
 mod launch;
 mod latewarp;
 mod paths;
+mod picture;
 mod prereqs;
 mod presets;
 mod saves;
@@ -205,10 +206,10 @@ async fn import_official(accept: bool, shared: State<'_, Arc<Shared>>) -> Result
     let official = config::release_config();
     Config::update(|c| {
         if let Some(o) = official.filter(|o| o.options.validate().is_ok()) {
-            let old = o.settings_version;
+            c.settings_version = o.settings_version;
             c.set_options(o.options);
             c.presets = o.presets;
-            presets::upgrade(c, old, specs());
+            presets::upgrade(c);
             c.theme = o.theme;
             c.my_pc = o.my_pc.or(c.my_pc.take());
             c.show_picker &= c.my_pc.is_none();
@@ -242,11 +243,12 @@ fn preset(name: String) -> Graphics {
 fn recommended(tier: Option<String>) -> Result<Options, String> {
     let cfg = Config::load();
     let mut options = if tier.as_deref() == Some("reset") { Config::first().options } else { cfg.options };
-    let preset = match tier.as_deref() {
-        None | Some("reset") => presets::recommend(&hardware::facts_of(specs())).0,
-        Some(id) => presets::find(id).ok_or("That preset does not exist.")?,
-    };
-    presets::apply(preset, &mut options, &mut cfg.presets.clone());
+    let facts = hardware::facts_of(specs());
+    match tier.as_deref() {
+        Some("reset") => presets::start(&mut options, &mut cfg.presets.clone(), &facts),
+        None => presets::apply(presets::recommend(&facts).0, &mut options, &mut cfg.presets.clone()),
+        Some(id) => presets::apply(presets::find(id).ok_or("That preset does not exist.")?, &mut options, &mut cfg.presets.clone()),
+    }
     Ok(options)
 }
 
@@ -297,18 +299,18 @@ fn launcher_profile(path: String, import: bool) -> Result<Options, String> {
 fn first_start() {
     if let Ok(Some(false)) = Config::repair() {
         let _ = Config::update(|cfg| {
-            presets::apply(presets::recommend(&hardware::facts_of(specs())).0, &mut cfg.options, &mut cfg.presets);
+            presets::start(&mut cfg.options, &mut cfg.presets, &hardware::facts_of(specs()));
             cfg.show_picker = true;
         });
     }
     if Config::exists() {
         if Config::load().settings_version < config::SETTINGS_VERSION {
-            let _ = Config::update(|cfg| presets::upgrade(cfg, cfg.settings_version, specs()));
+            let _ = Config::update(presets::upgrade);
         }
         return;
     }
     let mut cfg = Config::first();
-    presets::apply(presets::recommend(&hardware::facts_of(specs())).0, &mut cfg.options, &mut cfg.presets);
+    presets::start(&mut cfg.options, &mut cfg.presets, &hardware::facts_of(specs()));
     cfg.show_picker = true;
     cfg.offer_import = config::release_data().is_some();
     let _ = cfg.save();
@@ -551,7 +553,7 @@ pub fn run() {
             presets::presets_status,
             presets::presets_apply,
             presets::presets_undo,
-            presets::presets_keep,
+            presets::presets_reset,
             recommended,
             pc_picker,
             preview_pc,

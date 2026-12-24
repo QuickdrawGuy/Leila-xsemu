@@ -161,7 +161,13 @@ fn existing_ini_stays_live_and_ultra_quality_reuses_the_upscaler() {
     assert_eq!(rr(&cfg), "0");
     download::fake_ray_reconstruction(&cfg.nvidia_dir());
     assert_eq!(rr(&cfg), "1");
-    assert_eq!(cfg.options.dlss, "console");
+    assert_eq!(cfg.options.dlss, "ultraquality");
+    let grid = |cfg: &Config| launch::environment(cfg, &nv).into_iter().filter(|(k, v)| k == "LEILA_ALPHA_RESOLVE_GRID" && v == "1").count();
+    let mut both = cfg.clone();
+    both.options.graphics.extras.insert("clean-glass".into());
+    assert_eq!((grid(&cfg), grid(&both)), (1, 1));
+    both.options.fixes.insert("LEILA_SAFE_PICTURE".into(), true);
+    assert_eq!(grid(&both), 1);
     std::fs::remove_dir_all(&cfg.install_dir).unwrap();
 }
 

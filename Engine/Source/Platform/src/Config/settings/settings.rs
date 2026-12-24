@@ -1,5 +1,6 @@
 mod extra;
 mod file;
+mod flip;
 mod look;
 mod menu;
 pub mod pause;
@@ -163,6 +164,7 @@ const LOD_KEY: &str = "object_detail_distance";
 static LOD_WANT: AtomicU32 = AtomicU32::new(0);
 static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
+static DRAW: Mutex<DrawScale> = Mutex::new(DrawScale::NEW);
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn menu_open() -> bool {
@@ -554,7 +556,9 @@ fn env_with(s: &Setting, var: &str, lookup: &dyn Fn(&str) -> Option<String>) -> 
                 t.parse::<f64>().ok().filter(|v| range.contains(v))
             }
         },
-        Target::FoveationEdge => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::FoveationEdge | Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => {
+            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
+        }
         Target::DlssNr => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
@@ -644,7 +648,9 @@ fn ours(target: Target, value: Option<f64>) {
             };
             leila_core::i18n::set_language(tag);
         }
-        Target::Field { .. } | Target::OutputSize { .. } => {}
+        Target::CrowdDensity => crate::population::ask(crate::population::Who::People, value),
+        Target::TrafficDensity => crate::population::ask(crate::population::Who::Vehicles, value),
+        Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
 
@@ -697,7 +703,13 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => leila_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => leila_gpu::nvapi::status(),
         Target::FsrRayRegeneration => leila_gpu::ray_regen::status(),
-        Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::CrowdDensity => crate::population::status(crate::population::Who::People),
+        Target::TrafficDensity => crate::population::status(crate::population::Who::Vehicles),
+        Target::Language
+        | Target::FirstPerson
+        | Target::Field { .. }
+        | Target::OutputSize { .. }
+        | Target::DrawScale => String::new(),
     }
 }
 
@@ -1170,6 +1182,79 @@ fn note_lod(o: &Opt) {
     }
 }
 
+const DRAW_KEYS: [&str; 3] = [LOD_KEY, "grass_lod", "small_cull_threshold"];
+
+fn draw_scaled(key: &str, base: f64, scale: f64) -> f64 {
+    const LEAST: f64 = 0.25;
+    const MOST: f64 = 4.0;
+    if key == "small_cull_threshold" {
+        (base / scale).min(MOST.max(base))
+    } else {
+        (base * scale).max(LEAST.min(base))
+    }
+}
+
+struct DrawScale {
+    put: [Option<(u32, u32)>; DRAW_KEYS.len()],
+    used: bool,
+}
+
+impl DrawScale {
+    const NEW: DrawScale = DrawScale { put: [None; DRAW_KEYS.len()], used: false };
+
+    fn target(key: &str) -> Option<Target> {
+        SETTINGS.iter().find(|d| d.key == key).map(|d| d.target)
+    }
+
+    unsafe fn undo(&self, block: *mut u8) {
+        for (key, put_in) in DRAW_KEYS.iter().zip(self.put) {
+            let (Some((base, scaled)), Some(target)) = (put_in, Self::target(key)) else { continue };
+            unsafe {
+                if get(block, target).is_some_and(|v| (v as f32).to_bits() == scaled) {
+                    put(block, target, f64::from(f32::from_bits(base)));
+                }
+            }
+        }
+    }
+
+    unsafe fn apply(&mut self, block: *mut u8, scale: f64) -> Option<f64> {
+        let on = scale < 1.0;
+        self.used |= on;
+        if !self.used {
+            return None;
+        }
+        let mut hold = None;
+        for (key, put_in) in DRAW_KEYS.iter().zip(&mut self.put) {
+            let Some(target) = Self::target(key) else { continue };
+            let Some(base) = (unsafe { get(block, target) }) else { continue };
+            let v = if on { draw_scaled(key, base, scale) } else { base };
+            *put_in = on.then(|| ((base as f32).to_bits(), (v as f32).to_bits()));
+            if on {
+                unsafe { put(block, target, v) };
+            }
+            if lod_option(key) {
+                hold = Some(v);
+            }
+        }
+        hold
+    }
+}
+
+fn draw_scale(opts: &[Opt]) -> f64 {
+    opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::written).unwrap_or(1.0)
+}
+
+unsafe fn draw_scale_in(block: *mut u8, opts: &[Opt]) {
+    let mut draw = DRAW.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = unsafe { draw.apply(block, draw_scale(opts)) } {
+        lod_want(Some(v));
+    }
+}
+
+unsafe fn draw_scale_out(block: *mut u8) {
+    unsafe { DRAW.lock().unwrap_or_else(|e| e.into_inner()).undo(block) };
+}
+
 fn lod_hold(want: u32, at: usize) -> Option<u32> {
     if want == 0 || at == 0 {
         return None;
@@ -1330,6 +1415,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::FsrRayRegeneration
+            | Target::DrawScale
+            | Target::CrowdDensity
+            | Target::TrafficDensity
             | Target::Language => None,
         }
     }
@@ -1381,6 +1469,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::FsrRayRegeneration
+            | Target::DrawScale
+            | Target::CrowdDensity
+            | Target::TrafficDensity
             | Target::Language => {}
         }
     }
@@ -1409,6 +1500,7 @@ pub unsafe fn applying(block: *mut u8) {
             }
         );
     }
+    unsafe { draw_scale_out(block) };
     let safe = SafeLimits::from_env();
     let mut ours = Vec::new();
     for o in &mut s.opts {
@@ -1470,6 +1562,10 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
+    unsafe { draw_scale_in(block, &s.opts) };
+    if first && draw_scale(&s.opts) < 1.0 {
+        ours.push(format!("draw_scale {}%", (draw_scale(&s.opts) * 100.0).round()));
+    }
     for o in s.opts.iter().filter(|o| o.def.key == "frame_rate") {
         if let Some(cap) = unsafe { get(block, o.def.target) } {
             leila_gpu::frame::set_cap(cap as u32);
@@ -1502,7 +1598,8 @@ pub unsafe fn asking(manager: usize) {
 unsafe fn hand_over(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
-    if !QUEUED.load(Ordering::Acquire) {
+    let flipping = leila_gpu::flip::settings_wait();
+    if !QUEUED.load(Ordering::Acquire) && !flipping {
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -1519,11 +1616,16 @@ unsafe fn hand_over(manager: usize) {
         count::held();
         return;
     }
+    let flipping = flipping && flip::queue(s);
+    if !flipping && !QUEUED.load(Ordering::Acquire) {
+        return;
+    }
     let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
     let block = copy.as_mut_ptr().cast::<u8>();
     unsafe {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
+    unsafe { draw_scale_out(block) };
     let mut given = Vec::new();
     let safe = SafeLimits::from_env();
     for o in &mut s.opts {
@@ -1532,7 +1634,9 @@ unsafe fn hand_over(manager: usize) {
         };
         o.running = pick;
         note_lod(o);
-        if o.def.target.in_block() {
+        if o.def.target == Target::DrawScale {
+            given.push(format!("{}={}", o.def.key, o.number(o.written().unwrap_or(1.0))));
+        } else if o.def.target.in_block() {
             let written = o.written();
             if o.def.key == "frame_rate" {
                 let rate = written.or(o.title);
@@ -1551,9 +1655,13 @@ unsafe fn hand_over(manager: usize) {
             }
         }
     }
+    unsafe { draw_scale_in(block, &s.opts) };
     QUEUED.store(false, Ordering::Release);
     drop(guard);
     if given.is_empty() {
+        if flipping {
+            flip::report(&given, true);
+        }
         return;
     }
     let changed = unsafe {
@@ -1564,6 +1672,9 @@ unsafe fn hand_over(manager: usize) {
     };
     #[cfg(feature = "diagnostics")]
     count::given(changed & 1 != 0);
+    if flipping {
+        flip::report(&given, changed & 1 != 0);
+    }
     leila_core::say!(
         "settings       given at once to the title's settings manager ({}): {}{}",
         thread(),
@@ -1591,10 +1702,10 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
 
-    use leila_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
+    use leila_game::settings::{BLOCK_SIZE, Kind, Page, SETTINGS, Setting, Target, When, size_of};
 
     use super::{
-        LOD_KEY, LOD_WANT, Opt, Pick, SafeLimits, State, applying, auto_output_size, env, env_with, file, floor,
+        DRAW_KEYS, DrawScale, draw_scale, draw_scaled, LOD_KEY, LOD_WANT, Opt, Pick, SafeLimits, State, applying, auto_output_size, env, env_with, file, floor,
         get, held_value, is_auto_resolution, legacy_ui_size, lod_hold, lod_say, menu, note_lod, parse, put,
         rr_hit_guide, rt_default_with, state,
     };
@@ -2073,6 +2184,90 @@ mod tests {
             host: None,
         });
         assert_eq!(LOD_WANT.load(Ordering::Relaxed), 0);
+    }
+
+    struct Fields(Vec<u128>);
+
+    impl Fields {
+        fn new(values: [f64; 3]) -> Fields {
+            let mut f = Fields(vec![0u128; BLOCK_SIZE.div_ceil(16)]);
+            f.set(values);
+            f
+        }
+        fn block(&mut self) -> *mut u8 {
+            self.0.as_mut_ptr().cast()
+        }
+        fn set(&mut self, values: [f64; 3]) {
+            for (key, v) in DRAW_KEYS.iter().zip(values) {
+                unsafe { put(self.block(), DrawScale::target(key).unwrap(), v) };
+            }
+        }
+        fn get(&mut self) -> [f32; 3] {
+            DRAW_KEYS.map(|key| unsafe { get(self.block(), DrawScale::target(key).unwrap()) }.unwrap() as f32)
+        }
+        fn round(&mut self, draw: &mut DrawScale, scale: f64, then: impl FnOnce(&mut Fields)) -> Option<f32> {
+            unsafe { draw.undo(self.block()) };
+            then(self);
+            unsafe { draw.apply(self.block(), scale) }.map(|v| v as f32)
+        }
+    }
+
+    #[test]
+    fn draw_scale_arithmetic() {
+        assert_eq!(DRAW_KEYS.map(|key| draw_scaled(key, 1.0, 0.5)), [0.5, 0.5, 2.0]);
+        assert_eq!(draw_scaled(LOD_KEY, 2.0, 0.75), 1.5);
+        assert_eq!(draw_scaled("grass_lod", 0.25, 0.5), 0.25);
+        assert_eq!(draw_scaled("grass_lod", 0.1, 0.5), 0.1);
+        assert_eq!(draw_scaled("small_cull_threshold", 4.0, 0.5), 4.0);
+        assert_eq!(draw_scaled("small_cull_threshold", 8.0, 0.5), 8.0);
+        assert_eq!(draw_scaled("small_cull_threshold", 0.0, 0.5), 0.0);
+        for def in DRAW_KEYS.map(|key| SETTINGS.iter().find(|d| d.key == key).unwrap()) {
+            assert!(matches!(def.target, Target::Field { kind: Kind::F32, .. }), "{}", def.key);
+        }
+    }
+
+    #[test]
+    fn draw_scale_is_never_applied_twice_and_goes_back_exactly() {
+        let own = [1.0, f64::from(0.8f32), 1.0];
+        let bits = |v: [f32; 3]| v.map(f32::to_bits);
+        let (mut draw, mut f) = (DrawScale::NEW, Fields::new(own));
+        let untouched = f.0.clone();
+
+        assert_eq!(f.round(&mut draw, 1.0, |_| ()), None);
+        assert_eq!((&f.0, draw.used), (&untouched, false));
+
+        for _ in 0..3 {
+            assert_eq!(f.round(&mut draw, 0.5, |f| assert_eq!(bits(f.get()), bits(own.map(|v| v as f32)))), Some(0.5));
+            assert_eq!(f.get(), [0.5, 0.4, 2.0]);
+        }
+        assert_eq!(f.round(&mut draw, 0.8, |_| ()), Some(0.8));
+        assert_eq!(f.get()[2], 1.25);
+        assert_eq!(f.round(&mut draw, 0.5, |f| f.set([2.0, 0.5, 2.0])), Some(1.0));
+        assert_eq!(f.get(), [1.0, 0.25, 4.0]);
+        f.set([1.5, 0.8, 3.0]);
+        assert_eq!(f.round(&mut draw, 0.5, |_| ()), Some(0.75));
+        assert_eq!(f.round(&mut draw, 0.5, |f| f.set(own)), Some(0.5));
+        for _ in 0..2 {
+            assert_eq!(f.round(&mut draw, 1.0, |_| ()), Some(1.0));
+            assert_eq!(f.0, untouched);
+        }
+    }
+
+    #[test]
+    fn the_new_settings_default_to_the_titles_own() {
+        for (key, count) in [("draw_scale", 6), ("crowd_density", 8), ("traffic_density", 8)] {
+            let def = SETTINGS.iter().find(|d| d.key == key).unwrap();
+            assert_eq!((def.page, def.when, def.choices.len()), (Page::Untested, When::Now, count));
+            assert_eq!(def.target.layer_default(), Some("100%"));
+            for c in def.choices {
+                assert_eq!(c.text, format!("{}%", (c.value * 100.0).round()), "{key}");
+            }
+            let o = Opt { def, wanted: None, running: None, queued: None, title: None, env: None, host: None };
+            assert_eq!((o.written(), draw_scale(&[o])), (None, 1.0));
+        }
+        let def = SETTINGS.iter().find(|d| d.key == "draw_scale").unwrap();
+        let half = Opt { def, wanted: Some(0), running: Some(0), queued: None, title: None, env: None, host: None };
+        assert_eq!(draw_scale(&[half]), 0.5);
     }
 
     fn resolution_from_env(lookup: &[(&str, Option<&str>)]) -> Option<(String, f64)> {

@@ -450,7 +450,7 @@ pub struct Install {
     newest: u64,
 }
 
-const APPS: &[&str] = &["larp", "vodka", "xeis", "chud", "fox", "leila", "ception"];
+const APPS: &[&str] = &["larp", "xeis", "chud", "fox", "leila", "ception"];
 const SKIP: &[&str] = &[
     "windows", "windows.old", "programdata", "appdata", "system volume information", "recovery", "perflogs", "windowsapps",
     "node_modules", "target", "msocache", "windows kits", "microsoft visual studio", "microsoft sdks",
@@ -459,7 +459,6 @@ const PER_DIR: usize = 5000;
 
 fn app_name(folder: &str) -> String {
     match folder.to_ascii_lowercase().as_str() {
-        "app.skuza.vodka" => "VODKA".into(),
         "app.zxroxies.xeisport" => "Larp-Xies".into(),
         "larp" => "larp (shared folder)".into(),
         _ => folder.into(),
@@ -503,10 +502,11 @@ impl Scan {
         for app in std::fs::read_dir(base).into_iter().flatten().flatten() {
             let folder = app.file_name().to_string_lossy().into_owned();
             let lower = folder.to_ascii_lowercase();
-            if !APPS.iter().any(|k| lower.contains(k)) || !app.metadata().is_ok_and(|m| m.is_dir() && !linked(&m)) {
+            let known = APPS.iter().any(|k| lower.contains(k));
+            if !(known || app.path().join("launcher-config.json").is_file()) || !app.metadata().is_ok_and(|m| m.is_dir() && !linked(&m)) {
                 continue;
             }
-            let name = app_name(&folder);
+            let name = if known { app_name(&folder) } else { "Another launcher".into() };
             self.probe(&app.path(), &name);
             for file in std::fs::read_dir(app.path()).into_iter().flatten().flatten().take(200) {
                 if Instant::now() > self.deadline {
@@ -902,11 +902,11 @@ mod tests {
         version(&user("Windows/Larp/data"), A, 1, b"x", 100);
         version(&user("Leila/data/data"), A, 1, b"x", 100);
         let appdata = root.join("appdata");
-        let vodka = root.join("elsewhere/vodka-data");
-        version(&vodka.join("7952987A/saves").join(XUID).join(SCID), A, 1, b"x", 300);
-        std::fs::create_dir_all(appdata.join("app.skuza.vodka")).unwrap();
-        let config = format!(r#"{{"paths": {{"dataDir": "{}"}}}}"#, vodka.display().to_string().replace('\\', "\\\\"));
-        std::fs::write(appdata.join("app.skuza.vodka/launcher-config.json"), config).unwrap();
+        let other = root.join("elsewhere/other-data");
+        version(&other.join("7952987A/saves").join(XUID).join(SCID), A, 1, b"x", 300);
+        std::fs::create_dir_all(appdata.join("app.other.launcher")).unwrap();
+        let config = format!(r#"{{"paths": {{"dataDir": "{}"}}}}"#, other.display().to_string().replace('\\', "\\\\"));
+        std::fs::write(appdata.join("app.other.launcher/launcher-config.json"), config).unwrap();
 
         let mut scan = Scan::new(Duration::from_secs(10));
         scan.configs(&appdata);
@@ -914,7 +914,7 @@ mod tests {
         let own = user("Leila/data/data").parent().unwrap().parent().unwrap().canonicalize().ok();
         let found = scan.installs(own);
         let names: Vec<&str> = found.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(names, ["VODKA", "Larp"]);
+        assert_eq!(names, ["Another launcher", "Larp"]);
         assert_eq!(found[1].slots, 1);
 
         let mut late = Scan::new(Duration::ZERO);

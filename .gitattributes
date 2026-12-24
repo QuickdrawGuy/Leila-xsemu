@@ -1,3 +1,4 @@
+Engine/Source/Shader/src/identity/*.txt -text
 Engine/Source/Shader/src/**/*.rs text eol=lf
 Engine/Source/Graphics/src/shader_cache.rs text eol=lf
 Engine/Source/Formats/src/bcpack.rs -text

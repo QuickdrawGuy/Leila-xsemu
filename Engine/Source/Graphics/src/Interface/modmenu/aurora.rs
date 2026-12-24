@@ -1,10 +1,9 @@
-
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Line {
-    Item { text: String, detail: String, state: Option<bool>, picked: bool },
+    Item { text: String, detail: String, state: Option<bool>, picked: bool, icon: char },
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -18,6 +17,7 @@ pub(super) struct View {
     pub note: String,
     pub keys: Vec<(String, String)>,
     pub subtitle: String,
+    pub scroll: Option<(usize, usize)>,
 }
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Glyph {
@@ -381,7 +381,8 @@ fn paint(view: &View, scale: usize, font: Option<&'static Font>, segoe: bool) ->
             break;
         }
         match line {
-            Line::Item { text, detail, state, picked } => {
+            Line::Item { text, detail, state, picked, .. } => {
+                let detail = detail.trim_start_matches(super::STARS);
                 let h = 15;
                 if *picked {
                     cv.rounded(PAD, y, WIDTH - 2 * PAD, h, PICKED);

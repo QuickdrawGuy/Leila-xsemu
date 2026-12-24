@@ -64,51 +64,55 @@ fn build() -> &'static [u8; 32] {
                 "LEILA_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        let mut hash = blake3::Hasher::new();
-        for source in leila_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-            let kept = keyless_stripped(source);
-            let source = kept.as_str();
-            if crate::root_srv::hash_original(&mut hash, source) {
-                continue;
-            }
-            hash.update(&(source.len() as u64).to_le_bytes());
-            hash.update(source.as_bytes());
-        }
-        hash.update(&limit.to_le_bytes());
-        crate::descriptor::host::probe_view_limit();
-        hash.update(&leila_shader::emit::view_heap_limit().to_le_bytes());
-        hash.update(&leila_shader::emit::view_title_limit().to_le_bytes());
-        hash.update(&[u8::from(leila_shader::emit::host_uses_wave32())]);
-        hash.update(&leila_shader::emit::host_float_bits().to_le_bytes());
-        hash.update(&[u8::from(leila_shader::emit::host_nvidia())]);
-        hash.update(&[u8::from(leila_shader::emit::host_amd())]);
-        hash.update(&[u8::from(leila_shader::emit::host_wine())]);
-        if !leila_shader::emit::host_inline_rt() {
-            hash.update(b"no host inline ray queries");
-        }
-        hash.update(&[u8::from(leila_shader::emit::host_intel())]);
-        hash.update(&[u8::from(leila_shader::emit::host_rdna2())]);
-        if !leila_shader::emit::host_barycentrics() {
-            hash.update(b"NO_BARYCENTRICS\0");
-        }
-        if leila_shader::emit::host_intel() {
-            hash.update(b"INTEL_FORMS\0");
-        }
-        hash.update(&[u8::from(leila_shader::emit::host_ray_queries())]);
-        for name in leila_shader::SWITCHES {
-            if !build_hashes_switch(name) {
-                continue;
-            }
-            hash.update(name.as_bytes());
-            hash.update(b"=");
-            if let Some(value) = std::env::var_os(name) {
-                hash.update(value.as_encoded_bytes());
-            }
-            hash.update(&[0]);
-        }
-        hash.update(&leila_shader::emit::shader_opt().to_le_bytes());
-        *hash.finalize().as_bytes()
+        leila_shader::identity::build_key(&settings(limit, &|_| false))
     })
+}
+
+fn older_builds() -> &'static [[u8; 32]] {
+    static BUILDS: OnceLock<Vec<[u8; 32]>> = OnceLock::new();
+    BUILDS.get_or_init(|| {
+        let limit = leila_shader::emit::loop_limit();
+        let set: Vec<&str> = leila_shader::NAME_KEYED_SWITCHES
+            .iter()
+            .copied()
+            .filter(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+            .collect();
+        (1..1usize << set.len())
+            .map(|some| {
+                let valued = |name: &str| set.iter().position(|s| *s == name).is_some_and(|i| some >> i & 1 == 1);
+                leila_shader::identity::build_key(&settings(limit, &valued))
+            })
+            .collect()
+    })
+}
+
+fn settings(limit: u32, valued: &dyn Fn(&str) -> bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut add = |bytes: &[u8]| out.extend_from_slice(bytes);
+    add(&limit.to_le_bytes());
+    crate::descriptor::host::probe_view_limit();
+    add(&leila_shader::emit::view_heap_limit().to_le_bytes());
+    add(&leila_shader::emit::view_title_limit().to_le_bytes());
+    add(&[u8::from(leila_shader::emit::host_uses_wave32())]);
+    add(&leila_shader::emit::host_float_bits().to_le_bytes());
+    add(&[u8::from(leila_shader::emit::host_nvidia())]);
+    add(&[u8::from(leila_shader::emit::host_amd())]);
+    add(&[u8::from(leila_shader::emit::host_wine())]);
+    if !leila_shader::emit::host_inline_rt() {
+        add(b"no host inline ray queries");
+    }
+    add(&[u8::from(leila_shader::emit::host_intel())]);
+    add(&[u8::from(leila_shader::emit::host_rdna2())]);
+    if !leila_shader::emit::host_barycentrics() {
+        add(b"NO_BARYCENTRICS\0");
+    }
+    if leila_shader::emit::host_intel() {
+        add(b"INTEL_FORMS\0");
+    }
+    add(&[u8::from(leila_shader::emit::host_ray_queries())]);
+    hash_switches(&mut add, |name| std::env::var_os(name), valued);
+    add(&leila_shader::emit::shader_opt().to_le_bytes());
+    out
 }
 
 pub(crate) fn learn_from_removal(programs: &[u64]) {
@@ -314,6 +318,7 @@ fn translation(
             cache,
             id,
             build(),
+            older_builds(),
             leila_shader::emit::host_uses_wave32(),
             leila_shader::emit::differs_by_diagnostics(container),
             &leila_shader::emit::rules_for(container),
@@ -327,13 +332,18 @@ fn translation(
     }
 }
 
-struct Translate<F> {
+struct Translate<F, O> {
     id: &'static str,
     translate: F,
+    older: O,
     ran: AtomicBool,
 }
 
-impl<F: Fn(&[u8], NativeMeta) -> Result<(HostShader, NativeMeta), String> + Send + Sync> Converter for Translate<F> {
+impl<F, O> Converter for Translate<F, O>
+where
+    F: Fn(&[u8], NativeMeta) -> Result<(HostShader, NativeMeta), String> + Send + Sync,
+    O: Fn(&dyn Converter, &[u8]) -> Option<Vec<u8>> + Send + Sync,
+{
     fn id(&self) -> &'static str {
         self.id
     }
@@ -341,6 +351,9 @@ impl<F: Fn(&[u8], NativeMeta) -> Result<(HostShader, NativeMeta), String> + Send
         2
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        if let Some(entry) = (self.older)(self, input) {
+            return Ok(entry);
+        }
         self.ran.store(true, Ordering::Relaxed);
         let meta = meta_for(input);
         let (shader, meta) = (self.translate)(input, meta).map_err(anyhow::Error::msg)?;
@@ -353,6 +366,7 @@ fn cached(
     cache: &Cache,
     id: &'static str,
     build: &[u8; 32],
+    older: &[[u8; 32]],
     wave32: bool,
     diagnostics: bool,
     rules: &[u8; 32],
@@ -366,6 +380,13 @@ fn cached(
     let converter = Translate {
         id,
         translate,
+        older: |converter: &dyn Converter, input: &[u8]| {
+            older.iter().find_map(|build| {
+                let parts: [&[u8]; 6] = [build, &wave, &diag, rules, &learned, input];
+                let at = cache.path_for(&leila_pipeline::CacheKey::from_parts(converter, &parts));
+                std::fs::read(at).ok().filter(|bytes| decode_entry(bytes).is_some())
+            })
+        },
         ran: AtomicBool::new(false),
     };
     let packed_at = cache.path_for(&leila_pipeline::CacheKey::from_parts(
@@ -727,6 +748,7 @@ fn page_boundary_shader_cache_replays_dispatch() {
             cache,
             "shader.dxil",
             build,
+            &[],
             emit::host_uses_wave32(),
             emit::differs_by_diagnostics(container),
             &emit::rules_for(container),
@@ -798,7 +820,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
         let misses = AtomicUsize::new(0);
         for (i, &c) in containers.iter().enumerate() {
             let tag = i as u8;
-            let (got, _meta) = cached(&cache, "shader.dxil", &build_digest, true, false, &rules[i], c, |_, meta| {
+            let (got, _meta) = cached(&cache, "shader.dxil", &build_digest, &[], true, false, &rules[i], c, |_, meta| {
                 misses.fetch_add(1, Ordering::Relaxed);
                 Ok((stub(tag), meta))
             })
@@ -841,6 +863,168 @@ mod rule_switch_tests {
         assert!(build_hashes_switch("LEILA_WHOLE_QUAD_READS"));
     }
 }
-fn keyless_stripped(source: &str) -> String {
-    source.split_inclusive('\n').filter(|l| !l.trim_end().ends_with("// LEILA_KEYLESS")).collect()
+fn hash_switches(
+    add: &mut dyn FnMut(&[u8]),
+    value_of: impl Fn(&str) -> Option<std::ffi::OsString>,
+    valued: &dyn Fn(&str) -> bool,
+) {
+    for name in leila_shader::SWITCHES {
+        if !build_hashes_switch(name) {
+            continue;
+        }
+        add(name.as_bytes());
+        add(b"=");
+        if (!leila_shader::NAME_KEYED_SWITCHES.contains(name) || valued(name))
+            && let Some(value) = value_of(name)
+        {
+            add(value.as_encoded_bytes());
+        }
+        add(&[0]);
+    }
+}
+
+#[cfg(test)]
+mod name_keyed_switch_tests {
+    use super::{build_hashes_switch, hash_switches};
+
+    type Set = [(&'static str, &'static str)];
+
+    fn value(set: &Set, name: &str) -> Option<std::ffi::OsString> {
+        set.iter().find(|s| s.0 == name).map(|s| s.1.into())
+    }
+
+    fn key(set: &Set) -> [u8; 32] {
+        let mut hash = blake3::Hasher::new();
+        hash_switches(&mut |b| drop(hash.update(b)), |name| value(set, name), &|_| false);
+        *hash.finalize().as_bytes()
+    }
+
+    fn key_before(set: &Set) -> [u8; 32] {
+        let mut hash = blake3::Hasher::new();
+        for name in leila_shader::SWITCHES {
+            if !build_hashes_switch(name) {
+                continue;
+            }
+            hash.update(name.as_bytes());
+            hash.update(b"=");
+            if let Some(value) = value(set, name) {
+                hash.update(value.as_encoded_bytes());
+            }
+            hash.update(&[0]);
+        }
+        *hash.finalize().as_bytes()
+    }
+
+    #[test]
+    fn a_name_keyed_switch_leaves_the_build_key_as_it_was() {
+        let off = key(&[]);
+        assert_eq!(off, key_before(&[]));
+        for &name in leila_shader::NAME_KEYED_SWITCHES {
+            for value in ["1", "on", "0", ""] {
+                assert_eq!(key(&[(name, value)]), off, "{name}={value}");
+            }
+            assert_ne!(key_before(&[(name, "1")]), off, "{name}");
+        }
+    }
+
+    #[test]
+    fn every_other_switch_is_keyed_as_before() {
+        for &name in leila_shader::SWITCHES {
+            if leila_shader::NAME_KEYED_SWITCHES.contains(&name) {
+                continue;
+            }
+            let set = [(name, "1")];
+            assert_eq!(key(&set), key_before(&set), "{name}");
+            assert_eq!(key(&set) != key(&[]), build_hashes_switch(name), "{name}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn an_older_builds_entry_is_taken_over_without_a_translation() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("leila-shader-older-{}-{unique}", std::process::id()));
+    let cache = Cache::open(&dir).expect("open cache");
+    let made = AtomicU64::new(0);
+    let ask = |build: u8, older: &[[u8; 32]], rules: u8| {
+        cached(&cache, "shader.dxil", &[build; 32], older, true, false, &[rules; 32], b"program", |_, meta| {
+            made.fetch_add(1, Ordering::Relaxed);
+            Ok((leila_shader::emit::host::stub_ps(), meta))
+        })
+        .expect("cached lookup")
+        .0
+    };
+    let count = || made.load(Ordering::Relaxed);
+    let first = ask(1, &[], 0);
+    assert_eq!(count(), 1);
+    assert_eq!(ask(2, &[[9; 32], [1; 32]], 0), first);
+    assert_eq!(count(), 1, "taken over");
+    assert_eq!(ask(2, &[], 0), first);
+    assert_eq!(count(), 1, "kept under the current key");
+    ask(2, &[[1; 32]], 5);
+    assert_eq!(count(), 2, "other rules: translated");
+    ask(3, &[], 0);
+    assert_eq!(count(), 3, "another build: translated");
+    std::fs::remove_dir_all(dir).expect("remove test cache");
+}
+
+#[cfg(test)]
+#[test]
+fn the_entries_are_written_as_before() {
+    let shader = HostShader {
+        stage: HwStage::Ps,
+        dxil: vec![1, 2, 3],
+        user_data: vec![UserData { index: 4, root: RootType::Other(0x110), slot: 2, dword: 8 }],
+        samplers: vec![[5, 6, 7, 8]],
+        static_samplers: vec![StaticSampler {
+            filter: 9,
+            address: [10, 11, 12],
+            mip_lod_bias: 0.5,
+            max_anisotropy: 13,
+            comparison: 14,
+            border: 15,
+            min_lod: 1.5,
+            max_lod: 2.5,
+        }],
+        root_cbvs: vec![16],
+        root_srvs: vec![17, 18],
+        root_uavs: vec![19],
+        root_indexed_views: vec![RootIndexedView {
+            table_slot: 20,
+            constant_slot: 21,
+            constant_dword: 22,
+            byte_offset: 23,
+            shift: 24,
+        }],
+        half_views: vec![(25, 26)],
+        half_accesses: 27,
+        lds_meetings: [28, 29],
+        constant_reads: vec![(30, 31, 32, 33)],
+        slot_views: vec![(34, 35)],
+    };
+    let meta = NativeMeta {
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 36,
+            lower_bound: 37,
+            stride: 38,
+            dwords: 39,
+            user_data: 40,
+            slot: 41,
+        }],
+        stores: true,
+        stores_by_address: false,
+        stores_images: true,
+        threads: Some([42, 43, 44]),
+        depth_first: true,
+        builder_spilled: false,
+    };
+    let entry = encode_entry(&shader, &meta);
+    assert_eq!(blake3::hash(&entry).to_hex().as_str(), "c202322f08e7393788d593134ca8a8572b34ea56161151a6dd7146d48622302a");
+    assert_eq!(decode_entry(&entry), Some((shader, meta)));
 }

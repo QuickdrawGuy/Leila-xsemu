@@ -27,7 +27,8 @@ pub(crate) fn keyed(digest: [u8; 32], hash: u64) -> [u8; 32] {
         return digest;
     }
     let mut h = blake3::Hasher::new();
-    h.update(&digest).update(super::super::SCOPED_CUBE_ARRAY.as_bytes());
+    h.update(&digest);
+    crate::identity::CUBE_ARRAY.feed(&mut h);
     *h.finalize().as_bytes()
 }
 

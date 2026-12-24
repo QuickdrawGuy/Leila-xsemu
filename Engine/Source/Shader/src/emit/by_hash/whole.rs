@@ -15,6 +15,12 @@
     (0xce79e9eba7ae0348, Rule::LanePairs),
     (0x20b78ee12ecdb57d, Rule::LanePairs),
     (0xf133e35efed2a48a, Rule::LanePairs),
+    (0x89ed0b981f99573c, Rule::LanePairs),
+    (0xda903250b26c2b55, Rule::LanePairs),
+    (0x2e92491c2ae5472b, Rule::LanePairs),
+    (0x77095215a4b360e5, Rule::LanePairs),
+    (0xc9da71da40af2e28, Rule::LanePairs),
+    (0xc06aa62112ffba4c, Rule::LanePairs),
 
     (0x0a5ecfee6b79e13b, Rule::WaveWide),
     (0xbc76_c37f_9fa3_672b, Rule::WaveWide),

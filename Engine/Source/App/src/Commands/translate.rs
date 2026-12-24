@@ -487,6 +487,11 @@ fn translate_program(
                     Ok(mut shader) => {
                         *counter(t, p.stage, 1) += 1;
                         emitted = true;
+                        if let Some((at, what)) = emit::half_wave_results()
+                            && t.list
+                        {
+                            t.lines.push(format!("{}  per-half wave results: {what} at {at:#x}", label()));
+                        }
                         let [by_quad, on] = emit::live_quads_lowered();
                         if by_quad + on > 0 {
                             t.live_quads += 1;
@@ -521,6 +526,12 @@ fn translate_program(
                                 dir.join(format!("{hash}.{:?}.host.dxil", shader.stage)),
                                 &shader.dxil,
                             );
+                            if dump_layout() {
+                                let _ = std::fs::write(
+                                    dir.join(format!("{hash}.{:?}.layout", shader.stage)),
+                                    shader_replace::layout_id(&shader),
+                                );
+                            }
                         }
                         check(shader, t, checks, label);
                     }
@@ -967,6 +978,11 @@ mod host_max_wave_tests {
 fn dump_dir() -> Option<&'static Path> {
     static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     DIR.get_or_init(|| std::env::var_os("LEILA_TRANSLATE_DUMP").map(std::path::PathBuf::from)).as_deref()
+}
+
+fn dump_layout() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| leila_core::switch::on("LEILA_TRANSLATE_LAYOUT"))
 }
 
 fn dump_only() -> Option<&'static [String]> {

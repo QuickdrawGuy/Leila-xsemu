@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::draw::{IndexView, VertexView};
+use crate::ownmem::PACKED;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
@@ -178,6 +179,9 @@ fn release_refs(refs: Vec<usize>) {
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
     words: Vec<u64>,
+    short: bool,
+    saved: usize,
+    bare: bool,
     refs: Vec<usize>,
     last_ref: usize,
     closed: bool,
@@ -213,6 +217,7 @@ impl Front {
             recording.abandoned.store(true, Release);
         }
         self.words.clear();
+        self.saved = 0;
         self.last_ref = 0;
         let refs = std::mem::take(&mut self.refs);
         if !refs.is_empty() {
@@ -227,6 +232,10 @@ impl Front {
         self.unrecorded.clear();
         self.closed = false;
         self.submitted = false;
+        self.short = crate::ownmem::words_on();
+        if std::mem::take(&mut self.bare) {
+            self.words = if self.short { last_word_buf() } else { take_word_buf() };
+        }
         self.retain(pipeline);
         self.put(RESET, &[pipeline as u64]);
     }
@@ -238,7 +247,43 @@ impl Front {
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
-        if self.words.len() >= chunk() {
+        if self.words.len() + self.saved >= chunk() {
+            self.hand_over();
+        }
+    }
+
+    #[inline]
+    fn put_plain(&mut self, op: u64, args: &[u64], wide: u32) {
+        if !self.short {
+            return self.put(op, args);
+        }
+        if self.closed || self.recording.is_none() {
+            return;
+        }
+        let at = self.words.len();
+        crate::ownmem::pack(&mut self.words, op, args, wide);
+        self.wrote_short(at, args.len() + 1);
+    }
+
+    #[inline]
+    fn put_short(&mut self, op: u64, half: u32, args: &[u64], blob: &[u8], full: usize) {
+        if self.closed || self.recording.is_none() {
+            return;
+        }
+        let at = self.words.len();
+        let blob_words = blob.len().div_ceil(8);
+        self.words.push(op | PACKED | ((args.len() + blob_words) as u64) << 16 | u64::from(half) << 32);
+        self.words.extend_from_slice(args);
+        let from = self.words.len();
+        self.words.resize(from + blob_words, 0);
+        unsafe { std::ptr::copy_nonoverlapping(blob.as_ptr(), self.words.as_mut_ptr().add(from).cast(), blob.len()) };
+        self.wrote_short(at, full);
+    }
+
+    #[inline]
+    fn wrote_short(&mut self, at: usize, full: usize) {
+        self.saved += full.saturating_sub(self.words.len() - at);
+        if self.words.len() + self.saved >= chunk() {
             self.hand_over();
         }
     }
@@ -259,7 +304,7 @@ impl Front {
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
-        if self.words.len() >= chunk() {
+        if self.words.len() + self.saved >= chunk() {
             self.hand_over();
         }
     }
@@ -269,8 +314,14 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
-        let fresh = take_word_buf();
+        self.bare = self.short && self.closed;
+        let fresh = match (self.short, self.closed) {
+            (false, _) => take_word_buf(),
+            (true, false) => last_word_buf(),
+            (true, true) => Vec::new(),
+        };
         let words = std::mem::replace(&mut self.words, fresh);
+        crate::ownmem::handed(&words, std::mem::take(&mut self.saved));
         let word_count = words.len() as u64;
         let refs = std::mem::take(&mut self.refs);
         recording.handed.fetch_add(1, Release);
@@ -368,6 +419,7 @@ fn take_word_buf() -> Vec<u64> {
         }
     }
     if n == 0 {
+        crate::ownmem::fresh();
         return Vec::with_capacity(chunk() + 256);
     }
     let first = pulled[0].take().unwrap();
@@ -382,6 +434,11 @@ fn take_word_buf() -> Vec<u64> {
         });
     }
     first
+}
+
+fn last_word_buf() -> Vec<u64> {
+    let last = held(&WORDS).take();
+    last.unwrap_or_else(take_word_buf)
 }
 
 fn give_back(streams: Vec<Vec<u64>>) {
@@ -513,12 +570,15 @@ fn set_thread_priority_os(handle: usize, is_self: bool, level: i32) -> bool {
 struct WorkerCtrl {
     handle: usize,
     boosted: bool,
+    over: bool,
 }
 
 #[repr(align(64))]
 struct WorkerSlot {
     epoch: AtomicU64,
     boosted: AtomicBool,
+    over_since: AtomicU64,
+    rest: std::sync::atomic::AtomicI32,
     ctrl: Mutex<WorkerCtrl>,
 }
 
@@ -527,7 +587,9 @@ impl WorkerSlot {
         Self {
             epoch: AtomicU64::new(0),
             boosted: AtomicBool::new(false),
-            ctrl: Mutex::new(WorkerCtrl { handle: 0, boosted: false }),
+            over_since: AtomicU64::new(0),
+            rest: std::sync::atomic::AtomicI32::new(0),
+            ctrl: Mutex::new(WorkerCtrl { handle: 0, boosted: false, over: false }),
         }
     }
 
@@ -562,12 +624,50 @@ impl WorkerSlot {
             self.boosted.store(false, Release);
             return false;
         }
-        if set_thread_priority_os(ctrl.handle, is_self, 1) {
+        let over = crate::flip::take_over();
+        let level = if over { 15 } else { crate::flip::wanted_translator() };
+        if set_thread_priority_os(ctrl.handle, is_self, level) {
             ctrl.boosted = true;
+            if over {
+                ctrl.over = true;
+                self.over_since.store(crate::host::now_us().max(1), Release);
+            }
             true
         } else {
+            if over {
+                crate::flip::leave_over(None, false);
+            }
             self.boosted.store(false, Release);
             false
+        }
+    }
+
+    #[inline]
+    fn step_down(&self) {
+        let since = self.over_since.load(Acquire);
+        if since == 0 {
+            return;
+        }
+        let stayed = crate::host::now_us().saturating_sub(since);
+        if stayed < crate::flip::OVER_US || !set_thread_priority_os(0, true, crate::flip::after_over()) {
+            return;
+        }
+        self.over_since.store(0, Release);
+        let over = std::mem::take(&mut held(&self.ctrl).over);
+        if over {
+            crate::flip::leave_over(Some(stayed), true);
+        }
+    }
+
+    #[inline]
+    fn rest(&self) {
+        let rest = crate::flip::resting_translator();
+        if rest == self.rest.load(Relaxed) || self.is_boosted() {
+            return;
+        }
+        if set_thread_priority_os(0, true, rest) {
+            self.rest.store(rest, Relaxed);
+            crate::flip::rests_at(rest);
         }
     }
 
@@ -580,13 +680,20 @@ impl WorkerSlot {
             self.boosted.store(false, Release);
             return false;
         }
-        let restored =
-            set_thread_priority_os(ctrl.handle, true, 0) || (ctrl.handle != 0 && set_thread_priority_os(0, true, 0));
+        let rest = crate::flip::resting_translator();
+        let restored = set_thread_priority_os(ctrl.handle, true, rest)
+            || (ctrl.handle != 0 && set_thread_priority_os(0, true, rest));
         if !restored {
             drop(ctrl);
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| tracing::warn!("deferred lists: could not restore normal worker priority"));
             return false;
+        }
+        self.rest.store(rest, Relaxed);
+        crate::flip::rests_at(rest);
+        if std::mem::take(&mut ctrl.over) {
+            let since = self.over_since.swap(0, AcqRel);
+            crate::flip::leave_over(Some(crate::host::now_us().saturating_sub(since)), false);
         }
         ctrl.boosted = false;
         self.boosted.store(false, Release);
@@ -781,14 +888,13 @@ impl Recording {
         }
         let by_size = largest_first();
         let mut completed = 0usize;
-        let mut prev: Option<(Vec<u64>, bool)> = None;
+        let mut prev: Option<(Option<Vec<u64>>, u64, bool)> = None;
         let mut back: This = std::ptr::null();
         loop {
             let (chunk, wake_done) = {
                 let mut inner = held(&self.inner);
-                if let Some((done_chunk, closed)) = prev.take() {
-                    let done_words = done_chunk.len() as u64;
-                    inner.kept.push(done_chunk);
+                if let Some((done_chunk, done_words, closed)) = prev.take() {
+                    inner.kept.extend(done_chunk);
                     self.translated.fetch_add(1, Release);
                     if sched_on {
                         self.translated_words.fetch_add(done_words, Release);
@@ -816,9 +922,7 @@ impl Recording {
                         let Some(next_chunk) = next_chunk else {
                             return None;
                         };
-                        prev = Some((next_chunk, false));
-                        let (c, _) = prev.take().unwrap();
-                        (c, false)
+                        (next_chunk, false)
                     } else {
                         completed += 1;
                         if sched_on
@@ -874,8 +978,19 @@ impl Recording {
             {
                 WORKER_SLOTS[s].boost_if_epoch(ep, true);
             }
-            let (_calls, closed) = translate(back, &chunk, &self.abandoned);
-            prev = Some((chunk, closed));
+            if let Some((s, _)) = active_epoch {
+                WORKER_SLOTS[s].step_down();
+            }
+            let (_calls, closed) = crate::clear::timed(worker, || translate(back, &chunk, &self.abandoned));
+            let words = chunk.len() as u64;
+            let chunk = if crate::ownmem::words_on() {
+                held(&WORDS).keep(chunk);
+                crate::ownmem::early();
+                None
+            } else {
+                Some(chunk)
+            };
+            prev = Some((chunk, words, closed));
         }
     }
 }
@@ -986,6 +1101,7 @@ fn start() {
             if fast_cores {
                 crate::host::frame_thread();
             }
+            crate::clear::translator();
             let demand = match sched_mode {
                 Some(SchedPriority::Demand) => {
                     disable_thread_power_throttling();
@@ -1043,6 +1159,9 @@ fn start() {
                             && (!recording.required.load(Acquire) || SUBMITTING.load(Acquire) == 0)
                         {
                             WORKER_SLOTS[slot].ensure_normal();
+                        }
+                        if demand {
+                            WORKER_SLOTS[slot].rest();
                         }
                         match recording.run_slice(Some(slot)) {
                             Some(next) => recording = next,
@@ -1204,6 +1323,7 @@ pub(crate) fn submitted(lists: &[This], mut early: Option<&mut crate::queue::Ear
         if let Some(rec) = first_claimed {
             run_here(rec, waiting.is_some());
         }
+        let mut copies_ahead = if crate::flip::on(crate::flip::COPIES_AHEAD) { 2 } else { 0 };
         loop {
             pending.retain(|r| !r.done());
             if pending.is_empty() {
@@ -1245,6 +1365,10 @@ pub(crate) fn submitted(lists: &[This], mut early: Option<&mut crate::queue::Ear
                 for rec in &pending {
                     boost_owner(rec);
                 }
+            }
+            if copies_ahead != 0 && crate::host::copies_ahead() {
+                copies_ahead -= 1;
+                continue;
             }
             let target = &pending[0];
             let inner = held(&target.inner);
@@ -1382,6 +1506,7 @@ pub(crate) fn reading(i: u32) -> Option<std::sync::RwLockReadGuard<'static, ()>>
 }
 
 trait Word: Copy {
+    const WIDE: bool = size_of::<Self>() == 8;
     fn word(self) -> u64;
     fn unword(w: u64) -> Self;
     #[inline]
@@ -1424,14 +1549,18 @@ impl Word for f32 {
 macro_rules! plain {
     ($($op:ident $name:ident = $was:path, ($($a:ident: $t:ty),*);)*) => {
         #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
+        #[derive(Clone, Copy)]
         #[repr(u64)]
         enum Plain { $($op),* , END }
         $(extern "system" fn $name(this: This $(, $a: $t)*) {
             let f = front(this);
             $(Word::retain($a, f);)*
-            f.put(Plain::$op as u64, &[$(Word::word($a)),*]);
+            const WIDE: u32 = crate::ownmem::wide([$(<$t as Word>::WIDE),*]);
+            f.put_plain(Plain::$op as u64, &[$(Word::word($a)),*], WIDE);
         })*
-        #[inline]
+        const SHAPES: [(usize, u32); Plain::END as usize] =
+            [$(([$(<$t as Word>::WIDE),*].len(), crate::ownmem::wide([$(<$t as Word>::WIDE),*]))),*];
+        #[inline(always)]
         fn run_plain(op: u64, list: This, w: &[u64]) -> bool {
             match op {
                 $(n if n == Plain::$op as u64 => {
@@ -1478,6 +1607,13 @@ plain! {
     WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64, flags: u32);
     SYNC_CACHE sync_cache = super::sync_cache, (flags: u32, control: u32, address: u64, size: u64);
     SYNC_WAIT sync_wait = super::sync_wait, (flags: u32, control: u32, address: u64, size: u64);
+    SHADING_RATE shading_rate_written = super::shading_rate, (rate: u32);
+}
+
+extern "system" fn shading_rate(this: This, rate: u32) {
+    if crate::feed::clock_log_all() {
+        shading_rate_written(this, rate);
+    }
 }
 
 const fn after(n: u64) -> u64 {
@@ -1558,6 +1694,7 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
         return std::ptr::null_mut();
     }
     let f = front(this);
+    crate::ownmem::block(len);
     let mut block = vec![0u8; len];
     let start = block.as_mut_ptr();
     let place = unsafe { start.add(start.align_offset(align)) };
@@ -1667,7 +1804,12 @@ extern "system" fn heaps(this: This, count: u32, items: *const This) {
 }
 fn constants(this: This, op: u64, slot: u32, count: u32, values: *const u32, offset: u32) {
     let count = if values.is_null() { 0 } else { count };
-    front(this).put_with(
+    let f = front(this);
+    if f.short && slot < 1 << 8 && count < 1 << 8 && offset < 1 << 16 {
+        let values = bytes_of(values, count as usize);
+        return f.put_short(op, slot | count << 8 | offset << 16, &[], values, 3 + values.len().div_ceil(8));
+    }
+    f.put_with(
         op,
         &[u64::from(slot) | u64::from(offset) << 32, u64::from(count)],
         &[bytes_of(values, count as usize)],
@@ -1682,7 +1824,13 @@ extern "system" fn graphics_constants(this: This, slot: u32, count: u32, values:
 
 fn bind_table(this: This, compute: bool, slot: u32, handle: u64) {
     let noted = crate::tablefill::noted(handle);
-    front(this).put(
+    let f = front(this);
+    if f.short && slot < 1 << 16 {
+        let half = u32::from(compute) | u32::from(noted.is_some()) << 1 | slot << 2;
+        let args = [handle, noted.unwrap_or(0)];
+        return f.put_short(TABLE, half, &args[..1 + usize::from(noted.is_some())], &[], 4);
+    }
+    f.put(
         TABLE,
         &[u64::from(compute) | u64::from(noted.is_some()) << 1 | u64::from(slot) << 32, handle, noted.unwrap_or(0)],
     );
@@ -1696,7 +1844,12 @@ extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
 
 fn root_view(this: This, compute: bool, uav: bool, slot: u32, address: u64) {
     let size = state::root_size(compute, uav, slot, address);
-    front(this).put(ROOT_VIEW, &[u64::from(compute) | u64::from(slot) << 32, address, size]);
+    let f = front(this);
+    if f.short && slot < 1 << 16 {
+        let args = [address, size];
+        return f.put_short(ROOT_VIEW, u32::from(compute) | slot << 1, &args[..1 + usize::from(size != 0)], &[], 4);
+    }
+    f.put(ROOT_VIEW, &[u64::from(compute) | u64::from(slot) << 32, address, size]);
 }
 extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
     root_view(this, true, false, slot, address);
@@ -1814,11 +1967,92 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
+#[inline]
+fn in_full<'a>(op: u64, head: u64, w: &[u64], full: &'a mut [u64; crate::ownmem::MOST_ARGS]) -> &'a [u64] {
+    let half = head >> 32;
+    let more = w.get(1).copied().unwrap_or(0);
+    match op {
+        TABLE => full[..3].copy_from_slice(&[half & 3 | half >> 2 << 32, w[0], more]),
+        ROOT_VIEW => full[..3].copy_from_slice(&[half & 1 | half >> 1 << 32, w[0], more]),
+        _ => {
+            let (count, wide) = SHAPES[op as usize];
+            return crate::ownmem::unpack(head, w, count, wide, full);
+        }
+    }
+    &full[..3]
+}
+
+fn is_draw(op: u64) -> bool {
+    [Plain::DRAW, Plain::DRAW_INDEXED, Plain::DISPATCH_MESH, Plain::DISPATCH_MESH_X].iter().any(|&d| d as u64 == op)
+}
+
+fn passed_over(list: This) -> bool {
+    let state = unsafe { &(*list.cast::<List>()).state };
+    state.lock().unwrap_or_else(|e| e.into_inner()).may_pass_over()
+}
+
+#[inline(never)]
+fn short_call(list: This, head: u64, w: &[u64]) {
+    let op = head & 0xffff & !PACKED;
+    if matches!(op, COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS) {
+        let half = (head >> 32) as u32;
+        let (slot, count, offset) = (half & 0xff, half >> 8 & 0xff, half >> 16);
+        let values = at(w, 0, count as usize);
+        if op == COMPUTE_CONSTANTS {
+            state::compute_constants(list, slot, count, values, offset);
+        } else {
+            state::graphics_constants(list, slot, count, values, offset);
+        }
+        return;
+    }
+    let mut full = [0u64; crate::ownmem::MOST_ARGS];
+    let w = in_full(op, head, w, &mut full);
+    match op {
+        TABLE => made_table(list, w),
+        ROOT_VIEW => made_root_view(list, w),
+        _ => _ = run_plain(op, list, w),
+    }
+}
+
+#[inline]
+fn made_table(list: This, w: &[u64]) {
+    let (compute, noted, slot) = (w[0] & 1 != 0, w[0] & 2 != 0, (w[0] >> 32) as u32);
+    let (handle, layout) = (w[1], noted.then_some(w[2]));
+    with_state(list, |_, s| s.set_table_noted(compute, slot, handle, layout));
+}
+
+#[inline]
+fn made_root_view(list: This, w: &[u64]) {
+    let (compute, slot) = (w[0] & 1 != 0, (w[0] >> 32) as u32);
+    let (address, size) = (w[1], w[2]);
+    with_state(list, |_, s| s.set_view(compute, slot, address, size));
+}
+
 fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = abandoned.load(Acquire);
+    let unbound = crate::flip::on(crate::flip::LISTS_UNBOUND);
     while i < stream.len() {
-        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        let head = stream[i];
+        if head & PACKED != 0 {
+            let len = (head >> 16 & 0xffff) as usize;
+            let w = &stream[i + 1..(i + 1 + len).min(stream.len())];
+            i += 1 + len;
+            calls += 1;
+            if calls % 64 == 0 {
+                skip = abandoned.load(Acquire);
+            }
+            if skip {
+                continue;
+            }
+            if unbound && is_draw(head & 0xffff & !PACKED) && passed_over(list) {
+                crate::ownmem::passed();
+                continue;
+            }
+            short_call(list, head, w);
+            continue;
+        }
+        let (op, len) = (head & 0xffff, (head >> 16) as usize);
         let w = &stream[i + 1..(i + 1 + len).min(stream.len())];
         i += 1 + len;
         calls += 1;
@@ -1835,6 +2069,10 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             continue;
         }
         if skip && op != CLOSE && op != RESET {
+            continue;
+        }
+        if unbound && is_draw(op) && passed_over(list) {
+            crate::ownmem::passed();
             continue;
         }
         if run_plain(op, list, w) {
@@ -1880,16 +2118,8 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             GRAPHICS_CONSTANTS => {
                 state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
             }
-            TABLE => {
-                let (compute, noted, slot) = (w[0] & 1 != 0, w[0] & 2 != 0, (w[0] >> 32) as u32);
-                let (handle, layout) = (w[1], noted.then_some(w[2]));
-                with_state(list, |_, s| s.set_table_noted(compute, slot, handle, layout));
-            }
-            ROOT_VIEW => {
-                let (compute, slot) = (w[0] & 1 != 0, (w[0] >> 32) as u32);
-                let (address, size) = (w[1], w[2]);
-                with_state(list, |_, s| s.set_view(compute, slot, address, size));
-            }
+            TABLE => made_table(list, w),
+            ROOT_VIEW => made_root_view(list, w),
             INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
             VERTEX_BUFFERS => {
                 let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
@@ -2011,7 +2241,7 @@ const MINE: [(usize, *const ()); 56] = [
     (33, super::ignored_state as *const ()),
     (34, super::ignored_state as *const ()),
     (73, super::ignored_state as *const ()),
-    (124, super::ignored_state as *const ()),
+    (124, shading_rate as *const ()),
 ];
 
 #[cfg(test)]
@@ -2138,6 +2368,7 @@ mod table_lock_tests {
 #[cfg(test)]
 mod upload_tests {
     use super::super::*;
+    use super::{COMPUTE_CONSTANTS, GRAPHICS_CONSTANTS, PACKED, ROOT_VIEW, TABLE};
 
     fn closed_list() -> Box<List> {
         let host = std::sync::OnceLock::new();
@@ -2177,6 +2408,78 @@ mod upload_tests {
         unsafe { std::ptr::write_bytes(place, 0xab, 100) };
         assert_eq!(list.thin.unrecorded.len(), 1);
         assert!(list.thin.words.is_empty(), "nothing is written down on a closed list");
+    }
+
+    fn calls(stream: &[u64]) -> Vec<(u64, Vec<u64>)> {
+        let (mut i, mut calls) = (0, Vec::new());
+        while i < stream.len() {
+            let head = stream[i];
+            let short = head & PACKED != 0;
+            let len = (head >> 16 & 0xffff) as usize;
+            let (op, w) = (head & 0xffff & !PACKED, &stream[i + 1..i + 1 + len]);
+            i += 1 + len;
+            let mut full = [0; crate::ownmem::MOST_ARGS];
+            calls.push((op, match op {
+                COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS if short => {
+                    let half = head >> 32;
+                    [&[half & 0xff | half >> 16 << 32, half >> 8 & 0xff][..], w].concat()
+                }
+                _ if short => super::in_full(op, head, w, &mut full).to_vec(),
+                _ => w.to_vec(),
+            }));
+        }
+        calls
+    }
+
+    #[test]
+    fn calls_written_short_are_the_same_calls() {
+        let written = |short: bool| {
+            let mut list = closed_list();
+            let this: This = (&*list as *const List).cast();
+            list.thin.begin(0, std::ptr::null());
+            let recording = list.thin.recording.clone().unwrap();
+            super::held(&recording.inner).scheduled = true;
+            list.thin.short = short;
+            super::topology(this, 4);
+            super::draw_indexed(this, 36, 2, 5, 7, u32::MAX);
+            super::draw(this, 3, 1, 2, 9);
+            super::dispatch(this, 8, 9, 10);
+            super::compute_view(this, 3, 0x1234_5678_9abc);
+            super::graphics_constant(this, 1, u32::MAX, 2);
+            super::compute_constants(this, 2, 3, [7u32, 8, 9].as_ptr(), 4);
+            super::graphics_constants(this, 6, 2, [1u32, 2].as_ptr(), 300);
+            super::depth_bounds(this, 0.25, 1.0);
+            super::compute_table(this, 5, 0x7000_0000_1040);
+            super::root_view(this, false, false, 7, 0x7000_0000_2000);
+            super::stencil_ref(this, 255);
+            (std::mem::take(&mut list.thin.words), std::mem::take(&mut list.thin.saved))
+        };
+        let ((full, none), (short, saved)) = (written(false), written(true));
+        assert_eq!(none, 0);
+        assert!(saved > 0 && short.len() + saved == full.len(), "a piece holds the same calls either way");
+        assert_eq!(calls(&short), calls(&full));
+    }
+
+    #[test]
+    fn a_noted_table_and_a_sized_view_keep_both_their_words() {
+        let mut full = [0; crate::ownmem::MOST_ARGS];
+        let head = |op: u64, half: u64| op | PACKED | 2 << 16 | half << 32;
+        assert_eq!(super::in_full(TABLE, head(TABLE, 1 | 2 | 9 << 2), &[5, 6], &mut full), [3 | 9 << 32, 5, 6]);
+        assert_eq!(super::in_full(ROOT_VIEW, head(ROOT_VIEW, 9 << 1), &[5, 6], &mut full), [9 << 32, 5, 6]);
+    }
+
+    #[test]
+    fn a_closed_list_keeps_no_memory_for_its_next_words_when_short() {
+        let mut list = closed_list();
+        for short in [true, false] {
+            list.thin.begin(0, std::ptr::null());
+            let recording = list.thin.recording.clone().unwrap();
+            super::held(&recording.inner).scheduled = true;
+            list.thin.short = short;
+            assert!(list.thin.words.capacity() >= 2 && !list.thin.bare);
+            list.thin.close();
+            assert_eq!((list.thin.words.capacity() == 0, list.thin.bare), (short, short));
+        }
     }
 
     #[test]
@@ -2335,6 +2638,48 @@ mod scheduler_tests {
         let waited = job(false);
         waited.waiters.fetch_add(1, AcqRel);
         assert!(handoff(&mut queue, &waited, true).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_worker_above_the_job_threads_comes_down_and_leaves_nothing_raised() {
+        use crate::flip::{OVER_MOST, OVER_US, TRANSLATORS_LEVEL, TRANSLATORS_OVER, TRANSLATORS_READY};
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+        let _alone = crate::flip::STANDING.lock().unwrap_or_else(|e| e.into_inner());
+        let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
+        let slot = WorkerSlot::new();
+        TRANSLATORS_LEVEL.store(true, Relaxed);
+        TRANSLATORS_OVER.store(true, Relaxed);
+        let ep = slot.begin_recording();
+        assert!(slot.boost_if_epoch(ep, true));
+        assert_eq!(priority(), 15);
+        slot.step_down();
+        assert!(priority() == 15 || slot.over_since.load(Relaxed) == 0);
+        slot.over_since.store(crate::host::now_us().saturating_sub(OVER_US).max(1), Relaxed);
+        std::thread::sleep(std::time::Duration::from_micros(OVER_US + 1000));
+        slot.step_down();
+        assert_eq!((priority(), slot.is_boosted(), held(&slot.ctrl).over), (2, true, false));
+        slot.end_recording();
+        assert!(slot.ensure_normal());
+        assert_eq!(priority(), 0);
+        let ep = slot.begin_recording();
+        assert!(slot.boost_if_epoch(ep, true));
+        slot.end_recording();
+        assert!(slot.ensure_normal() && slot.over_since.load(Relaxed) == 0);
+        assert_eq!(priority(), 0);
+        let taken: Vec<bool> = (0..=OVER_MOST).map(|_| crate::flip::take_over()).collect();
+        assert_eq!(taken.iter().filter(|&&t| t).count(), OVER_MOST);
+        for _ in 0..OVER_MOST {
+            crate::flip::leave_over(None, false);
+        }
+        TRANSLATORS_OVER.store(false, Relaxed);
+        TRANSLATORS_READY.store(true, Relaxed);
+        slot.rest();
+        assert_eq!(priority(), 2);
+        TRANSLATORS_READY.store(false, Relaxed);
+        slot.rest();
+        assert_eq!(priority(), 0);
+        TRANSLATORS_LEVEL.store(false, Relaxed);
     }
 
     #[test]

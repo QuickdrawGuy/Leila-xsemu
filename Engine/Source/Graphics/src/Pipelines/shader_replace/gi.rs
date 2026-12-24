@@ -5,6 +5,19 @@ pub(super) fn directory() -> &'static str {
     if promote::gi_raw_enabled() { "gi-raw-v1" } else { "gi-v1" }
 }
 
+pub(super) const TEMPORAL: ReplacementHash = ReplacementHash(0x34fb_51b8_a031_2e82);
+
+pub(super) const STEADY: &str = "gi-steady";
+
+pub(super) fn steady() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| env_on("LEILA_GI_STEADY"))
+}
+
+pub(super) fn steady_folders(on: bool) -> &'static [&'static str] {
+    if on { &[STEADY, "gi-steady/gi-v1", "gi-steady/gi-raw-v1"] } else { &[] }
+}
+
 pub(crate) const WORD: u32 = 0x170;
 const FIRST: u8 = 176;
 

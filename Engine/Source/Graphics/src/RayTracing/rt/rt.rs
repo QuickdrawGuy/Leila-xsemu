@@ -13,6 +13,7 @@ use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
 mod opt;
+pub(crate) use opt::memo_answered;
 
 fn pool_bytes() -> u64 {
     let mb = std::env::var("LEILA_RT_POSITIONS_MB")
@@ -593,13 +594,14 @@ mod temporary {
 
     fn mode() -> Reuse {
         static MODE: OnceLock<Reuse> = OnceLock::new();
-        *MODE.get_or_init(|| {
+        let asked = *MODE.get_or_init(|| {
             let mode = parse_reuse(std::env::var("LEILA_RT_REUSE_BUFFERS").ok().as_deref());
             if mode != Reuse::Off {
                 tracing::info!(?mode, "host ray tracing: temporary build buffers reused (LEILA_RT_REUSE_BUFFERS)");
             }
             mode
-        })
+        });
+        if asked == Reuse::Off && crate::flip::on(crate::flip::RT_LEAN) { Reuse::Inputs } else { asked }
     }
 
     pub(super) fn capacity_for(bytes: u64) -> Option<u64> {
@@ -1131,6 +1133,7 @@ struct LiveGpu {
 
 fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
     let (offsets_at, total) = live_table_layout(table.len(), offsets.len());
+    crate::traffic::add(crate::traffic::RT_TABLES, total);
     let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
     let at = match cur.as_mut() {
         Some((slab, used)) if *used + total <= slab.cap => {
@@ -1328,6 +1331,11 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     };
     list.note_rt_read();
     let pool = ready.copies.gpu;
+    if crate::ablate::misses(hash) && !drop_unbuilt() {
+        crate::ablate::did(crate::flip::RAYS_MISS, 1);
+        list.keep(&ready.empty);
+        return Some((ready.empty_gpu, pool));
+    }
     if let Some(title) = title
         && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
     {
@@ -3926,6 +3934,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
         let mut batch = (descs.len() > 1).then(BuildBatch::default);
         for ((desc, k, slot, _), &(at, scratch_size, result_size)) in descs.iter_mut().zip(&scratch_at) {
+            if desc.SourceAccelerationStructureData != 0
+                && !jobs[*k].top
+                && slot.is_none()
+                && crate::ablate::left_out(crate::flip::NO_BUILDS)
+            {
+                continue;
+            }
             desc.ScratchAccelerationStructureData = match at {
                 Ok(title) => title,
                 Err(offset) => base + offset,

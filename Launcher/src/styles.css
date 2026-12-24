@@ -142,7 +142,7 @@ html[data-motion=reduced] button{translate:none!important}html[data-motion=reduc
 @keyframes card-float{0%,100%{translate:0 0}50%{translate:0 -6px}}
 .launch-card{display:block;width:210px;height:318px;padding:0;border:0;background:none;cursor:pointer;perspective:900px;font-family:inherit;color:var(--fg)}
 .launch-card:disabled{cursor:default}
-.launch-card-tilt{position:relative;display:block;width:100%;height:100%;transform:rotate(-5deg) rotateX(var(--rx)) rotateY(var(--ry));transform-style:preserve-3d;transition:transform .35s cubic-bezier(.2,.7,.2,1);filter:drop-shadow(0 22px 30px #000000b0) drop-shadow(0 0 22px #4ade8040)}
+.launch-card-tilt{position:relative;display:block;width:100%;height:100%;transform:rotate(-5deg) rotateX(var(--rx)) rotateY(var(--ry));transform-style:preserve-3d;transition:transform .35s cubic-bezier(.2,.7,.2,1);filter:drop-shadow(0 22px 30px #000000b0) drop-shadow(0 0 22px color-mix(in srgb,var(--accent) 20%,transparent))}
 .launch-card:not(:disabled):hover .launch-card-tilt{transform:rotate(0deg) scale(1.05) rotateX(var(--rx)) rotateY(var(--ry));transition:transform .12s}
 .launch-card:not(:disabled):active .launch-card-tilt{transform:rotate(0deg) scale(.97) rotateX(var(--rx)) rotateY(var(--ry))}
 .launch-card-edge,.launch-card-face{position:absolute;clip-path:polygon(22px 0,100% 0,100% 62%,calc(100% - 9px) 66%,100% 70%,100% calc(100% - 22px),calc(100% - 22px) 100%,0 100%,0 34%,9px 30%,0 26%,0 22px)}
@@ -229,6 +229,7 @@ html[data-motion=reduced] button{translate:none!important}html[data-motion=reduc
 .glass-card{position:relative;border-radius:16px;background:linear-gradient(135deg,#102b48e6,#07121feb);border:1px solid #ffffff12;box-shadow:0 10px 30px #0000003d}
 .settings-card.glass-card{padding:22px 24px;margin:0}
 .settings-card>.card-description{margin-bottom:10px}
+.more-graphics summary{display:flex;align-items:center;justify-content:space-between;list-style:none;cursor:pointer;font-size:14px;font-weight:600}.more-graphics summary::-webkit-details-marker{display:none}.more-graphics summary svg{color:var(--muted);transition:transform .2s}.more-graphics details[open] summary svg{transform:rotate(180deg)}
 .settings-two{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:14px}
 .spec-grid{margin-bottom:0!important}
 .spec.panel{border-radius:14px}
@@ -299,7 +300,7 @@ html[data-motion=still] .santa-hat,html[data-motion=still] .capsule-lights i{ani
 .enhancement-header,.enhancement-name { display:flex; align-items:center; flex-wrap:wrap; gap:7px }
 .enhancement-header { justify-content:space-between }
 .enhancement-header h2 { font-size:20px; font-weight:600 }
-.enhancements .segment-control { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); width:100% }
+.enhancements .segment-control { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); width:100% }
 .enhancements .segment-control button { justify-content:center; white-space:normal; min-height:36px }
 .enhancements button:disabled { opacity:.5; cursor:not-allowed }
 .enhancement-match { color:var(--accent); margin-top:10px; font-size:12px }
@@ -313,6 +314,12 @@ html[data-motion=still] .santa-hat,html[data-motion=still] .capsule-lights i{ani
 .preset-reason{display:flex;align-items:center;gap:10px;padding:11px 14px;margin:0 0 14px;border:1px solid color-mix(in srgb,var(--accent) 25%,transparent);background:var(--accent-soft);border-radius:9px;color:var(--fg);font-size:11px;line-height:1.6}
 .preset-reason svg{flex-shrink:0;color:var(--accent)}
 .preset-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.preset-group{margin-bottom:18px}
+.preset-group h4{margin:0 0 8px;font-size:12px;font-weight:600;color:var(--fg)}
+.preset-group h4 small{display:block;margin-top:3px;font-size:11px;font-weight:400;color:var(--muted)}
+.preset-head .option-tag{margin-left:0}
+.preset-warning{display:flex;gap:7px;font-size:11px;line-height:1.6;color:var(--warning)}
+.preset-warning svg{flex-shrink:0;margin-top:3px}
 .preset-item{display:flex;flex-direction:column;align-items:flex-start;gap:8px;padding:16px 14px;border:1px solid #ffffff13;background:#ffffff04;border-radius:10px;text-align:left;color:inherit;font-family:inherit;cursor:pointer;transition:border-color .2s,background .2s}
 .preset-item:hover:not(:disabled){border-color:#ffffff2b}
 .preset-item[aria-pressed=true],.preset-item.preset-custom{border-color:var(--accent);background:var(--accent-soft)}
@@ -322,7 +329,6 @@ html[data-motion=still] .santa-hat,html[data-motion=still] .capsule-lights i{ani
 .preset-item[aria-pressed=true] .preset-head strong,.preset-custom .preset-head strong,.preset-check{color:var(--accent)}
 .preset-text{display:block;font-size:11px;line-height:1.6;color:var(--muted)}
 .preset-cost{display:block;font-size:11px;line-height:1.6;color:var(--sun)}
-.preset-cost.none{color:var(--success)}
 .preset-for{display:block;font-size:11px;line-height:1.6;color:var(--muted)}
 .quick-preset{padding:6px 0 8px}
 .quick-preset-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}
@@ -335,7 +341,11 @@ html[data-motion=still] .santa-hat,html[data-motion=still] .capsule-lights i{ani
 .quick-preset-list button[aria-pressed=true] i{color:inherit}
 .quick-preset-list button:disabled{cursor:default}
 .quick-preset-list button:not(:disabled):not([aria-pressed=true]):hover{color:var(--fg);background:#ffffff12}
-.quick-preset-note{display:block;margin-top:6px;font-size:11px;line-height:1.5;color:var(--muted)}
+.quick-preset-group{margin-bottom:5px}
+.quick-preset-group>small{display:block;margin:0 0 3px;font-size:10.5px;color:var(--muted)}
+.quick-preset-warning{color:var(--warning)}
+.quick-preset-note b{color:var(--fg);font-weight:600}
+.quick-preset-note{display:block;min-height:116px;margin-top:6px;font-size:11px;line-height:1.5;color:var(--muted)}
 .option-tag{display:inline-flex;margin-left:8px;padding:2px 6px;border-radius:5px;font-size:10px;font-weight:600;letter-spacing:.3px;color:var(--accent);background:var(--accent-soft);vertical-align:middle}
 .quick-preset-list button[aria-pressed=true]:disabled{opacity:1}
 .quick-picks button i{font-style:normal;margin-left:3px;color:var(--accent)}
@@ -348,3 +358,4 @@ html[data-motion=still] .santa-hat,html[data-motion=still] .capsule-lights i{ani
 .quick-foot small i{font-style:normal;color:var(--accent)}
 .quick-foot .quick-more{margin:0}
 .stick-hint{flex-basis:100%;margin:0}
+@media(max-width:1000px){.preset-list{grid-template-columns:1fr}}

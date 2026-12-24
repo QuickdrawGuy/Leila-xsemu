@@ -36,7 +36,9 @@ fn moved(digest: [u8; 32], hash: u64, setting: u8) -> [u8; 32] {
         return digest;
     }
     let mut h = blake3::Hasher::new();
-    h.update(&digest).update(crate::SCOPED_BRANCH_GRADIENTS.as_bytes()).update(&[setting]);
+    h.update(&digest);
+    crate::identity::BRANCH_GRADIENTS.feed(&mut h);
+    h.update(&[setting]);
     *h.finalize().as_bytes()
 }
 

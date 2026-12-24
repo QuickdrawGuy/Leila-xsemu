@@ -155,6 +155,14 @@ pub fn wants_mfg_unlocker(cfg: &Config, specs: &system::Specs) -> bool {
         }
 }
 
+pub fn wants_xess(cfg: &Config) -> bool {
+    cfg.options.upscaler == "xess"
+}
+
+pub fn xess_dir(cfg: &Config) -> PathBuf {
+    cfg.install_dir.join("xess")
+}
+
 pub fn mfg_unlocker_dir(cfg: &Config) -> PathBuf {
     cfg.install_dir.join("mfg-unlocker")
 }
@@ -170,6 +178,7 @@ pub fn upscaler(cfg: &Config, specs: &system::Specs) -> &'static str {
     match cfg.options.upscaler.as_str() {
         "off" => "off",
         "fsr" => "fsr",
+        "xess" if download::xess_ready(&xess_dir(cfg)) => "xess",
         _ if wants_dlss(cfg, specs) && download::streamline_ready(&streamline_dir(cfg)) => "dlss",
         _ => "fsr",
     }
@@ -225,7 +234,7 @@ pub fn mode(cfg: &Config, specs: &system::Specs) -> Mode {
     let up = upscaler(cfg, specs);
     let o = &cfg.options;
     let unlocker = mfg_unlocker_dll(cfg, specs).is_some();
-    let pending = (wants_dlss(cfg, specs) && up != "dlss") || (up == "dlss" && wants_mfg_unlocker(cfg, specs) && !unlocker);
+    let pending = (wants_dlss(cfg, specs) && up != "dlss") || (wants_xess(cfg) && up != "xess") || (up == "dlss" && wants_mfg_unlocker(cfg, specs) && !unlocker);
     if up == "off" || o.frame_gen == "off" {
         return Mode { up, kind: "off", times: None, pending };
     }
@@ -258,6 +267,10 @@ pub fn places(cfg: &Config, specs: &system::Specs) -> Vec<(String, String)> {
     if nvidia(specs).is_some() && download::streamline_ready(&sl) {
         env.push(("LEILA_DLSS_PATH".to_string(), path(sl.clone())));
         env.push(("LEILA_STREAMLINE_DIR".to_string(), path(sl)));
+    }
+    let xe = xess_dir(cfg);
+    if download::xess_ready(&xe) {
+        env.push(("LEILA_XESS_PATH".to_string(), path(xe)));
     }
     if let Some(dll) = mfg_unlocker_dll(cfg, specs) {
         env.push(("LEILA_MFG_UNLOCKER_DLL".to_string(), path(dll)));
@@ -360,9 +373,20 @@ pub fn switches(cfg: &Config, specs: &system::Specs) -> Vec<(String, String)> {
     if o.watchdog_off {
         set("LEILA_TITLE_WATCHDOG", "0".into());
     }
-    out.extend(crate::enhancements::switches(cfg, specs));
-    for (key, value) in crate::fixes::switches(o, specs) {
+    let safe = o.fixes.get(switches::SAFE_PICTURE) == Some(&true);
+    let left_out = |key: &str| safe && switches::SAFE_PICTURE_LEFT_OUT.contains(&key);
+    for (key, value) in crate::picture::switches(&o.graphics) {
+        if !left_out(key) {
+            set(key, value.into());
+        }
+    }
+    for (key, value) in crate::enhancements::switches(cfg, specs) {
         if !out.iter().any(|(k, _)| *k == key) {
+            out.push((key, value));
+        }
+    }
+    for (key, value) in crate::fixes::switches(o, specs) {
+        if !left_out(&key) && !out.iter().any(|(k, _)| *k == key) {
             out.push((key, value));
         }
     }
@@ -383,11 +407,15 @@ pub fn environment(cfg: &Config, specs: &system::Specs) -> Vec<(String, String)>
     if amd {
         env.extend(switches::RADEON_WATER.iter().map(|(k, v)| (k.to_string(), v.to_string())));
     }
+    if specs.platform.slow_cores {
+        env.extend(switches::SLOW_CORES.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+    }
     env.extend(switches(cfg, specs));
     let on = |key: &str| env.iter().any(|(k, v)| k == key && v == "1");
-    let (safe, water) = (on(switches::SAFE_PICTURE), on(switches::WATER_FIX[0]));
-    if env.iter().any(|(k, v)| (k.as_str(), v.as_str()) == switches::FLICKER_FIX) {
-        env.retain(|(k, _)| !switches::FLICKER_FIX_OFF.contains(&k.as_str()));
+    let safe = on(switches::SAFE_PICTURE);
+    let plain = safe || on(switches::PLAIN_SPEED);
+    if plain {
+        env.retain(|(k, _)| k != switches::PLAIN_SPEED && !switches::PLAIN_SPEED_OFF.contains(&k.as_str()));
     }
     if safe {
         env.retain(|(k, _)| {
@@ -397,8 +425,6 @@ pub fn environment(cfg: &Config, specs: &system::Specs) -> Vec<(String, String)>
         });
         let (key, value) = switches::SAFE_PICTURE_SHADERS;
         env.push((key.to_string(), value.to_string()));
-    }
-    if water || safe {
         env.retain(|(k, _)| !switches::WATER_FIX.contains(&k.as_str()));
         env.extend(switches::WATER_FIX.iter().map(|k| (k.to_string(), "1".to_string())));
     }
@@ -545,7 +571,6 @@ fn cache_label(cap: Option<u32>) -> String {
 fn heap_mb(vram_mb: u64) -> u32 {
     if vram_mb >= 11_000 { 2048 } else { 1024 }
 }
-
 
 fn read_heap(exe: &Path) -> Option<Heap> {
     let child = Command::new(exe).arg("nv-profile").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW).spawn().ok()?;
@@ -708,7 +733,7 @@ fn engine_processes() -> Vec<(u32, PathBuf)> {
         while more {
             let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
             let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-            if entry.th32ProcessID != me && !is_helper(entry.th32ProcessID) && (name.eq_ignore_ascii_case("leila.exe") || name.eq_ignore_ascii_case("vodka.exe")) {
+            if entry.th32ProcessID != me && !is_helper(entry.th32ProcessID) && name.eq_ignore_ascii_case("leila.exe") {
                 if let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, entry.th32ProcessID) {
                     let mut buf = [0u16; MAX_PATH as usize * 4];
                     let mut size = buf.len() as u32;
@@ -1013,6 +1038,20 @@ fn steps(app: &AppHandle, shared: &Shared) -> Result<(), Failure> {
         }
     }
 
+    let xe = xess_dir(&cfg);
+    if wants_xess(&cfg) && !download::xess_ready(&xe) {
+        emit_progress(app, "download", "Downloading Intel XeSS files", "Connecting".into(), 0, 0);
+        let mut report = |got: u64, total: u64| {
+            emit_progress(app, "download", "Downloading Intel XeSS files", format!("{} of {}", mb(got), mb(total)), got, total);
+            !shared.cancelled.load(Ordering::SeqCst)
+        };
+        if let Err(e) = download::xess(&xe, &mut report) {
+            shared.check_cancelled()?;
+            journal::note(&logs, &format!("download failed, XeSS files: {e}"));
+            emit_progress(app, "download", "XeSS files could not be downloaded, so FSR is used this time", e, 0, 0);
+        }
+    }
+
     shared.check_cancelled()?;
     let core = engine::dir(&cfg.install_dir).join("D3D12").join("D3D12Core.dll");
     let must = specs.os_build < 22000;
@@ -1060,6 +1099,11 @@ pub fn stop(shared: &Shared) {
     if let Some(exe) = engine {
         engine_pids(&exe).into_iter().for_each(end);
     }
+}
+
+#[cfg(test)]
+pub fn test_specs() -> system::Specs {
+    tests::specs("NVIDIA GeForce RTX 2060 SUPER")
 }
 
 #[cfg(test)]
@@ -1175,7 +1219,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    fn specs(card: &str) -> system::Specs {
+    pub fn specs(card: &str) -> system::Specs {
         system::Specs {
             cpu: "test".into(),
             cores: 8,
@@ -1286,6 +1330,45 @@ mod tests {
     }
 
     #[test]
+    fn slower_cores_are_used_only_where_the_processor_has_them() {
+        let cfg = nv_cfg("cores");
+        let mut pc = specs("NVIDIA GeForce RTX 2060 SUPER");
+        let alike = env(&cfg, &pc);
+        assert!(!alike.contains_key("LEILA_JOB_CORES"));
+        pc.platform.slow_cores = true;
+        let mut mixed = env(&cfg, &pc);
+        assert_eq!(mixed.remove("LEILA_JOB_CORES").as_deref(), Some("ready"));
+        assert_eq!(mixed, alike);
+    }
+
+    #[test]
+    fn the_newer_speed_switches_go_off_together() {
+        for card in ["NVIDIA GeForce RTX 2060 SUPER", "AMD Radeon RX 9070 XT"] {
+            let mut pc = specs(card);
+            pc.platform.slow_cores = true;
+            if card.starts_with("AMD") {
+                pc.gpu.as_mut().unwrap().vendor = "AMD".into();
+            }
+            let cfg = nv_cfg("plain");
+            let usual = env(&cfg, &pc);
+            assert!(switches::PLAIN_SPEED_OFF.iter().all(|k| usual.contains_key(*k)), "{card}");
+            let mut off = cfg.clone();
+            off.options.fixes.insert(switches::PLAIN_SPEED.into(), true);
+            let mut wanted = usual.clone();
+            wanted.retain(|k, _| !switches::PLAIN_SPEED_OFF.contains(&k.as_str()));
+            assert_eq!(env(&off, &pc), wanted, "{card}");
+            for both in [false, true] {
+                let mut safe = cfg.clone();
+                safe.options.fixes.insert(switches::SAFE_PICTURE.into(), true);
+                safe.options.fixes.insert(switches::PLAIN_SPEED.into(), both);
+                let safe = env(&safe, &pc);
+                assert!(!safe.contains_key(switches::PLAIN_SPEED) && !safe.contains_key(switches::SAFE_PICTURE));
+                assert!(switches::PLAIN_SPEED_OFF.iter().all(|k| !safe.contains_key(*k)), "{card}");
+            }
+        }
+    }
+
+    #[test]
     fn the_default_options_give_the_measured_player_switches() {
         let cfg = nv_cfg("defaults");
         let sl = streamline_dir(&cfg);
@@ -1387,6 +1470,25 @@ mod tests {
             s.gpu.as_mut().unwrap().vendor = vendor.into();
             assert!(!env(&cfg, &s).contains_key("LEILA_WATER_DIRECT"));
         }
+    }
+
+    #[test]
+    fn xess_starts_once_its_file_is_there() {
+        let mut cfg = nv_cfg("xess");
+        cfg.options.upscaler = "xess".into();
+        cfg.options.frame_gen = "dlss".into();
+        assert!(cfg.options.validate().is_ok());
+        let card = specs("NVIDIA GeForce RTX 4070");
+        let _ = std::fs::remove_dir_all(xess_dir(&cfg));
+        let e = env(&cfg, &card);
+        assert_eq!(e["LEILA_UPSCALER"], "fsr");
+        assert!(!e.contains_key("LEILA_XESS_PATH") && mode(&cfg, &card).pending);
+        download::fake_xess(&xess_dir(&cfg));
+        let e = env(&cfg, &card);
+        assert_eq!((e["LEILA_UPSCALER"].as_str(), e["LEILA_FRAME_GENERATOR"].as_str()), ("xess", "fsr"));
+        assert!(e.contains_key("LEILA_XESS_PATH") && e.contains_key("LEILA_UPSCALER_SCALE"));
+        assert!(!e.contains_key("LEILA_DLSS_PRESET") && !mode(&cfg, &card).pending);
+        std::fs::remove_dir_all(xess_dir(&cfg)).unwrap();
     }
 
     #[test]

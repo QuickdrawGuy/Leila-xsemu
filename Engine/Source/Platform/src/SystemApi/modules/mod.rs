@@ -24,7 +24,7 @@ pub mod lifecycle;
 pub mod media;
 #[path = "Services/net.rs"]
 pub mod net;
-#[path = "Platform/placement.rs"]
+#[path = "Platform/placement/placement.rs"]
 pub mod placement;
 #[path = "AudioVideo/speech.rs"]
 pub mod speech;

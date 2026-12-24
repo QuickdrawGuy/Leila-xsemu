@@ -491,6 +491,7 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
         for (i, entry) in info[..n].iter().enumerate() {
             let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
             let mut byte = [0u8];
+            let valid = valid && !crate::pager::gone((page + i) * KERNEL_PAGE, KERNEL_PAGE);
             if valid || crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte) {
                 there += 1;
             } else if all {
@@ -541,6 +542,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
             let probe = (lo & !(KERNEL_PAGE - 1)) as *const u8;
             let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
             let mut byte = [0u8];
+            let valid = valid && !crate::pager::gone(probe as usize, 1);
             if valid || crate::host::read_into(probe, &mut byte) {
                 there += (hi - lo) as u64;
             }

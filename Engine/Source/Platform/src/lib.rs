@@ -26,6 +26,8 @@ pub mod mousehook;
 pub mod modules;
 #[path = "Input/inputnames.rs"]
 pub mod inputnames;
+#[path = "Fixes/population.rs"]
+pub mod population;
 #[path = "SystemApi/registry.rs"]
 mod registry;
 #[path = "Fixes/rainrange.rs"]

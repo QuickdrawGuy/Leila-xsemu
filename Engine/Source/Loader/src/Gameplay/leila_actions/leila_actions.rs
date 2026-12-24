@@ -1,6 +1,13 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 #[cfg(windows)]
+mod features;
+mod line;
+
+#[cfg(windows)]
+pub use features::{Feature, Switch};
+
+#[cfg(windows)]
 fn near_stub(at: usize) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
     let at = at & !0xffff;
@@ -96,9 +103,10 @@ pub enum Site {
     WeatherForced,
     WeatherTypes,
     PlayerVehicle,
+    HeatSet,
 }
 
-pub const SITES: usize = Site::PlayerVehicle as usize + 1;
+pub const SITES: usize = Site::HeatSet as usize + 1;
 
 pub const CHEAT_QUEUE: u32 = 4;
 pub const CHEATS: u32 = 16;
@@ -192,6 +200,11 @@ const PLACES: &[Place] = &[
         pattern: "56 57 48 83 EC 38 48 89 CE 48 8D 0D ?? ?? ?? ?? 48 89 F2 E8 ?? ?? ?? ?? 48 85 F6 0F 84 ?? ?? ?? ?? \
                   48 89 F1 E8 ?? ?? ?? ?? 84 C0 0F 85",
         takes: &[(Site::PlayerVehicle, Take::Rel { at: 12, next: 16 })],
+    },
+    Place {
+        what: "the function that sets the red stars",
+        pattern: "56 57 53 48 83 EC 20 8B B1 24 B2 00 00 89 D3 48 89 CF E8",
+        takes: &[(Site::HeatSet, Take::At(0))],
     },
 ];
 
@@ -337,14 +350,13 @@ pub unsafe fn install(base: usize, info: &leila_pe::ImageInfo, hook: usize) -> (
     (sites, Ok(()))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     Heal,
     WantedUp,
     WantedDown,
     ClearWanted,
     NeverWanted(bool),
-    Vehicle(u32),
     HourForward,
     HourBack,
     ClockPaused(bool),
@@ -354,9 +366,34 @@ pub enum Action {
     SetTime(i32, i32),
     Weather(usize),
     WeatherFreeze,
-    SavePosition,
-    TeleportSaved,
-    TeleportForward(i32),
+    #[cfg(windows)]
+    Feature(Feature),
+}
+
+impl Action {
+    fn replaces(&self, old: &Action) -> bool {
+        use Action::{Weather, WeatherFree, WeatherFreeze};
+        match (self, old) {
+            #[cfg(windows)]
+            (Action::Feature(new), Action::Feature(old)) => new.replaces(old),
+            (Action::NeverWanted(_), Action::NeverWanted(_))
+            | (Action::ClockPaused(_), Action::ClockPaused(_))
+            | (Action::SetWanted(_), Action::SetWanted(_))
+            | (Action::SetTime(..), Action::SetTime(..))
+            | (Weather(_) | WeatherFreeze | WeatherFree, Weather(_) | WeatherFreeze | WeatherFree)
+            | (Action::Heal, Action::Heal) => true,
+            _ => false,
+        }
+    }
+
+    fn stays(&self) -> bool {
+        match self {
+            #[cfg(windows)]
+            Action::Feature(feature) => feature.stays(),
+            Action::NeverWanted(_) | Action::ClockPaused(_) | Action::Weather(_) | Action::WeatherFreeze | Action::WeatherFree => true,
+            _ => false,
+        }
+    }
 }
 
 pub const WEATHER_NAMES: [&str; 9] = ["EXTRASUNNY", "CLEAR", "CLOUDS", "OVERCAST", "FOGGY", "RAIN", "THUNDER", "SMOG", "WINDY"];
@@ -379,6 +416,9 @@ pub struct Info {
     pub clock: Option<(i32, i32)>,
     pub weather: Option<String>,
     pub wanted: Option<i32>,
+    pub red: Option<i32>,
+    pub cash: Option<i64>,
+    pub waypoint: Option<[f32; 3]>,
 }
 
 #[repr(C)]
@@ -398,41 +438,18 @@ struct Game {
 }
 
 static GAME: std::sync::OnceLock<Game> = std::sync::OnceLock::new();
-static QUEUE: std::sync::Mutex<std::collections::VecDeque<Action>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+static QUEUE: std::sync::Mutex<line::Line<Action>> = std::sync::Mutex::new(line::Line::new());
+static WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CLOCK_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WEATHER_HELD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
 static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static BROKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static NEVER_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static ONLINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+static LAST: std::sync::Mutex<(u64, String)> = std::sync::Mutex::new((0, String::new()));
 static TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static INFO: std::sync::Mutex<Option<Info>> = std::sync::Mutex::new(None);
-static SAVED: std::sync::Mutex<Option<[f32; 3]>> = std::sync::Mutex::new(None);
-static WARP: std::sync::Mutex<Option<([f32; 3], u32)>> = std::sync::Mutex::new(None);
-const WARP_FRAMES: u32 = 20;
-
 const CHEAT_HEALTH: u32 = 2;
-const CHEAT_VEHICLES: u32 = 7;
-
-const VEHICLE_MODELS: [u64; 9] = [
-    0x1d27_91ce_e56c_976b,
-    0x3b9b_283a_5603_d341,
-    0x4e86_41a5_68ee_2d15,
-    0x71c4_65a1_4056_5342,
-    0xc39f_87f8_ecbd_a3fb,
-    0x1d27_91ce_e56c_976b,
-    0x76e8_a9ba_e0c0_7d92,
-    0x53b4_cee6_bf57_a0ac,
-    0x10d3_23d5_55ac_74db,
-];
-
-const MODEL_LOOKUP: (usize, [u8; 7]) = (0x00b_f810, [0x56, 0x57, 0x55, 0x53, 0x48, 0x85, 0xc9]);
-const MODEL_REQUEST: (usize, [u8; 9]) = (0x3b2_5440, [0x56, 0x48, 0x83, 0xec, 0x60, 0x89, 0x54, 0x24, 0x48]);
-const MODEL_LOADED: (usize, [u8; 8]) = (0x51e_7ff0, [0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce]);
-const MODEL_RELEASE: (usize, [u8; 8]) = (0x52d_56f0, [0x56, 0x48, 0x83, 0xec, 0x20, 0x0f, 0xb7, 0x01]);
-const VEHICLE_WAIT: u32 = 300;
-
-static LOADING: std::sync::Mutex<Option<(u32, [u8; 16], u32)>> = std::sync::Mutex::new(None);
-
 #[cfg(windows)]
 fn read(address: usize, out: &mut [u8]) -> bool {
     let mut got = 0usize;
@@ -478,18 +495,8 @@ impl Game {
         ((0..24).contains(&h) && (0..60).contains(&m) && (0..60).contains(&s)).then_some((h, m, s))
     }
 
-    fn vector(address: usize) -> Option<[f32; 3]> {
-        let v = [0, 1, 2].map(|i| read_u32(address + i * 4).map(f32::from_bits));
-        let v = [v[0]?, v[1]?, v[2]?];
-        v.iter().all(|c| c.is_finite() && c.abs() < 1.0e6).then_some(v)
-    }
-
     fn position(&self) -> Option<[f32; 3]> {
-        Self::vector(self.ped()? + ENTITY_POSITION_AT)
-    }
-
-    fn forward(&self) -> Option<[f32; 3]> {
-        Self::vector(self.ped()? + ENTITY_FORWARD_AT)
+        features::world_position(self.ped()?)
     }
 
     fn weather_hashes(&self) -> Option<Vec<u32>> {
@@ -505,7 +512,30 @@ impl Game {
         let force = self.at(Site::WeatherForce).ok_or("not found in this game build")?;
         let force: unsafe extern "win64" fn(u32, u32) = unsafe { std::mem::transmute(force) };
         unsafe { force(index, 0) };
+        WEATHER_HELD.store(index, std::sync::atomic::Ordering::Relaxed);
         Ok("weather set".into())
+    }
+
+    unsafe fn hold_world(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.ped().is_none() {
+            return;
+        }
+        if CLOCK_HELD.load(Relaxed)
+            && let Some(at) = self.at(Site::ClockPaused)
+        {
+            let mut paused = [0u8];
+            if read(at, &mut paused) && paused[0] == 0 {
+                unsafe { *(at as *mut u8) = 1 };
+            }
+        }
+        let held = WEATHER_HELD.load(Relaxed);
+        if held != u32::MAX
+            && self.weather().is_some_and(|(count, _)| held < count)
+            && self.at(Site::WeatherForced).and_then(read_u32) == Some(u32::MAX)
+        {
+            let _ = unsafe { self.force_weather(held) };
+        }
     }
 
     unsafe fn info(&self) -> Info {
@@ -520,6 +550,9 @@ impl Game {
             clock: self.clock().map(|(h, m, _)| (h, m)),
             weather,
             wanted: self.ped().and_then(|ped| unsafe { self.wanted_level(ped) }),
+            red: self.ped().filter(|_| features::watched()).and_then(|ped| unsafe { self.red_level(ped) }),
+            cash: features::cash(),
+            waypoint: self.waypoint(),
         }
     }
 
@@ -544,58 +577,6 @@ impl Game {
         (rva + N <= self.size && read(self.base + rva, &mut there) && there == bytes).then_some(self.base + rva)
     }
 
-    unsafe fn vehicle(&self, n: u32) -> Result<String, String> {
-        let model = *VEHICLE_MODELS.get(n as usize).ok_or("no such vehicle")?;
-        self.ped().ok_or("no player yet")?;
-        let (Some(lookup), Some(request)) = (self.function(MODEL_LOOKUP), self.function(MODEL_REQUEST)) else {
-            return unsafe { self.cheat(CHEAT_VEHICLES + n) };
-        };
-        let mut loading = LOADING.lock().unwrap_or_else(|e| e.into_inner());
-        if loading.is_some() {
-            return Err("a vehicle is still loading".into());
-        }
-        let mut index: u32 = 0x3f_ffff;
-        let lookup: unsafe extern "win64" fn(u64, *mut u32, u32) = unsafe { std::mem::transmute(lookup) };
-        unsafe { lookup(model, &mut index, 0) };
-        if !index & 0x3f_ffff == 0 {
-            return Err("this game build has no such vehicle".into());
-        }
-        let mut handle = [0u8; 16];
-        let request: unsafe extern "win64" fn(*mut u8, u32) -> *mut u8 = unsafe { std::mem::transmute(request) };
-        unsafe { request(handle.as_mut_ptr(), index) };
-        *loading = Some((CHEAT_VEHICLES + n, handle, VEHICLE_WAIT));
-        Ok("vehicle loading".into())
-    }
-
-    unsafe fn vehicle_wait(&self) {
-        let mut loading = LOADING.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((cheat, mut handle, left)) = *loading else { return };
-        let (Some(loaded), Some(release)) = (self.function(MODEL_LOADED), self.function(MODEL_RELEASE)) else {
-            *loading = None;
-            return;
-        };
-        let loaded: unsafe extern "win64" fn(*mut u8) -> bool = unsafe { std::mem::transmute(loaded) };
-        let release: unsafe extern "win64" fn(*mut u8) = unsafe { std::mem::transmute(release) };
-        let said = if unsafe { loaded(handle.as_mut_ptr()) } {
-            Some(match unsafe { self.cheat(cheat) } {
-                Ok(_) => "vehicle spawned".to_owned(),
-                Err(why) => format!("not done: {why}"),
-            })
-        } else if left <= 1 {
-            Some("not done: the vehicle did not load in time".to_owned())
-        } else {
-            None
-        };
-        match said {
-            Some(said) => {
-                unsafe { release(handle.as_mut_ptr()) };
-                *loading = None;
-                *LAST.lock().unwrap_or_else(|e| e.into_inner()) = said;
-            }
-            None => *loading = Some((cheat, handle, left - 1)),
-        }
-    }
-
     unsafe fn cheat(&self, number: u32) -> Result<String, String> {
         let (Some(dispatch), Some(table)) = (self.at(Site::CheatDispatch), self.at(Site::CheatTable)) else {
             return Err("not found in this game build".into());
@@ -612,6 +593,9 @@ impl Game {
 
     unsafe fn set_wanted(&self, level: i32) -> Result<String, String> {
         let level = level.clamp(0, 5);
+        if level > 0 && NEVER_WANTED.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("Never wanted is on".into());
+        }
         let ped = self.ped().ok_or("no player yet")?;
         let set = self.at(Site::WantedSet).ok_or("not found in this game build")?;
         let now = unsafe { self.wanted_level(ped) }.ok_or("no wanted state yet")?;
@@ -635,8 +619,6 @@ impl Game {
         use std::sync::atomic::Ordering::Relaxed;
         match action {
             Action::Heal => unsafe { self.cheat(CHEAT_HEALTH) },
-            Action::Vehicle(n) if n < CHEATS - CHEAT_VEHICLES => unsafe { self.vehicle(n) },
-            Action::Vehicle(_) => Err("no such vehicle".into()),
             Action::ClearWanted => unsafe { self.set_wanted(0) },
             Action::WantedUp | Action::WantedDown => {
                 let ped = self.ped().ok_or("no player yet")?;
@@ -645,6 +627,9 @@ impl Game {
                 unsafe { self.set_wanted(now + by) }
             }
             Action::NeverWanted(on) => {
+                if on {
+                    self.guard_wanted();
+                }
                 NEVER_WANTED.store(on, Relaxed);
                 Ok(if on { "never wanted: on" } else { "never wanted: off" }.into())
             }
@@ -653,14 +638,13 @@ impl Game {
             Action::ClockPaused(paused) => {
                 let at = self.at(Site::ClockPaused).ok_or("not found in this game build")?;
                 unsafe { *(at as *mut u8) = u8::from(paused) };
+                CLOCK_HELD.store(paused, Relaxed);
                 Ok(if paused { "clock stopped" } else { "clock running" }.into())
             }
             Action::WeatherNext => {
-                let force = self.at(Site::WeatherForce).ok_or("not found in this game build")?;
                 let (count, next) = self.weather().ok_or("the weather does not read yet")?;
                 let to = (next + 1) % count;
-                let force: unsafe extern "win64" fn(u32, u32) = unsafe { std::mem::transmute(force) };
-                unsafe { force(to, 0) };
+                unsafe { self.force_weather(to) }?;
                 Ok(format!("weather {} of {count}", to + 1))
             }
             Action::SetWanted(level) => unsafe { self.set_wanted(level) },
@@ -681,27 +665,11 @@ impl Game {
                 let (_, next) = self.weather().ok_or("the weather does not read yet")?;
                 unsafe { self.force_weather(next) }.map(|_| "weather kept as it is".into())
             }
-            Action::SavePosition => {
-                let at = self.position().ok_or("no player yet")?;
-                *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
-                Ok(format!("position saved ({:.0}, {:.0}, {:.0})", at[0], at[1], at[2]))
-            }
-            Action::TeleportSaved => {
-                let to = SAVED.lock().unwrap_or_else(|e| e.into_inner()).ok_or("no position saved yet")?;
-                *WARP.lock().unwrap_or_else(|e| e.into_inner()) = Some((to, WARP_FRAMES));
-                Ok("teleported to the saved position".into())
-            }
-            Action::TeleportForward(metres) => {
-                let (here, fwd) = (self.position().ok_or("no player yet")?, self.forward().ok_or("no player yet")?);
-                let len = (fwd[0] * fwd[0] + fwd[1] * fwd[1]).sqrt().max(1.0e-3);
-                let d = metres as f32;
-                let to = [here[0] + fwd[0] / len * d, here[1] + fwd[1] / len * d, here[2] + 0.5];
-                *WARP.lock().unwrap_or_else(|e| e.into_inner()) = Some((to, WARP_FRAMES));
-                Ok(format!("teleported {metres} m ahead"))
-            }
+            Action::Feature(feature) => unsafe { self.feature(feature) },
             Action::WeatherFree => {
                 let clear = self.at(Site::WeatherClear).ok_or("not found in this game build")?;
                 let clear: unsafe extern "win64" fn() = unsafe { std::mem::transmute(clear) };
+                WEATHER_HELD.store(u32::MAX, Relaxed);
                 unsafe { clear() };
                 Ok("weather runs again".into())
             }
@@ -710,33 +678,35 @@ impl Game {
 
     unsafe fn work(&self) {
         use std::sync::atomic::Ordering::Relaxed;
-        let asked: Vec<Action> = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
+        let (asked, dropped) = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).take(std::time::Instant::now(), Action::stays);
+        WAITING.store(false, Relaxed);
         if refused(&asked) {
             return;
         }
+        if dropped > 0 {
+            tracing::info!(dropped, "Leila menu: asked too long ago");
+            tell("not done: the game was not ready, try again");
+        }
         for action in asked {
+            let start = std::time::Instant::now();
             let said = match unsafe { self.perform(action) } {
                 Ok(line) => line,
                 Err(why) => format!("not done: {why}"),
             };
-            tracing::info!(?action, said, "Leila menu");
-            *LAST.lock().unwrap_or_else(|e| e.into_inner()) = said;
+            let ms = tenths(start.elapsed());
+            tracing::info!(?action, said, ms, "Leila menu");
+            if !said.is_empty() {
+                tell(said);
+            }
         }
-        unsafe { self.vehicle_wait() };
+        let start = std::time::Instant::now();
+        unsafe { self.feature_step(FRAMES.load(Relaxed)) };
+        slow("the update", start.elapsed());
         if FRAMES.load(Relaxed).is_multiple_of(15) {
+            unsafe { self.hold_world() };
             let info = unsafe { self.info() };
             *INFO.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
         }
-        let mut warp = WARP.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((to, left)) = *warp {
-            let written = self.ped().is_some_and(|ped| {
-                let at = ped + ENTITY_POSITION_AT;
-                unsafe { std::ptr::copy_nonoverlapping(to.as_ptr().cast::<u8>(), at as *mut u8, 12) };
-                true
-            });
-            *warp = if left > 1 && written { Some((to, left - 1)) } else { None };
-        }
-        drop(warp);
         if NEVER_WANTED.load(Relaxed)
             && let Some(ped) = self.ped()
             && unsafe { self.wanted_level(ped) }.is_some_and(|l| l > 0)
@@ -746,15 +716,41 @@ impl Game {
     }
 }
 
+fn tell(text: impl Into<String>) {
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    *last = (last.0 + 1, text.into());
+}
+
+fn tenths(took: std::time::Duration) -> f64 {
+    (took.as_secs_f64() * 10_000.0).round() / 10.0
+}
+
+fn slow(place: &str, took: std::time::Duration) {
+    static NEXT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    if took < std::time::Duration::from_millis(4) {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+    if next.is_none_or(|n| now >= n) {
+        *next = Some(now + std::time::Duration::from_secs(1));
+        let ms = tenths(took);
+        tracing::info!(ms, "Leila menu: its own work held {place}");
+    }
+}
+
 fn refused(asked: &[Action]) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     if !ONLINE.load(Relaxed) {
         return false;
     }
     NEVER_WANTED.store(false, Relaxed);
-    *WARP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    CLOCK_HELD.store(false, Relaxed);
+    WEATHER_HELD.store(u32::MAX, Relaxed);
+    #[cfg(windows)]
+    features::all_off();
     if !asked.is_empty() {
-        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = "not done: the game may be online (single player only)".into();
+        tell("not done: the game may be online (single player only)");
     }
     true
 }
@@ -763,12 +759,12 @@ pub fn set_online(online: bool) {
     ONLINE.store(online, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(windows)]
 fn work_waits(frame: u64) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     QUEUE.try_lock().is_ok_and(|q| !q.is_empty())
         || frame.is_multiple_of(15)
-        || WARP.try_lock().is_ok_and(|w| w.is_some())
-        || LOADING.try_lock().is_ok_and(|l| l.is_some())
+        || features::waits(frame)
         || (frame.is_multiple_of(30) && NEVER_WANTED.load(Relaxed))
 }
 
@@ -825,7 +821,7 @@ pub unsafe fn start(base: usize, info: &leila_pe::ImageInfo) -> Result<String, S
 }
 
 pub fn ask(action: Action) {
-    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_back(action);
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).join(std::time::Instant::now(), action, Action::replaces);
 }
 
 pub fn on() -> bool {
@@ -836,7 +832,17 @@ pub fn info() -> Info {
     INFO.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
 }
 
-pub fn last() -> String {
+#[cfg(windows)]
+pub fn watch() {
+    features::watch();
+}
+
+pub fn last() -> (u64, String) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let waited = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).waited(std::time::Instant::now());
+    if waited > std::time::Duration::from_millis(700) && !WAITING.swap(true, Relaxed) {
+        tell("waiting for the game...");
+    }
     LAST.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
@@ -859,9 +865,30 @@ mod tests {
         NEVER_WANTED.store(true, Relaxed);
         assert!(refused(&[Action::Heal]));
         assert!(!NEVER_WANTED.load(Relaxed), "what the menu keeps up stops");
-        assert!(last().contains("single player"));
+        assert!(last().1.contains("single player"));
         set_online(false);
         assert!(!refused(&[]));
+        let before = last().0;
+        tell("on");
+        tell("on");
+        assert!(last().0 >= before + 2);
+    }
+
+    #[test]
+    fn a_later_choice_replaces_an_earlier_one_of_its_kind() {
+        assert!(Action::NeverWanted(false).replaces(&Action::NeverWanted(true)));
+        assert!(Action::WeatherFree.replaces(&Action::Weather(3)));
+        assert!(!Action::SetWanted(0).replaces(&Action::NeverWanted(true)));
+        assert!(Action::ClockPaused(true).stays() && !Action::Heal.stays());
+        #[cfg(windows)]
+        {
+            let switch = |s, on| Action::Feature(Feature::Switch(s, on));
+            assert!(switch(Switch::Breath, false).replaces(&switch(Switch::Breath, true)));
+            assert!(!switch(Switch::Breath, false).replaces(&switch(Switch::Ammo, true)));
+            let cash = Action::Feature(Feature::AddCash(1000));
+            assert!(!cash.replaces(&cash), "money is asked for as often as it is pressed");
+            assert!(switch(Switch::Ammo, true).stays() && !cash.stays());
+        }
     }
 
     #[test]

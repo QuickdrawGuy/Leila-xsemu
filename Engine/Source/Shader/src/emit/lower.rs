@@ -19915,6 +19915,7 @@ mod alike_cache_tests {
 
 pub(crate) fn fast_fp_on() -> bool {
     if super::focus::strict() { return false; }
+    if super::tuned::off(super::tuned::FAST_FP) { return false; }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("LEILA_FAST_FP")
@@ -19935,6 +19936,7 @@ const SHIFT_CLAMP_BASE: u32 = 0x7fff_0000;
 const SHIFT_CLAMP_MOST_K: u32 = 0x8000;
 
 fn class_cone_on() -> bool {
+    if super::tuned::off(super::tuned::CLASS_CONE) { return false; }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("LEILA_CLASS_CONE")
@@ -19943,6 +19945,7 @@ fn class_cone_on() -> bool {
 }
 
 fn class_vars_on() -> bool {
+    if super::tuned::off(super::tuned::CLASS_VARS) { return false; }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("LEILA_CLASS_VARS")
@@ -19959,6 +19962,7 @@ pub(crate) fn f16_round_native_on() -> bool {
 }
 
 fn class_sign_on() -> bool {
+    if super::tuned::off(super::tuned::CLASS_SIGN) { return false; }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("LEILA_CLASS_SIGN")
@@ -19967,6 +19971,7 @@ fn class_sign_on() -> bool {
 }
 
 fn med3_clamp_on() -> bool {
+    if super::tuned::off(super::tuned::MED3_CLAMP) { return false; }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("LEILA_MED3_CLAMP")
@@ -19984,6 +19989,7 @@ fn mul_hi_native_on() -> bool {
 
 fn finite_mul_on() -> bool {
     if super::focus::strict() { return false; }
+    if super::tuned::off(super::tuned::FINITE_MUL) { return false; }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("LEILA_FINITE_MUL")

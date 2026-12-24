@@ -98,6 +98,7 @@ struct File {
     rays: bool,
     no_rt: Option<Box<File>>,
     rebuild: Option<Box<File>>,
+    sun_alpha: Option<Box<File>>,
     gi: Option<Box<File>>,
 }
 
@@ -116,7 +117,15 @@ pub(crate) fn identity() -> [u8; 32] {
     if gi::enabled() {
         hash.update(gi::directory().as_bytes());
     }
+    if gi::steady() {
+        hash.update(gi::STEADY.as_bytes());
+    }
     hash.update(&[u8::from(switched_off()), u8::from(composite_wanted())]);
+    let sun = sun_alpha();
+    if sun.any() {
+        hash.update(b"sun-alpha");
+        hash.update(&[u8::from(sun.traced), u8::from(sun.distant)]);
+    }
     match FOLDER.get() {
         None => {
             hash.update(b"unopened");
@@ -155,7 +164,11 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         "rt-rebuild/heap-2097152",
         "rt-rebuild/rt-counts",
         "rt-rebuild/rt-counts/heap-2097152",
-    ] {
+    ]
+    .into_iter()
+    .chain(gi::steady_folders(gi::steady()).iter().copied())
+    .chain(["sun-alpha", "sun-alpha/heap-2097152"].into_iter().filter(|_| sun_alpha().any()))
+    {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -206,7 +219,7 @@ fn entry(hash: &str, stage: &str) -> Option<&'static File> {
         tracing::debug!(hash, stage, "shader replacement with ray queries: not used without inline ray queries");
         return None;
     }
-    Some(file)
+    Some(sun_alpha_build(wide_heap(), file))
 }
 
 const SFI0_RAYTRACING_TIER_1_1: u64 = 0x10_0000;
@@ -265,7 +278,7 @@ const REPLACE_PACK: [ReplacementHash; 11] = [
     ReplacementHash(0xf0c9_1b4d_2578_f5bf),
 ];
 
-const VODKA_SET: [ReplacementHash; 6] = [
+const SMALL_SET: [ReplacementHash; 6] = [
     ReplacementHash(0x0908_c3a8_5098_c08c),
     ReplacementHash(0x2dc3_64df_5d32_78b8),
     ReplacementHash(0x34fb_51b8_a031_2e82),
@@ -279,13 +292,44 @@ fn rt_rebuild_wanted() -> bool {
     *ASKED.get_or_init(|| env_on("LEILA_RT_REPLACE_REBUILD"))
 }
 
+const DISTANT_SUN: [&str; 4] = ["17829ac71aab4e8d", "a1b20bc47e3c9597", "afeea48bbb9913ad", "e8c962358d862e3f"];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SunAlpha {
+    traced: bool,
+    distant: bool,
+}
+
+impl SunAlpha {
+    fn any(self) -> bool {
+        self.traced || self.distant
+    }
+
+    fn wants(self, hash: &str) -> bool {
+        if DISTANT_SUN.contains(&hash) { self.distant } else { self.traced }
+    }
+}
+
+fn sun_alpha() -> SunAlpha {
+    static ASKED: OnceLock<SunAlpha> = OnceLock::new();
+    *ASKED.get_or_init(|| SunAlpha {
+        traced: leila_core::switch::on("LEILA_SUN_ALPHA_TEST"),
+        distant: leila_core::switch::on("LEILA_SUN_ALPHA_FAR"),
+    })
+}
+
+fn sun_alpha_build(wide_heap: bool, file: &File) -> &File {
+    file.sun_alpha.as_deref().filter(|sun| pick_for_heap(wide_heap, sun).is_some()).unwrap_or(file)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Gates {
     face: bool,
     froxel: bool,
     pack: bool,
-    vodka_set: bool,
+    small_set: bool,
     composite: bool,
+    steady: bool,
 }
 
 fn gates() -> Gates {
@@ -294,8 +338,9 @@ fn gates() -> Gates {
         face: amd_face_wanted(),
         froxel: env_on("LEILA_FROXEL_REPLACE"),
         pack: env_on("LEILA_REPLACE_PACK"),
-        vodka_set: env_on("LEILA_REPLACE_VODKA_SET"),
+        small_set: env_on("LEILA_REPLACE_SMALL_SET"),
         composite: composite_wanted(),
+        steady: gi::steady(),
     })
 }
 
@@ -387,7 +432,9 @@ fn active_replacement(hash: ReplacementHash, gates: Gates) -> bool {
     } else if hash == FROXEL {
         gates.froxel
     } else if REPLACE_PACK.contains(&hash) {
-        gates.pack || (gates.vodka_set && VODKA_SET.contains(&hash))
+        gates.pack
+            || (gates.small_set && SMALL_SET.contains(&hash))
+            || (gates.steady && hash == gi::TEMPORAL)
     } else if hash == NMB_COMPOSITE {
         gates.composite
     } else {
@@ -561,6 +608,15 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         }
     }
     attach_variants(dir, &mut files, &mut refused);
+    let sun = sun_alpha();
+    if sun.any() {
+        let programs = files.values().filter(|f| f.sun_alpha.is_some()).count();
+        if programs == 0 {
+            tracing::warn!(folder = %dir.display(), "sun shadow alpha test: asked for, but the folder has no sun-alpha builds");
+        } else {
+            tracing::info!(traced = sun.traced, distant = sun.distant, programs, "sun shadow alpha test: on");
+        }
+    }
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
@@ -618,6 +674,8 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
         refused,
         counters_wanted(),
         rt_rebuild_wanted(),
+        gi::steady(),
+        sun_alpha(),
         load_variant,
     );
 }
@@ -628,17 +686,28 @@ fn attach_variants_with(
     refused: &mut u64,
     counters: bool,
     rt_rebuild: bool,
+    steady: bool,
+    sun_alpha: SunAlpha,
     mut load_variant: impl FnMut(&Path, &File, &str, &mut u64) -> Option<File>,
 ) {
-    for file in files.values_mut() {
+    for ((hash, _), file) in files.iter_mut() {
         let fname = file
             .path
             .file_name()
             .expect("loaded from the folder")
             .to_owned();
-        file.wide = load_variant(&dir.join("heap-2097152").join(&fname), file, "wide", refused).map(Box::new);
+        let mut light = dir.to_path_buf();
+        if steady {
+            if let Some(long) = load_variant(&dir.join(gi::STEADY).join(&fname), file, "steady GI", refused) {
+                *file = long;
+                light.push(gi::STEADY);
+            } else if fname == "34fb51b8a0312e82.compute.dxil" {
+                tracing::warn!("LEILA_GI_STEADY=1: no usable gi-steady/34fb51b8a0312e82.compute.dxil; the light history keeps its length");
+            }
+        }
+        file.wide = load_variant(&light.join("heap-2097152").join(&fname), file, "wide", refused).map(Box::new);
         if gi::enabled() {
-            file.gi = load_variant(&dir.join(gi::directory()).join(&fname), file, "GI", refused).map(Box::new);
+            file.gi = load_variant(&light.join(gi::directory()).join(&fname), file, "GI", refused).map(Box::new);
         }
         if let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused) {
             od.wide = load_variant(
@@ -679,6 +748,18 @@ fn attach_variants_with(
                 Box::new(w)
             });
             file.no_rt = Some(Box::new(no_rt));
+        }
+        if sun_alpha.wants(hash)
+            && let Some(mut sun) = load_variant(&dir.join("sun-alpha").join(&fname), file, "sun-alpha", refused)
+        {
+            sun.wide = load_variant(
+                &dir.join("sun-alpha").join("heap-2097152").join(&fname),
+                file,
+                "sun-alpha wide",
+                refused,
+            )
+            .map(Box::new);
+            file.sun_alpha = Some(Box::new(sun));
         }
         if rt_rebuild {
             if let Some(mut rebuild) = load_variant(&dir.join("rt-rebuild").join(&fname), file, "rt-rebuild", refused) {
@@ -937,9 +1018,71 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         rays,
         no_rt: None,
         rebuild: None,
+        sun_alpha: None,
         gi: None,
     };
     Ok(((hash, stage), file))
+}
+
+pub(crate) struct LabFile {
+    pub(crate) bytes: std::sync::Arc<[u8]>,
+    pub(crate) code: String,
+    bindings: Vec<Binding>,
+    pub(crate) layout: Option<String>,
+}
+
+pub(crate) fn lab_key(name: &str) -> Option<(String, &'static str)> {
+    key(name, ".dxil").map(|(hash, stage, _)| (hash, stage))
+}
+
+pub(crate) fn lab_load(path: &Path) -> Result<LabFile, String> {
+    let (_, file) = load(path)?;
+    if let Some(why) = device_refusal(file.native_16bit, crate::host::native_16bit_ops()) {
+        return Err(why.to_owned());
+    }
+    let code = file.bytes[4..20].iter().map(|b| format!("{b:02x}")).collect();
+    let layout = std::fs::read_to_string(path.with_extension("layout")).ok().map(|t| t.trim().to_owned());
+    Ok(LabFile { bytes: file.bytes.into(), code, bindings: file.bindings, layout })
+}
+
+pub(crate) fn lab_mismatch(file: &LabFile, running: &HostShader) -> Option<String> {
+    let own = Container::parse(&running.dxil).ok().and_then(|c| bindings(&c).ok()).unwrap_or_default();
+    if let Some(b) = file.bindings.iter().find(|b| !lab_bound(b, &own, running)) {
+        return Some(format!(
+            "it binds kind {} registers {} to {} of space {}, which the running program does not; the running one has {}",
+            b.kind,
+            b.lower,
+            b.upper,
+            b.space,
+            interface(running)
+        ));
+    }
+    let id = layout_id(running);
+    match &file.layout {
+        Some(layout) if *layout != id => {
+            Some(format!("its translation has another layout ({layout}, the running program's is {id})"))
+        }
+        _ => None,
+    }
+}
+
+fn lab_bound(b: &Binding, own: &[Binding], running: &HostShader) -> bool {
+    let inside = |o: &Binding| {
+        (o.kind, o.space, o.structure) == (b.kind, b.space, b.structure) && o.lower <= b.lower && b.upper <= o.upper
+    };
+    own.iter().any(inside)
+        || (b.upper >= b.lower && b.upper - b.lower < 256 && (b.lower..=b.upper).all(|r| declared(running, b, r)))
+}
+
+pub fn layout_id(host: &HostShader) -> String {
+    let bare = HostShader {
+        dxil: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        ..host.clone()
+    };
+    blake3::hash(format!("{bare:?}").as_bytes()).to_hex()[..16].to_owned()
 }
 
 const SFI0_NATIVE_LOW_PRECISION: u64 = 1 << 18;
@@ -1218,7 +1361,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader, used: &[leila_shade
                 tracing::info!(
                     hash,
                     driver = %driver,
-                    "shader replacement using -Od variant for 191ecaed66eea3b1 on NVIDIA Blackwell 616-620 driver to avoid compiler OOM (#249) while keeping shadow fixes (#1201/#1215)"
+                    "shader replacement using -Od variant for 191ecaed66eea3b1 on NVIDIA Blackwell 616-620 driver to avoid compiler OOM while keeping shadow fixes"
                 );
                 od_variant?
             }
@@ -1475,7 +1618,46 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{NvidiaShadowPolicy, VODKA_SET, nvidia_shadow_policy};
+    #[test]
+    fn a_lab_file_binds_only_what_the_running_program_does() {
+        use super::{Binding, lab_bound, lab_key};
+        let b = |kind, space, lower, upper| Binding { kind, space, lower, upper, structure: false };
+        let running = super::HostShader {
+            stage: super::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: vec![3],
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        };
+        let own = [b(4, 1, 8, 9)];
+        assert!(lab_bound(&b(4, 1, 8, 9), &own, &running) && lab_bound(&b(4, 1, 9, 9), &own, &running));
+        assert!(!lab_bound(&b(4, 1, 8, 10), &own, &running), "past what it binds");
+        assert!(!lab_bound(&b(7, 1, 8, 8), &own, &running), "a store for a load");
+        assert!(lab_bound(&b(2, 1, 3, 3), &own, &running), "declared, unused by the running code");
+        assert!(!lab_bound(&b(2, 1, 4, 4), &own, &running));
+        assert!(!lab_bound(&b(2, 1, 3, u32::MAX), &own, &running), "unbounded");
+
+        let id = super::layout_id(&running);
+        let counted = super::HostShader { dxil: vec![1], half_accesses: 4, lds_meetings: [1, 2], ..running.clone() };
+        assert_eq!(super::layout_id(&counted), id);
+        assert_ne!(super::layout_id(&super::HostShader { root_cbvs: vec![4], ..running }), id);
+
+        assert_eq!(lab_key("0123456789abcdef.pixel.dxil"), Some(("0123456789abcdef".to_owned(), "pixel")));
+        for name in ["0123456789abcdef.pixel.dxil.tmp", "0123456789abcdef.pixel.layout", "0123456789abcdef.hull.dxil"] {
+            assert_eq!(lab_key(name), None, "{name}");
+        }
+    }
+
+    use super::{NvidiaShadowPolicy, SMALL_SET, nvidia_shadow_policy};
 
     #[test]
     fn no_hit_mode_skips_only_replacements_that_trace_structures() {
@@ -1497,6 +1679,7 @@ mod tests {
             rays: false,
             no_rt: None,
             rebuild: None,
+            sun_alpha: None,
             gi: None,
         };
         let plain = file(Vec::new(), Vec::new());
@@ -1515,7 +1698,7 @@ mod tests {
     #[test]
     fn inactive_face_does_not_limit_the_wide_heap() {
         use super::{AMD_FACE, Gates, NMB_COMPOSITE, ReplacementHash, missing_active_wide};
-        let off = Gates { face: false, froxel: false, pack: false, vodka_set: false, composite: false };
+        let off = Gates { face: false, froxel: false, pack: false, small_set: false, composite: false, steady: false };
         let on = Gates { face: true, ..off };
         let files = [(AMD_FACE, false), (ReplacementHash(1), true)];
         assert_eq!(missing_active_wide(files.into_iter(), off), 0);
@@ -1542,7 +1725,7 @@ mod tests {
     #[test]
     fn the_froxel_and_pack_replacements_are_opt_in_and_leave_the_wide_heap_alone_when_off() {
         use super::{FROXEL, Gates, NMB_COMPOSITE, REPLACE_PACK, ReplacementHash, active_replacement, missing_active_wide};
-        let off = Gates { face: false, froxel: false, pack: false, vodka_set: false, composite: false };
+        let off = Gates { face: false, froxel: false, pack: false, small_set: false, composite: false, steady: false };
         assert!(!active_replacement(FROXEL, off));
         assert!(active_replacement(FROXEL, Gates { froxel: true, ..off }));
         assert!(!active_replacement(NMB_COMPOSITE, off));
@@ -1550,9 +1733,13 @@ mod tests {
         for hash in REPLACE_PACK {
             assert!(!active_replacement(hash, off), "{hash:?}");
             assert!(active_replacement(hash, Gates { pack: true, ..off }), "{hash:?}");
-            assert_eq!(active_replacement(hash, Gates { vodka_set: true, ..off }), super::VODKA_SET.contains(&hash), "{hash:?}");
+            assert_eq!(active_replacement(hash, Gates { small_set: true, ..off }), super::SMALL_SET.contains(&hash), "{hash:?}");
         }
         assert!(active_replacement(ReplacementHash(1), off));
+        for hash in REPLACE_PACK {
+            let steady = Gates { steady: true, ..off };
+            assert_eq!(active_replacement(hash, steady), hash == super::gi::TEMPORAL, "{hash:?}");
+        }
         let files = [
             (FROXEL, false),
             (REPLACE_PACK[0], false),
@@ -1562,6 +1749,106 @@ mod tests {
         assert_eq!(missing_active_wide(files.into_iter(), off), 1);
         assert_eq!(missing_active_wide(files.into_iter(), Gates { froxel: true, ..off }), 2);
         assert_eq!(missing_active_wide(files.into_iter(), Gates { pack: true, ..off }), 2);
+    }
+
+    #[test]
+    fn the_steady_light_build_is_read_only_with_its_switch() {
+        use super::{File, SunAlpha, attach_variants_with, gi};
+        use std::collections::HashMap;
+        use std::path::{Path, PathBuf};
+        let plain = |path: PathBuf| File {
+            path,
+            bytes: Vec::new(),
+            digest_set: false,
+            bindings: Vec::new(),
+            native_16bit: false,
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            wide: None,
+            od: None,
+            counted: None,
+            rays: false,
+            no_rt: None,
+            rebuild: None,
+            sun_alpha: None,
+            gi: None,
+        };
+        let dir = Path::new("set");
+        let name = "34fb51b8a0312e82.compute.dxil";
+        for steady in [false, true] {
+            let key = ("34fb51b8a0312e82".to_owned(), "compute");
+            let mut files = HashMap::from([(key.clone(), plain(dir.join(name)))]);
+            let mut asked = Vec::new();
+            attach_variants_with(dir, &mut files, &mut 0, false, false, steady, SunAlpha { traced: false, distant: false }, |path, _, _, _| {
+                asked.push(path.to_path_buf());
+                (path == dir.join(gi::STEADY).join(name)).then(|| plain(path.to_path_buf()))
+            });
+            let in_folder = asked.iter().any(|path| path.starts_with(dir.join(gi::STEADY)));
+            assert_eq!(in_folder, steady, "{asked:?}");
+            let used = if steady { dir.join(gi::STEADY).join(name) } else { dir.join(name) };
+            assert_eq!(files[&key].path, used);
+            assert_eq!(asked.contains(&dir.join("heap-2097152").join(name)), !steady);
+        }
+    }
+
+    #[test]
+    fn a_sun_alpha_build_is_read_only_with_its_switch_and_falls_back_to_the_plain_file() {
+        use super::{DISTANT_SUN, File, SunAlpha, attach_variants_with, choose_o3, sun_alpha_build};
+        use std::collections::HashMap;
+        use std::path::{Path, PathBuf};
+        let plain = |path: &Path| File {
+            path: path.to_path_buf(),
+            bytes: Vec::new(),
+            digest_set: false,
+            bindings: Vec::new(),
+            native_16bit: false,
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            wide: None,
+            od: None,
+            counted: None,
+            rays: false,
+            no_rt: None,
+            rebuild: None,
+            sun_alpha: None,
+            gi: None,
+        };
+        let dir = PathBuf::from("replace");
+        let traced = "9701445db7a7e2f9";
+        let distant = DISTANT_SUN[0];
+        let name = |hash: &str| format!("{hash}.compute.dxil");
+        for (wants_traced, wants_distant) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut files: HashMap<(String, &'static str), File> = [traced, distant]
+                .map(|hash| ((hash.to_owned(), "compute"), plain(&dir.join(name(hash)))))
+                .into();
+            let mut asked: Vec<PathBuf> = Vec::new();
+            let load = |path: &Path, _: &File, _: &str, _: &mut u64| {
+                let sun = path.starts_with(dir.join("sun-alpha"));
+                if sun {
+                    asked.push(path.to_path_buf());
+                }
+                (sun || path.starts_with(dir.join("rt-rebuild"))).then(|| plain(path))
+            };
+            let wanted = SunAlpha { traced: wants_traced, distant: wants_distant };
+            attach_variants_with(&dir, &mut files, &mut 0, false, true, false, wanted, load);
+            assert_eq!(asked.len(), 2 * (usize::from(wants_traced) + usize::from(wants_distant)));
+            for (hash, on) in [(traced, wants_traced), (distant, wants_distant)] {
+                let file = files.get_mut(&(hash.to_owned(), "compute")).unwrap();
+                assert_eq!(file.sun_alpha.is_some(), on, "{hash}");
+                assert_eq!(std::ptr::eq(sun_alpha_build(false, file), &*file), !on);
+                if !on {
+                    continue;
+                }
+                let (_, o3) = choose_o3(false, true, sun_alpha_build(false, file));
+                assert_eq!(o3.unwrap().path, dir.join("sun-alpha").join(name(hash)), "before the rebuild");
+                let (_, o3) = choose_o3(true, false, sun_alpha_build(true, file));
+                assert_eq!(o3.unwrap().path, dir.join("sun-alpha").join("heap-2097152").join(name(hash)));
+                file.sun_alpha.as_mut().unwrap().wide = None;
+                assert!(std::ptr::eq(sun_alpha_build(true, file), &*file), "no wide build: the plain file");
+            }
+        }
     }
 
     #[test]
@@ -1583,6 +1870,7 @@ mod tests {
             rays: false,
             no_rt: None,
             rebuild: None,
+            sun_alpha: None,
             gi: None,
         };
         let mut base = plain("base.dxil");
@@ -1927,6 +2215,7 @@ mod env_tests {
             rays: false,
             no_rt: None,
             rebuild: None,
+            sun_alpha: None,
             gi: None,
         };
         let mut files = HashMap::from([(("0123456789abcdef".to_owned(), "compute"), base)]);

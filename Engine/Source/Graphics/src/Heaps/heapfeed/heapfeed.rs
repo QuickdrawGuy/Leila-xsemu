@@ -7,7 +7,24 @@ use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
+mod blocks;
 mod direct;
+mod frozen;
+mod lent;
+mod pages;
+mod split;
+mod stream;
+
+pub(crate) use frozen::{
+    clear as frozen_clear, faulted as frozen_faulted, release as frozen_release, shown_again as frozen_shown_again,
+    signalled as copies_signalled, went as copies_went, write_begins as frozen_write_begins, write_ends as frozen_write_ends,
+    written_later as frozen_written_later,
+};
+pub(crate) use lent::wanted as in_place_wanted;
+pub use lent::{any_lent, reused as frame_heap_reused};
+pub(crate) use pages::LEFT_OUT as PAGE_LEFT_OUT;
+pub use pages::page_written;
+pub use split::batched;
 
 pub(crate) fn direct_wanted() -> bool {
     direct::wanted()
@@ -88,6 +105,7 @@ impl Event {
 }
 
 const EVENTS: usize = 9;
+const _: () = assert!(EVENTS == crate::traffic::EVENTS);
 
 static HOOKED: AtomicBool = AtomicBool::new(false);
 
@@ -255,7 +273,7 @@ fn early_due(queued: u64) -> bool {
 }
 
 fn maybe_early() {
-    if early_on() && early_due(QUEUED_BYTES.load(Ordering::Relaxed)) {
+    if early_on() && !split::inside() && early_due(QUEUED_BYTES.load(Ordering::Relaxed)) {
         crate::host::heap_early();
     }
 }
@@ -290,6 +308,40 @@ fn take(src: usize, dst: *mut u8, len: usize) {
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
     }
+}
+
+fn take_up(src: usize, dst: *mut u8, len: usize) {
+    if !stream::copy(src, dst, len) {
+        take(src, dst, len);
+    }
+}
+
+static SMALL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn count_small(writes: usize, bytes: usize) {
+    if crate::feed::clock_log() {
+        SMALL[0].fetch_add(writes as u64, Ordering::Relaxed);
+        SMALL[1].fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn flip_idle_copies(arm: u64) -> Option<&'static str> {
+    if arm & crate::flip::HEAP_STREAM != 0
+        && let Some(why) = stream::idle()
+    {
+        return Some(why);
+    }
+    if arm & crate::flip::HEAP_FROZEN != 0
+        && let Some(why) = frozen::idle()
+    {
+        return Some(why);
+    }
+    if arm & crate::flip::HEAP_PAGES != 0
+        && let Some(why) = pages::idle_labelled()
+    {
+        return Some(why);
+    }
+    if arm & (crate::flip::HEAP_IN_PLACE | crate::flip::HEAP_IN_PLACE_ALL) != 0 { lent::idle() } else { None }
 }
 
 #[inline]
@@ -383,6 +435,13 @@ static CARD_WRITTEN: std::sync::RwLock<CardWritten> =
     std::sync::RwLock::new(CardWritten { ranges: Vec::new(), full: false });
 
 impl CardWritten {
+    fn meets(&self, from: usize, to: usize) -> bool {
+        self.full || {
+            let i = self.ranges.partition_point(|&(_, end)| end <= from);
+            self.ranges.get(i).is_some_and(|&(start, _)| start < to)
+        }
+    }
+
     fn holds(&self, from: usize, to: usize) -> bool {
         self.full || {
             let i = self.ranges.partition_point(|&(_, end)| end < to);
@@ -415,6 +474,9 @@ pub(crate) fn card_writes(at: u64, len: u64) {
         return;
     }
     let (from, to) = told(at as usize, (at + len) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    if ((to - from) as u64) < len {
+        pages::card_from(from);
+    }
     let known = cards_own_mine(|own| own.is_some_and(|own| own.iter().any(|&(a, b)| a <= from && from < b)))
         || CARD_WRITTEN.read().unwrap_or_else(|e| e.into_inner()).holds(from, to);
     if known {
@@ -625,6 +687,50 @@ fn small_lanes_on() -> bool {
     })
 }
 
+fn lanes_free_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let configured = *ON.get_or_init(|| {
+        let on = small_lanes_on() && leila_core::switch::on("LEILA_HEAP_LANES_FREE");
+        if on {
+            tracing::info!("the fed graphics heap: large writes taken with the lock let go, lanes held only to swap (LEILA_HEAP_LANES_FREE=1)");
+        }
+        on
+    });
+    configured != (crate::flip::on(crate::flip::LANES_FREE) && small_lanes_on())
+}
+
+pub(crate) fn flip_idle() -> Option<&'static str> {
+    if !small_lanes_on() {
+        Some("small writes do not go through lanes")
+    } else {
+        direct::in_use().then_some("announcements are written in place (LEILA_HEAP_DIRECT)")
+    }
+}
+
+fn lock_lane(lanes: &'static [Lane; LANE_COUNT], mine: usize, free: bool) -> std::sync::MutexGuard<'static, LaneHeld> {
+    if free {
+        for i in 0..LANE_COUNT {
+            match lanes[(mine + i) % LANE_COUNT].0.try_lock() {
+                Ok(lane) => return lane,
+                Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+        }
+    }
+    lanes[mine % LANE_COUNT].0.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn swap_lanes(lanes: &'static [Lane; LANE_COUNT], spare: &mut Vec<LaneHeld>, taken: impl FnOnce()) {
+    spare.resize_with(LANE_COUNT, LaneHeld::default);
+    let mut held: Vec<_> = lanes.iter().map(|l| l.0.lock().unwrap_or_else(|e| e.into_inner())).collect();
+    taken();
+    for (lane, s) in held.iter_mut().zip(spare.iter_mut()) {
+        std::mem::swap(&mut **lane, s);
+    }
+}
+
+static LANES_SPARE: Mutex<Vec<LaneHeld>> = Mutex::new(Vec::new());
+
 #[derive(Clone, Copy)]
 struct LaneWrite {
     seq: u64,
@@ -653,18 +759,17 @@ static LANES: [Lane; LANE_COUNT] = [const {
 static LANE_SEQ: AtomicU64 = AtomicU64::new(0);
 static LANES_PENDING: AtomicBool = AtomicBool::new(false);
 
-fn my_lane() -> &'static Mutex<LaneHeld> {
+fn my_lane() -> usize {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     thread_local! {
         static MINE: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
     }
-    let i = MINE.with(|m| {
+    MINE.with(|m| {
         if m.get() == usize::MAX {
-            m.set(NEXT.fetch_add(1, Ordering::Relaxed));
+            m.set(NEXT.fetch_add(1, Ordering::Relaxed) % LANE_COUNT);
         }
         m.get()
-    });
-    &LANES[i % LANE_COUNT].0
+    })
 }
 
 fn written_lane(address: usize, end: usize, event: Event, start: usize, stop: usize) -> bool {
@@ -689,7 +794,7 @@ fn written_lane(address: usize, end: usize, event: Event, start: usize, stop: us
     {
         return false;
     }
-    let mut lane = my_lane().lock().unwrap_or_else(|e| e.into_inner());
+    let mut lane = lock_lane(&LANES, my_lane(), lanes_free_on());
     if lane.writes.len() >= LANE_MAX_WRITES || lane.bytes.len() + len > LANE_MAX_BYTES {
         return false;
     }
@@ -711,10 +816,24 @@ impl Feed {
         if !LANES_PENDING.load(Ordering::Acquire) {
             return;
         }
-        let mut lanes: Vec<std::sync::MutexGuard<'static, LaneHeld>> =
-            LANES.iter().map(|l| l.0.lock().unwrap_or_else(|e| e.into_inner())).collect();
-        LANES_PENDING.store(false, Ordering::Release);
+        let taken = || {
+            QUEUED.store(true, Ordering::Release);
+            LANES_PENDING.store(false, Ordering::Release);
+        };
+        if lanes_free_on() {
+            let mut spare = LANES_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            swap_lanes(&LANES, &mut spare, taken);
+            self.absorb(&mut spare.iter_mut().collect::<Vec<_>>());
+        } else {
+            let mut held: Vec<_> = LANES.iter().map(|l| l.0.lock().unwrap_or_else(|e| e.into_inner())).collect();
+            taken();
+            self.absorb(&mut held.iter_mut().map(|l| &mut **l).collect::<Vec<_>>());
+        }
+    }
+
+    fn absorb(&mut self, lanes: &mut [&mut LaneHeld]) {
         let range = self.heap.as_ref().map(|h| (h.start, h.end));
+        count_small(lanes.iter().map(|l| l.writes.len()).sum(), lanes.iter().map(|l| l.bytes.len()).sum());
         let mut order: Vec<(u64, u32, u32)> = Vec::with_capacity(lanes.iter().map(|l| l.writes.len()).sum());
         for (i, lane) in lanes.iter().enumerate() {
             order.extend(lane.writes.iter().enumerate().map(|(j, w)| (w.seq, i as u32, j as u32)));
@@ -744,9 +863,6 @@ impl Feed {
                     *n = 0;
                 }
             }
-        }
-        if !self.pending_small.is_empty() {
-            QUEUED.store(true, Ordering::Release);
         }
     }
 
@@ -819,6 +935,7 @@ impl Feed {
                     if w.at > cursor {
                         let gap_len = (w.at - cursor) as usize;
                         let dst_off = (cursor - block.start) as usize;
+                        pages::forget(heap_start + cursor as usize, heap_start + w.at as usize);
                         take(heap_start + cursor as usize, unsafe { data.add(dst_off) }, gap_len);
                     }
                     let dst_off = (w.at - block.start) as usize;
@@ -830,6 +947,7 @@ impl Feed {
                 }
             } else {
                 assemble_block(block.start, block.end, group, &self.scratch, &mut self.block_buf, |gap_at, dst| {
+                    pages::forget(heap_start + gap_at as usize, heap_start + gap_at as usize + dst.len());
                     take(heap_start + gap_at as usize, dst.as_mut_ptr(), dst.len());
                 });
                 unsafe {
@@ -906,6 +1024,7 @@ impl Feed {
             if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
                 self.flush_pending(made)?;
             }
+            count_small(1, byte_len);
             let scratch_off = self.scratch.len();
             self.scratch.resize(scratch_off + byte_len, 0);
             take(from, unsafe { self.scratch.as_mut_ptr().add(scratch_off) }, byte_len);
@@ -975,12 +1094,12 @@ impl Feed {
             return Ok(());
         }
         match defer {
-            Some(pending) if outside_lock() => {
+            Some(pending) if outside_lock() || split::inside() || lanes_free_on() => {
                 let generation = GENERATION.load(Ordering::Relaxed) & 1;
                 WRITING[generation].fetch_add(1, Ordering::AcqRel);
                 pending.push(Pending { src: from, dst: data, len: to - from, writer: &WRITING[generation], fence: false });
             }
-            _ => take(from, data, to - from),
+            _ => take_up(from, data, to - from),
         }
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
@@ -1246,7 +1365,7 @@ struct Pending {
 
 impl Pending {
     fn take(self) {
-        take(self.src, self.dst, self.len);
+        take_up(self.src, self.dst, self.len);
         if self.fence {
             std::sync::atomic::fence(Ordering::SeqCst);
         }
@@ -1313,6 +1432,7 @@ fn waited_long(waited: std::time::Duration) {
 
 fn no_upload_memory() {
     static SAID: std::sync::Once = std::sync::Once::new();
+    pages::NOT_SENT.fetch_add(1, Ordering::AcqRel);
     SAID.call_once(|| tracing::warn!("the fed graphics heap: no upload memory; a range did not go up (said once)"));
 }
 
@@ -1519,6 +1639,18 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
 }
 
 pub fn written(address: usize, len: usize, event: Event) {
+    announced(address, len, event, false);
+}
+
+pub fn frame_heap_written(address: usize, len: usize) {
+    announced(address, len, Event::WriteBack, true);
+}
+
+pub fn frame_heaps_in_place() -> bool {
+    lent::frames_on() || crate::traffic::same_on()
+}
+
+fn announced(address: usize, len: usize, event: Event, frame_heap: bool) {
     if len == 0 || !on() {
         return;
     }
@@ -1528,10 +1660,39 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    pages::forget(address, end);
     if matches!(event, Event::WriteBack | Event::TransientRelease)
         && crate::inplace::on()
         && written_in_place(address, end, event)
     {
+        return;
+    }
+    if crate::traffic::same_on() && stop != 0 && address >= start && end <= stop {
+        crate::traffic::seen(event as usize, address, len);
+        blocks::seen(event, address, len);
+        if frame_heap {
+            blocks::stated(address, len);
+        }
+    }
+    if len > SMALL_MAX
+        && stop != 0
+        && address >= start
+        && end <= stop
+        && ((frame_heap && lent::frames_on())
+            || (matches!(event, Event::WriteBack | Event::TransientRelease) && lent::all_on()))
+        && lent::lend(address, end, event)
+    {
+        maybe_early();
+        return;
+    }
+    if event == Event::WriteBack
+        && stop != 0
+        && address >= start
+        && end <= stop
+        && frozen::on()
+        && frozen::freeze(address, end, event)
+    {
+        maybe_early();
         return;
     }
     if written_lane(address, end, event, start, stop) {
@@ -1589,6 +1750,9 @@ pub fn written(address: usize, len: usize, event: Event) {
         }
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
+        if split::inside() && pending.iter().all(|p| !p.fence) {
+            split::hold(&mut pending);
+        }
         for p in pending.drain(..) {
             p.take();
         }
@@ -1654,6 +1818,7 @@ fn written_in_place(address: usize, end: usize, event: Event) -> bool {
                     pieces: 1,
                 });
                 crate::inplace::counted_in_place((hi - lo) as u64);
+                crate::traffic::add(crate::traffic::IN_PLACE, (hi - lo) as u64);
             }
             kept += b - a;
             count(2 * event as usize, 1);
@@ -1711,6 +1876,9 @@ pub fn regions(named: &[Region]) {
 }
 
 pub fn flipped() {
+    if crate::traffic::same_on() {
+        blocks::flip();
+    }
     #[cfg(feature = "diagnostics")]
     crate::passrec::flip();
     #[cfg(feature = "diagnostics")]
@@ -2434,9 +2602,14 @@ pub(crate) fn line(frames: f64) {
             *sum += n;
         }
     }
+    for i in 0..EVENTS {
+        crate::traffic::add(crate::traffic::HEAP + i, c[2 * i + 1]);
+    }
     if !made() {
         return;
     }
+    copies_line(frames, &c);
+    blocks::line(frames);
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let e = |event: Event| (n(c[2 * event as usize]), mb(c[2 * event as usize + 1]));
@@ -2487,6 +2660,74 @@ pub(crate) fn line(frames: f64) {
     );
     lie_line(frames);
     direct::line(frames);
+}
+
+fn copies_line(frames: f64, c: &[u64; 2 * EVENTS + 6]) {
+    if !crate::feed::clock_log() {
+        return;
+    }
+    let taken = |of: &[AtomicU64]| -> Vec<f64> { of.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect() };
+    let (small, streamed, lent) = (taken(&SMALL), taken(&stream::STREAMED), taken(&lent::COUNTS));
+    let all = |odd: usize| (0..EVENTS).map(|i| c[2 * i + odd]).sum::<u64>() as f64 / frames;
+    let [ranges, bytes] = [all(0) - small[0] - lent[0], all(1) - small[1] - lent[1]].map(|n| n.max(0.0));
+    tracing::info!(
+        "traffic, fed heap, a frame: {ranges:.1} large ranges of {:.2} MB copied into upload memory by the processor ({:.1} of \
+         {:.2} MB past the shared cache), {:.1} small ones of {:.3} MB through buffers of ours first, {:.1} of {:.2} MB left in \
+         title memory for the card; at flips {:.2} of {:.3} MB of those taken after all, {:.2} waits of {:.3} ms",
+        bytes / 1e6,
+        streamed[0],
+        streamed[1] / 1e6,
+        small[0],
+        small[1] / 1e6,
+        lent[0],
+        lent[1] / 1e6,
+        lent[2],
+        lent[3] / 1e6,
+        lent[4],
+        lent[5] / 1e3,
+    );
+    frozen::line(frames);
+    sizes_line(frames);
+}
+
+static SIZES: [AtomicU64; 1 + 2 * SIZE_CLASSES] = [const { AtomicU64::new(0) }; 1 + 2 * SIZE_CLASSES];
+const SIZE_CLASSES: usize = 4;
+
+fn size_class(len: u64) -> usize {
+    [256, 4 << 10, 64 << 10].iter().filter(|&&most| len > most).count()
+}
+
+fn count_sizes(queued: &[Queued]) {
+    if !crate::feed::clock_log() {
+        return;
+    }
+    let mut counts = [0u64; 1 + 2 * SIZE_CLASSES];
+    counts[0] = 1;
+    for q in queued {
+        let class = 1 + 2 * size_class(q.len);
+        counts[class] += 1;
+        counts[class + 1] += q.len;
+    }
+    for (sum, n) in SIZES.iter().zip(counts) {
+        sum.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+fn sizes_line(frames: f64) {
+    let c = SIZES.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "traffic, fed heap copy commands, a frame: {:.1} sends; up to 256 bytes {:.1} of {:.1} KB, up to 4 KiB {:.1} of {:.1} KB, \
+         up to 64 KiB {:.1} of {:.1} KB, larger {:.1} of {:.2} MB",
+        c[0],
+        c[1],
+        c[2] / 1e3,
+        c[3],
+        c[4] / 1e3,
+        c[5],
+        c[6] / 1e3,
+        c[7],
+        c[8] / 1e6,
+    );
 }
 
 static LIE: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
@@ -2545,7 +2786,7 @@ fn lie_line(frames: f64) {
 }
 
 pub(crate) fn queued() -> bool {
-    QUEUED.load(Ordering::Acquire) || LANES_PENDING.load(Ordering::Acquire)
+    LANES_PENDING.load(Ordering::Acquire) || QUEUED.load(Ordering::Acquire)
 }
 
 fn take_queued_pieces<T>(
@@ -2597,6 +2838,8 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     };
     let buffer = heap.shadow.buffer.clone();
     let mut queued = std::mem::take(&mut guard.queued);
+    lent::sent(number);
+    frozen::taken();
     take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
     let generation = take_all(number, &mut queued);
     drop(guard);
@@ -2606,6 +2849,8 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     if queued.is_empty() {
         return None;
     }
+    crate::feed::add(crate::feed::HEAP_COPIES, queued.len() as u64);
+    count_sizes(&queued);
     Some((queued, buffer))
 }
 
@@ -2620,11 +2865,16 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
     Some((queued, buffer))
 }
 
-pub(crate) fn send(host: &crate::host::Host, number: u64) {
+pub(crate) fn may_go_ahead() -> bool {
+    queued() && !direct::in_use()
+}
+
+pub(crate) fn send(host: &crate::host::Host, number: u64) -> usize {
     if !queued() {
-        return;
+        return 0;
     }
-    let Some((queued, buffer)) = drain_for_send(number) else { return };
+    let Some((queued, buffer)) = drain_for_send(number) else { return 0 };
+    let count = queued.len();
     if crate::cardzones::times() {
         lie(&queued);
     }
@@ -2640,11 +2890,13 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         })
         .collect();
     host.copy_send_refs(number, &copies);
+    frozen::went();
     for q in queued {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
     }
+    count
 }
 
 #[cfg(test)]
@@ -3182,6 +3434,145 @@ mod tests {
         });
         assert_eq!(checked, WRITERS * EACH);
         drop(uploads);
+    }
+}
+
+#[cfg(test)]
+mod lanes_free_tests {
+    use super::*;
+
+    fn lanes() -> &'static [Lane; LANE_COUNT] {
+        Box::leak(Box::new(std::array::from_fn(|_| Lane(Mutex::new(LaneHeld::default())))))
+    }
+
+    #[test]
+    fn a_held_lane_is_passed_over_only_when_free() {
+        let l = lanes();
+        let own = l[3].0.lock().unwrap();
+        lock_lane(l, 3, true).writes.push(LaneWrite { seq: 0, address: 0, off: 0, len: 0 });
+        assert_eq!(l[4].0.lock().unwrap().writes.len(), 1);
+        drop(own);
+        lock_lane(l, 3, false).writes.push(LaneWrite { seq: 1, address: 0, off: 0, len: 0 });
+        assert_eq!(l[3].0.lock().unwrap().writes.len(), 1);
+    }
+
+    #[test]
+    fn swapped_lanes_keep_the_order_and_every_write() {
+        const WRITERS: usize = 6;
+        const EACH: usize = 20_000;
+        let l = lanes();
+        let seq = AtomicU64::new(0);
+        let (pending, queued) = (AtomicBool::new(false), AtomicBool::new(false));
+        let done = AtomicBool::new(false);
+        let taken = std::thread::scope(|s| {
+            let writers: Vec<_> = (0..WRITERS)
+                .map(|t| {
+                    let (seq, pending, queued) = (&seq, &pending, &queued);
+                    s.spawn(move || {
+                        for _ in 0..EACH {
+                            let mut lane = lock_lane(l, t, true);
+                            let n = seq.fetch_add(1, Ordering::AcqRel);
+                            let off = lane.bytes.len() as u32;
+                            lane.bytes.extend_from_slice(&n.to_le_bytes());
+                            lane.writes.push(LaneWrite { seq: n, address: t, off, len: 8 });
+                            pending.store(true, Ordering::Release);
+                            drop(lane);
+                            assert!(pending.load(Ordering::Acquire) || queued.load(Ordering::Acquire), "a write hidden from the submission");
+                        }
+                    })
+                })
+                .collect();
+            let taker = s.spawn(|| {
+                let (mut spare, mut next, mut n) = (Vec::new(), 0u64, 0usize);
+                loop {
+                    let last = done.load(Ordering::Acquire);
+                    swap_lanes(l, &mut spare, || {
+                        queued.store(true, Ordering::Release);
+                        pending.store(false, Ordering::Release);
+                    });
+                    let mut batch: Vec<u64> = Vec::new();
+                    for lane in &mut spare {
+                        for w in lane.writes.drain(..) {
+                            let at = w.off as usize;
+                            assert_eq!(lane.bytes[at..at + 8], w.seq.to_le_bytes());
+                            batch.push(w.seq);
+                        }
+                        lane.bytes.clear();
+                    }
+                    batch.sort_unstable();
+                    for &b in &batch {
+                        assert_eq!(b, next, "a write out of order");
+                        next += 1;
+                    }
+                    n += batch.len();
+                    if last {
+                        return n;
+                    }
+                }
+            });
+            for w in writers {
+                w.join().unwrap();
+            }
+            done.store(true, Ordering::Release);
+            taker.join().unwrap()
+        });
+        assert_eq!(taken, WRITERS * EACH);
+    }
+}
+
+#[cfg(test)]
+mod flip_tests {
+    use super::*;
+
+    #[test]
+    fn lanes_taken_either_way_by_turns_lose_nothing() {
+        const WRITERS: usize = 6;
+        const EACH: usize = 20_000;
+        let lanes: &'static [Lane; LANE_COUNT] =
+            Box::leak(Box::new(std::array::from_fn(|_| Lane(Mutex::new(LaneHeld::default())))));
+        let (seq, done) = (AtomicU64::new(0), AtomicBool::new(false));
+        let next = std::thread::scope(|s| {
+            let writers: Vec<_> = (0..WRITERS)
+                .map(|t| {
+                    let seq = &seq;
+                    s.spawn(move || {
+                        for i in 0..EACH {
+                            let mut lane = lock_lane(lanes, t % 3, i % 7 < 3);
+                            let n = seq.fetch_add(1, Ordering::AcqRel);
+                            lane.writes.push(LaneWrite { seq: n, address: t, off: 0, len: 0 });
+                        }
+                    })
+                })
+                .collect();
+            let taker = s.spawn(|| {
+                let (mut spare, mut next, mut round) = (Vec::new(), 0u64, 0usize);
+                loop {
+                    let last = done.load(Ordering::Acquire);
+                    round += 1;
+                    let mut batch: Vec<u64> = if round.is_multiple_of(2) {
+                        swap_lanes(lanes, &mut spare, || {});
+                        spare.iter_mut().flat_map(|l| l.writes.drain(..)).map(|w| w.seq).collect()
+                    } else {
+                        let mut held: Vec<_> = lanes.iter().map(|l| l.0.lock().unwrap()).collect();
+                        held.iter_mut().flat_map(|l| l.writes.drain(..)).map(|w| w.seq).collect()
+                    };
+                    batch.sort_unstable();
+                    for b in batch {
+                        assert_eq!(b, next, "a write lost or out of order");
+                        next += 1;
+                    }
+                    if last {
+                        return next;
+                    }
+                }
+            });
+            for w in writers {
+                w.join().unwrap();
+            }
+            done.store(true, Ordering::Release);
+            taker.join().unwrap()
+        });
+        assert_eq!(next, (WRITERS * EACH) as u64);
     }
 }
 

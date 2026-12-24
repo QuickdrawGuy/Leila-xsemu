@@ -4,12 +4,12 @@ Add `https://github.com/QuickdrawGuy/Leila-xsemu` as a custom source runner,
 then build/install it. Starting this runner opens **Leila's original graphical
 launcher** with XSEmu's selected game folder. Press Launch in Leila to start.
 
-This version incorporates **Leila v2.2.0**, release commit
-`8c58ecf9ff15c9615b618f4cffc4d0be7b1da4df`. Every file from that upstream
+This version incorporates **Leila v2.3.0**, release commit
+`0c76f06cc35af17247e0c67964830734e95f9e26`. Every file from that upstream
 commit is preserved unchanged, including `Engine/`, `Launcher/`, `Content/`,
 `Shaders/`, the documentation, and the standalone `build.ps1` entry point.
 The previous upstream checkout/rename/patch assembly is no longer needed:
-v2.2.0 includes the engine source directly.
+v2.3.0 includes the engine source directly.
 
 Leila keeps its own hardware detection, automatic presets and Undo, settings,
 controls, fixes, dependency preparation, shader cache handling, and save backup
@@ -20,8 +20,8 @@ saving a game folder supplied by XSEmu. It does not add rendering changes.
 
 The release channel is used by default, as in upstream `build.ps1`. Existing
 settings stay in `%APPDATA%\Leila\config.json`, and the installation defaults
-to `%LOCALAPPDATA%\Leila`. Leila's own v2.2.0 migration handles its new
-versioned engine/cache folders and preserves user-selected installation paths.
+to `%LOCALAPPDATA%\Leila`. Leila's own migration retains the versioned engine/cache folders and preserves
+user-selected installation paths.
 XSEmu's generic pre-cache button is not used; the native launcher manages this.
 
 ## Build integration
@@ -37,11 +37,13 @@ built from the separate `Engine` workspace, using its original lockfile, release
 profile and `x86-64-v3` CPU baseline. The original Direct3D 12 preparation script
 fetches and verifies Microsoft's Agility runtime. The existing SHA-256-pinned
 SDL3 and FidelityFX runtimes are retained as the optional extras described by
-upstream's source-build instructions. No engine-base repository is fetched.
+upstream's source-build instructions. XeSS preparation remains managed by
+Leila's original launcher when that upscaler is selected. No engine-base
+repository is fetched.
 
 The adapter's root Cargo lockfile preserves the registry dependency entries
 from the upstream launcher lockfile. `crates/victory-formats/` mirrors the
-v2.2.0 format crate under XSEmu's required package name; only its integration
+v2.3.0 format crate under XSEmu's required package name; only its integration
 test's crate import is renamed. The engine uses its original format crate.
 
 `apps/victory/frontend/` is the production output of the unchanged upstream
@@ -58,11 +60,11 @@ Replace `apps/victory/frontend/` with the resulting `Launcher/dist/` contents.
 
 ## Official release shader assets
 
-The public v2.2.0 source omits the compiled replacement shaders that the
+The public v2.3.0 source omits the compiled replacement shaders that the
 launcher's default settings require. The adapter downloads the **official
-Leila.V2.2.exe** from upstream's v2.2.0 release, checks its published SHA-256
+Leila.V2.3.exe** from upstream's v2.3.0 release, checks its published SHA-256
 and size, and reads only its shader resources without running that executable.
-All 446 original shader files (374 DXIL programs plus view/interface metadata
+All 497 original shader files (425 DXIL programs plus view/interface metadata
 and their variants) are bundled unchanged beside our source-built engine.
 The download is cached under `Engine/target/xsemu-downloads/`.
 

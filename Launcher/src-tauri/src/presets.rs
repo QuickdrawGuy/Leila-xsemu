@@ -3,15 +3,19 @@ use crate::enhancements::{self, Feature};
 use crate::launch::Shared;
 use crate::system::Specs;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tauri::State;
 
 pub const CUSTOM: &str = "custom";
+pub const START: &str = "quality";
+pub const FULL_TEXTURES_GB: u32 = 8;
+pub const ROOMY_GB: u32 = 10;
 
 pub struct Preset {
     pub id: &'static str,
     pub name: &'static str,
+    pub group: &'static str,
     pub description: &'static str,
     pub gives_up: &'static str,
     pub for_whom: &'static str,
@@ -22,15 +26,91 @@ pub struct Preset {
     pub rt_shadows: bool,
     pub frame_gen: Option<&'static str>,
     pub fps_cap: Option<u32>,
+    pub draw: Option<&'static str>,
+    pub streets: Option<&'static str>,
+    pub card_gb: u32,
 }
 
-pub static PRESETS: [Preset; 5] = [
+pub static PRESETS: [Preset; 12] = [
+    Preset {
+        id: "max-fps",
+        name: "Max FPS",
+        group: "speed",
+        description: "Speed comes first: a softer picture, half the draw distance and quiet streets.",
+        gives_up: "a lot of sharpness, some texture detail, half of the draw distance, and more than half of the people and traffic.",
+        for_whom: "PCs that need the most speed, with 8 GB of video memory or more.",
+        detail: "series-s",
+        console: "series-s",
+        upscaling: "performance",
+        texture_detail: 1,
+        rt_shadows: false,
+        frame_gen: None,
+        fps_cap: None,
+        draw: Some("50%"),
+        streets: Some("40%"),
+        card_gb: 8,
+    },
+    Preset {
+        id: "performance",
+        name: "Performance",
+        group: "speed",
+        description: "More speed, with full textures and the light and shadows of Quality.",
+        gives_up: "some sharpness, some draw distance, and half of the people and traffic.",
+        for_whom: "PCs that need more speed, with 8 GB of video memory or more.",
+        detail: "series-s",
+        console: "series-s",
+        upscaling: "balanced",
+        texture_detail: 0,
+        rt_shadows: false,
+        frame_gen: None,
+        fps_cap: None,
+        draw: Some("70%"),
+        streets: Some("50%"),
+        card_gb: FULL_TEXTURES_GB,
+    },
+    Preset {
+        id: "balanced",
+        name: "Balanced",
+        group: "speed",
+        description: "As sharp as Quality, with a slightly shorter draw distance and fewer people and cars.",
+        gives_up: "a little draw distance, and a quarter of the people and traffic.",
+        for_whom: "PCs that need a little more speed, with 8 GB of video memory or more.",
+        detail: "series-s",
+        console: "series-s",
+        upscaling: "quality",
+        texture_detail: 0,
+        rt_shadows: false,
+        frame_gen: None,
+        fps_cap: None,
+        draw: Some("80%"),
+        streets: Some("75%"),
+        card_gb: FULL_TEXTURES_GB,
+    },
+    Preset {
+        id: "low-memory",
+        name: "6 GB Cards",
+        group: "speed",
+        description: "A softer picture and light textures, made for cards with 6 GB of video memory.",
+        gives_up: "a lot of sharpness and texture detail, some grass, some mirror and water detail, some shadows, and frame generation, which it turns off.",
+        for_whom: "Graphics cards with about 6 GB of video memory.",
+        detail: "medium",
+        console: "series-s",
+        upscaling: "performance",
+        texture_detail: 2,
+        rt_shadows: false,
+        frame_gen: Some("off"),
+        fps_cap: None,
+        draw: None,
+        streets: None,
+        card_gb: 6,
+    },
     Preset {
         id: "very-low-memory",
-        name: "Low",
-        description: "The lightest setup. Based on the Series S picture, with less detail in the world and softer textures, so the game fits small graphics cards.",
-        gives_up: "some sharpness, texture detail, view distance, grass, reflections and frame generation.",
-        for_whom: "Graphics cards with 4 GB of video memory or less, laptops without a separate graphics card, and PCs with less than 12 GB of memory.",
+        name: "4 GB Cards",
+        group: "speed",
+        description: "The lightest textures, little grass and a short draw distance, made for the smallest cards.",
+        gives_up: "a lot of sharpness and texture detail, half of the draw distance for objects, most of the grass, some mirror and water detail, some shadows, and frame generation, which it turns off.",
+        for_whom: "Cards with 4 GB of video memory or less, graphics built into the processor, and PCs with less than 12 GB of memory.",
         detail: "low",
         console: "series-s",
         upscaling: "performance",
@@ -38,55 +118,17 @@ pub static PRESETS: [Preset; 5] = [
         rt_shadows: false,
         frame_gen: Some("off"),
         fps_cap: None,
-    },
-    Preset {
-        id: "low-memory",
-        name: "Medium",
-        description: "The Series S world with a softer picture and lighter textures. View distance, grass and reflections stay as on the console.",
-        gives_up: "some sharpness, some texture detail and frame generation.",
-        for_whom: "Graphics cards with about 6 GB of video memory, or bigger ones that need more speed.",
-        detail: "medium",
-        console: "series-s",
-        upscaling: "performance",
-        texture_detail: 2,
-        rt_shadows: false,
-        frame_gen: Some("off"),
-        fps_cap: None,
-    },
-    Preset {
-        id: "console",
-        name: "High (Series S)",
-        description: "The Xbox Series S picture with textures one step lower, so it fits 8 GB cards. This is the setup Leila was tested with.",
-        gives_up: "one step of texture detail.",
-        for_whom: "Most gaming PCs, with 8 GB of video memory and 16 GB of memory.",
-        detail: "medium",
-        console: "series-s",
-        upscaling: "console",
-        texture_detail: 1,
-        rt_shadows: false,
-        frame_gen: None,
-        fps_cap: None,
-    },
-    Preset {
-        id: "console-sharp",
-        name: "Ultra (Series X)",
-        description: "The Xbox Series X picture, sharper than Series S, with full-size textures. It asks a lot more of your PC.",
-        gives_up: "",
-        for_whom: "Strong PCs: RTX 40 or 50 class cards with 12 GB of video memory or more, and 32 GB of memory.",
-        detail: "medium",
-        console: "series-x",
-        upscaling: "console",
-        texture_detail: 0,
-        rt_shadows: false,
-        frame_gen: None,
-        fps_cap: None,
+        draw: None,
+        streets: None,
+        card_gb: 0,
     },
     Preset {
         id: "slow-processor",
-        name: "Slower processor",
-        description: "The Series S picture with fewer things drawn far away and a steady 30 frames per second, so an older processor can keep up.",
-        gives_up: "some view distance, grass, small objects far away and reflections, and any frame rate above 30.",
-        for_whom: "Older or smaller processors, with 4 cores or fewer.",
+        name: "Older Processor",
+        group: "speed",
+        description: "Fewer things far away and a limit of 30 frames per second, so an older processor has less to do.",
+        gives_up: "some texture detail, half of the draw distance for objects, most of the grass, some mirror and water detail, some shadows, and any frame rate above the limit.",
+        for_whom: "Older processors and ones with 4 cores or fewer, with 8 GB of video memory or more.",
         detail: "low",
         console: "series-s",
         upscaling: "console",
@@ -94,6 +136,117 @@ pub static PRESETS: [Preset; 5] = [
         rt_shadows: false,
         frame_gen: None,
         fps_cap: Some(30),
+        draw: None,
+        streets: None,
+        card_gb: 8,
+    },
+    Preset {
+        id: "quality",
+        name: "Quality",
+        group: "console",
+        description: "The world of the Series S: its detail, light, shadows, people and traffic, with full textures.",
+        gives_up: "nothing. The other presets are compared with this one.",
+        for_whom: "Most gaming PCs with 8 GB of video memory or more. 10 GB leaves more room.",
+        detail: "series-s",
+        console: "series-s",
+        upscaling: "quality",
+        texture_detail: 0,
+        rt_shadows: false,
+        frame_gen: None,
+        fps_cap: None,
+        draw: None,
+        streets: None,
+        card_gb: FULL_TEXTURES_GB,
+    },
+    Preset {
+        id: "console",
+        name: "Quality Light",
+        group: "console",
+        description: "Close to Quality, with lighter textures and a few lighter effects, to leave 8 GB cards more room.",
+        gives_up: "some texture detail, some grass, some mirror and water detail, ray-traced moving shadows, and smoke and fire shadows.",
+        for_whom: "Gaming PCs with 8 GB of video memory or more, and 16 GB of memory.",
+        detail: "medium",
+        console: "series-s",
+        upscaling: "console",
+        texture_detail: 1,
+        rt_shadows: false,
+        frame_gen: None,
+        fps_cap: None,
+        draw: None,
+        streets: None,
+        card_gb: 8,
+    },
+    Preset {
+        id: "console-sharp",
+        name: "Ultra (Series X)",
+        group: "console",
+        description: "The world of the Series X: more grass, clearer road markings, and finer lamp shadows and hair than the Series S.",
+        gives_up: "speed and video memory.",
+        for_whom: "Strong PCs with 10 GB of video memory or more, and 32 GB of memory.",
+        detail: "series-x",
+        console: "series-x",
+        upscaling: "console",
+        texture_detail: 0,
+        rt_shadows: false,
+        frame_gen: None,
+        fps_cap: None,
+        draw: None,
+        streets: None,
+        card_gb: ROOMY_GB,
+    },
+    Preset {
+        id: "sharp",
+        name: "Extra Sharp",
+        group: "picture",
+        description: "The same world as Quality, drawn sharper.",
+        gives_up: "some speed.",
+        for_whom: "PCs that run Quality with room to spare, with 8 GB of video memory or more.",
+        detail: "series-s",
+        console: "series-s",
+        upscaling: "ultraquality",
+        texture_detail: 0,
+        rt_shadows: false,
+        frame_gen: None,
+        fps_cap: None,
+        draw: None,
+        streets: None,
+        card_gb: FULL_TEXTURES_GB,
+    },
+    Preset {
+        id: "cinematic",
+        name: "Cinematic",
+        group: "picture",
+        description: "The world of the Series X with finer shadows, water, mirrors and fog, and a limit of 30 frames per second like the console.",
+        gives_up: "speed, video memory, and any frame rate above the limit.",
+        for_whom: "Strong PCs with 12 GB of video memory or more, for slow and beautiful play.",
+        detail: "cinematic",
+        console: "series-x",
+        upscaling: "console",
+        texture_detail: 0,
+        rt_shadows: false,
+        frame_gen: None,
+        fps_cap: Some(30),
+        draw: None,
+        streets: None,
+        card_gb: 12,
+    },
+    Preset {
+        id: "maximum",
+        name: "Maximum",
+        group: "picture",
+        description: "Most options at their highest level, a longer draw distance, and a picture drawn at full size. The first start takes longer.",
+        gives_up: "a lot of speed and video memory.",
+        for_whom: "Only the strongest PCs, with 16 GB of video memory or more. Leila never suggests this one.",
+        detail: "maximum",
+        console: "series-x",
+        upscaling: "dlaa",
+        texture_detail: 0,
+        rt_shadows: true,
+        frame_gen: None,
+        fps_cap: None,
+        draw: None,
+        streets: None,
+        card_gb: 16,
     },
 ];
 
@@ -103,7 +256,6 @@ pub struct Facts {
     pub memory_gb: u32,
     pub video_memory_gb: Option<u32>,
     pub rtx_series: Option<u32>,
-    pub x3d: bool,
     pub slow_processor: bool,
 }
 
@@ -114,8 +266,6 @@ pub struct Saved {
     pub kept_frame_gen: Option<String>,
     pub kept_fps_cap: Option<u32>,
     pub undo: Option<Box<Undo>>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub moved: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -154,10 +304,12 @@ pub struct Line {
 pub struct Info {
     pub id: &'static str,
     pub name: &'static str,
+    pub group: &'static str,
     pub description: &'static str,
     pub gives_up: &'static str,
     pub for_whom: &'static str,
     pub lines: Vec<Line>,
+    pub levels: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -168,11 +320,21 @@ pub struct Status {
     pub recommended: String,
     pub reason: String,
     pub can_undo: bool,
-    pub moved_to: Option<&'static str>,
+    pub too_small: BTreeMap<&'static str, String>,
 }
 
 fn standard() -> &'static Preset {
-    PRESETS.iter().find(|p| p.id == "console").unwrap_or(&PRESETS[2])
+    PRESETS.iter().find(|p| p.id == "console").unwrap_or(&PRESETS[0])
+}
+
+pub fn graphics(p: &Preset) -> Graphics {
+    let mut g = Graphics::preset(p.detail);
+    for (key, value) in [("draw_scale", p.draw), ("crowd_density", p.streets), ("traffic_density", p.streets)] {
+        if let Some(value) = value {
+            g.levels.insert(key.into(), value.into());
+        }
+    }
+    g
 }
 
 pub fn find(id: &str) -> Option<&'static Preset> {
@@ -202,10 +364,12 @@ fn same_detail(a: &Graphics, b: &Graphics) -> bool {
         && (!a.sharpen || near(a.sharpen_strength, b.sharpen_strength))
         && a.tree_tessellation == b.tree_tessellation
         && a.damage_models == b.damage_models
+        && a.levels == b.levels
+        && a.extras == b.extras
 }
 
 pub fn matches(p: &Preset, o: &Options) -> bool {
-    same_detail(&o.graphics, &Graphics::preset(p.detail))
+    same_detail(&o.graphics, &graphics(p))
         && o.console == p.console
         && o.upscaler != "off"
         && o.dlss == p.upscaling
@@ -244,10 +408,10 @@ pub fn apply(p: &Preset, o: &mut Options, saved: &mut Saved) {
     release(&mut o.fps_cap, before.and_then(|b| b.fps_cap), &mut saved.kept_fps_cap);
     hold(&mut o.frame_gen, p.frame_gen.map(str::to_string), &mut saved.kept_frame_gen);
     hold(&mut o.fps_cap, p.fps_cap, &mut saved.kept_fps_cap);
-    let mut graphics = Graphics::preset(p.detail);
-    graphics.gamma = o.graphics.gamma;
-    graphics.fsr_sharpness = o.graphics.fsr_sharpness;
-    o.graphics = graphics;
+    let mut next = graphics(p);
+    next.gamma = o.graphics.gamma;
+    next.fsr_sharpness = o.graphics.fsr_sharpness;
+    o.graphics = next;
     o.preset = p.detail.into();
     o.console = p.console.into();
     if o.upscaler == "off" {
@@ -265,26 +429,26 @@ pub fn apply(p: &Preset, o: &mut Options, saved: &mut Saved) {
     saved.chosen = p.id.into();
 }
 
-pub fn upgrade(cfg: &mut Config, from: u32, specs: &Specs) {
-    if from >= crate::config::SETTINGS_VERSION {
+pub fn reset(cfg: &mut Config, f: &Facts) -> Result<(), String> {
+    let (mut next, mut saved) = (Config::first().options, Saved::default());
+    start(&mut next, &mut saved, f);
+    choose(cfg, next, saved)
+}
+
+pub fn start(o: &mut Options, saved: &mut Saved, f: &Facts) {
+    let preset = recommend(f).0;
+    apply(preset, o, saved);
+    if preset.id == START {
+        o.frame_gen = "off".into();
+    }
+}
+
+pub fn upgrade(cfg: &mut Config) {
+    if cfg.settings_version >= crate::config::SETTINGS_VERSION {
         return;
     }
-    let before = Undo::of(&cfg.options, &cfg.presets);
-    let mut o = cfg.options.clone();
-    o.pipeline_wait = 0;
-    if o.validate().is_err() {
-        o = Options::default();
-    }
-    o.stream_budget_mb = Some(0);
-    let mut saved = Saved::default();
-    let preset = recommend(&crate::hardware::facts_of(specs)).0;
-    let moved = !matches(preset, &cfg.options) || !enhancements::look(cfg).is_empty() || preset.frame_gen.is_some_and(|f| f != cfg.options.frame_gen);
-    apply(preset, &mut o, &mut saved);
-    saved.undo = Some(Box::new(before));
-    if choose(cfg, o, saved).is_ok() {
-        cfg.settings_version = crate::config::SETTINGS_VERSION;
-        cfg.presets.moved = moved;
-    }
+    cfg.options = usable(cfg.options.clone(), &Options::default());
+    cfg.settings_version = crate::config::SETTINGS_VERSION;
 }
 
 pub fn recommend(f: &Facts) -> (&'static Preset, String) {
@@ -296,16 +460,42 @@ pub fn recommend(f: &Facts) -> (&'static Preset, String) {
     } else if let Some(gb) = vram.filter(|&gb| gb <= 4) {
         ("very-low-memory", format!("your graphics card has only {gb} GB of video memory"))
     } else if let Some(gb) = vram.filter(|&gb| gb < 8) {
-        ("low-memory", format!("your graphics card has {gb} GB of video memory, less than the 8 GB the console picture needs"))
+        ("low-memory", format!("your graphics card has {gb} GB of video memory"))
     } else if f.slow_processor {
         ("slow-processor", "your processor has few cores for the game's busy streets".to_string())
-    } else if vram.is_some_and(|gb| gb >= 12) && f.memory_gb >= 30 && f.rtx_series.is_some_and(|s| s >= 4) && f.x3d {
-        ("console-sharp", "your PC is strong enough for the sharper Series X picture".to_string())
+    } else if let Some(gb) = vram.filter(|&gb| gb >= ROOMY_GB) {
+        (START, format!("your graphics card has {gb} GB of video memory, enough for full textures"))
+    } else if let Some(gb) = vram {
+        ("console", format!("your graphics card has {gb} GB of video memory and this leaves it some room. Quality fits too"))
     } else {
-        ("console", "your PC can show the game exactly as the console does".to_string())
+        ("console", "Leila could not see how much video memory your graphics card has".to_string())
     };
     let preset = find(id).unwrap_or(standard());
-    (preset, format!("Recommended for your PC: {}, because {because}.", preset.name))
+    (preset, format!("Suggested for your PC: {}, because {because}.", preset.name))
+}
+
+pub fn needed_gb(o: &Options) -> u32 {
+    if let Some(p) = PRESETS.iter().find(|p| matches(p, o)) {
+        return p.card_gb;
+    }
+    if o.console == "series-x" {
+        ROOMY_GB
+    } else if o.texture_detail < 2 || o.rt_shadows {
+        FULL_TEXTURES_GB
+    } else {
+        0
+    }
+}
+
+pub fn too_small(p: &Preset, f: &Facts) -> Option<String> {
+    if p.card_gb == 0 {
+        return None;
+    }
+    if f.shared_memory {
+        return Some("This may be too much for your PC, because its graphics have no memory of their own.".into());
+    }
+    let gb = f.video_memory_gb.filter(|&gb| gb < p.card_gb)?;
+    Some(format!("Your graphics card has {gb} GB of video memory and this is made for {} GB or more. You can try it, but textures can stay blurry and the game can stutter.", p.card_gb))
 }
 
 fn line(label: &'static str, value: &str, lower: bool) -> Line {
@@ -313,9 +503,10 @@ fn line(label: &'static str, value: &str, lower: bool) -> Line {
 }
 
 fn lines(p: &Preset) -> Vec<Line> {
-    let base = standard();
     let detail = match p.detail {
-        "medium" => "As on console",
+        "medium" => "A little lighter",
+        "series-s" | "series-x" => "As on console",
+        "maximum" => "Highest",
         "low" => "Lower",
         "max" => "Lowest",
         _ => "Higher",
@@ -335,30 +526,45 @@ fn lines(p: &Preset) -> Vec<Line> {
         Some("off") => "Off",
         Some(_) => "On",
     };
-    let rate = p.fps_cap.map_or("Your choice".to_string(), |n| format!("Steady {n}"));
+    let shadows = match p.detail {
+        "series-s" | "series-x" => "As on console",
+        "cinematic" => "On",
+        _ if p.rt_shadows => "On",
+        _ => "Off",
+    };
+    let distance = p.draw.unwrap_or(match p.detail {
+        "low" => "Shorter",
+        "maximum" => "Farther",
+        _ => "As on console",
+    });
+    let rate = p.fps_cap.map_or("Your choice".to_string(), |n| n.to_string());
     vec![
-        line("Console picture", if p.console == "series-x" { "Series X" } else { "Series S" }, false),
-        line("World detail", detail, p.detail != base.detail),
-        line("Upscaling quality", upscaling, p.upscaling != base.upscaling),
-        line("Textures", textures, p.texture_detail > base.texture_detail),
-        line("Ray-traced shadows", if p.rt_shadows { "On" } else { "Off" }, p.rt_shadows != base.rt_shadows),
+        line("Console profile", if p.console == "series-x" { "Series X" } else { "Series S" }, false),
+        line("World detail", detail, matches!(p.detail, "low" | "max" | "medium")),
+        line("Draw distance", distance, p.draw.is_some() || p.detail == "low"),
+        line("People and traffic", p.streets.unwrap_or("As in the game"), p.streets.is_some()),
+        line("Upscaling quality", upscaling, matches!(p.upscaling, "balanced" | "performance" | "ultraperformance")),
+        line("Texture detail", textures, p.texture_detail > 0),
+        line("Ray-traced moving shadows", shadows, shadows == "Off"),
         line("Frame generation", frames, p.frame_gen.is_some()),
-        line("Frame rate", &rate, p.fps_cap.is_some()),
+        line("Frame rate limit", &rate, p.fps_cap.is_some()),
     ]
 }
 
 pub fn list() -> Vec<Info> {
     let mut out: Vec<Info> = PRESETS
         .iter()
-        .map(|p| Info { id: p.id, name: p.name, description: p.description, gives_up: p.gives_up, for_whom: p.for_whom, lines: lines(p) })
+        .map(|p| Info { id: p.id, name: p.name, group: p.group, description: p.description, gives_up: p.gives_up, for_whom: p.for_whom, lines: lines(p), levels: graphics(p).levels })
         .collect();
     out.push(Info {
         id: CUSTOM,
         name: "Custom",
-        description: "Your own mix: single settings were changed after a preset was picked. Pick a preset to go back to a known setup.",
+        group: "",
+        description: "Your own mix of settings. Pick a preset to go back to a known setup.",
         gives_up: "",
         for_whom: "",
         lines: Vec::new(),
+        levels: BTreeMap::new(),
     });
     out
 }
@@ -366,8 +572,10 @@ pub fn list() -> Vec<Info> {
 pub fn status(cfg: &Config, specs: &Specs) -> Status {
     let (o, saved) = (&cfg.options, &cfg.presets);
     let plain = enhancements::look(cfg).is_empty();
-    let (recommended, reason) = recommend(&crate::hardware::facts_of(specs));
-    Status { current: if plain { current(o) } else { CUSTOM }.into(), chosen: saved.chosen.clone(), recommended: recommended.id.into(), reason, can_undo: saved.undo.is_some(), moved_to: find(&saved.chosen).filter(|_| saved.moved).map(|p| p.name) }
+    let facts = crate::hardware::facts_of(specs);
+    let (recommended, reason) = recommend(&facts);
+    let too_small = PRESETS.iter().filter_map(|p| Some((p.id, too_small(p, &facts)?))).collect();
+    Status { current: if plain { current(o) } else { CUSTOM }.into(), chosen: saved.chosen.clone(), recommended: recommended.id.into(), reason, can_undo: saved.undo.is_some(), too_small }
 }
 
 #[tauri::command]
@@ -407,7 +615,6 @@ pub fn choose(cfg: &mut Config, options: Options, mut saved: Saved) -> Result<()
     before.look = enhancements::look(cfg);
     enhancements::set_look(cfg, &BTreeSet::new())?;
     saved.undo = Some(before);
-    saved.moved = false;
     cfg.options = options;
     cfg.presets = saved;
     Ok(())
@@ -438,7 +645,6 @@ fn usable(old: Options, now: &Options) -> Options {
 
 pub fn undo(saved: &mut Saved) -> Option<Options> {
     let u = saved.undo.take()?;
-    saved.moved = false;
     saved.chosen = u.chosen;
     saved.kept_frame_gen = u.kept_frame_gen;
     saved.kept_fps_cap = u.kept_fps_cap;
@@ -446,8 +652,18 @@ pub fn undo(saved: &mut Saved) -> Option<Options> {
 }
 
 #[tauri::command]
-pub fn presets_keep() -> Result<(), String> {
-    Config::update(|cfg| cfg.presets.moved = false).map(|_| ())
+pub fn presets_reset(shared: State<Arc<Shared>>) -> Result<Options, String> {
+    let busy = shared.busy.lock().unwrap();
+    if *busy {
+        return Err(shared.busy_text("Close the game first, then reset the options."));
+    }
+    if crate::launch::game_running() {
+        return Err("Close the game first, then reset the options.".into());
+    }
+    let facts = crate::hardware::facts_of(crate::specs());
+    let cfg = Config::try_update(|cfg| reset(cfg, &facts))?;
+    let _ = crate::game_settings::apply(&cfg.data_dir(), &cfg.options);
+    Ok(cfg.options)
 }
 
 #[tauri::command]
@@ -493,8 +709,83 @@ mod tests {
         }
     }
 
+    fn sent_by(ids: &[&str]) -> String {
+        let mut out = String::new();
+        for &id in ids {
+            for (vendor, card, vram) in [("NVIDIA", "NVIDIA GeForce RTX 2060 SUPER", 8_000), ("AMD", "AMD Radeon RX 9070 XT", 16_000), ("AMD", "AMD Radeon RX 6600", 8_000), ("Intel", "Intel Arc A770", 16_000)] {
+                let mut cfg = Config { install_dir: std::env::temp_dir().join("leila-speed-floor-none"), ..Default::default() };
+                if let Some(p) = find(id) {
+                    apply(p, &mut cfg.options, &mut cfg.presets);
+                }
+                let mut specs = pc("Intel Core i5", 12, 16_000, card, vram);
+                specs.gpu.as_mut().unwrap().vendor = vendor.into();
+                out.push_str(&format!("# {id} on {card}\n"));
+                for (section, key, value) in crate::game_settings::engine_values(&cfg.options) {
+                    out.push_str(&format!("{section} {key} = {value}\n"));
+                }
+                for (key, value) in crate::game_settings::values(&cfg.options) {
+                    out.push_str(&format!("{key} = {value}\n"));
+                }
+                for (key, value) in crate::launch::environment(&cfg, &specs) {
+                    if !["_DIR", "_PATH", "_DLL", "_INI"].iter().any(|part| key.contains(part)) {
+                        out.push_str(&format!("{key} = {value}\n"));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     #[test]
-    fn a_new_install_is_on_console() {
+    fn the_speed_floor_is_unchanged() {
+        let newer = |l: &str| crate::switches::PLAIN_SPEED_OFF.iter().any(|k| l.starts_with(&format!("{k} = ")));
+        let free = ["LEILA_SSR_WAVEWIDE = 1", "LEILA_WATER_CLEAR = 1", "LEILA_WATER_UNWRITTEN = 1"];
+        let now = sent_by(&["default", "very-low-memory", "low-memory", "console", "slow-processor"]);
+        let (speed, now): (Vec<&str>, Vec<&str>) = now.lines().partition(|l| newer(l));
+        assert_eq!(speed.len(), 5 * 4 * 8);
+        let (added, same): (Vec<&str>, Vec<&str>) = now.into_iter().partition(|l| free.contains(l));
+        assert_eq!(added.len(), 5 * (3 + 2 + 2 + 3));
+        let before: Vec<&str> = include_str!("../testdata/speed-floor.txt").lines().collect();
+        assert_eq!(same, before);
+    }
+
+    #[test]
+    fn ultra_and_maximum_send_what_they_always_sent() {
+        let now = sent_by(&["console-sharp", "maximum"]);
+        let before: Vec<&str> = include_str!("../testdata/strong-presets.txt").lines().collect();
+        let newer = |l: &&str| crate::switches::PLAIN_SPEED_OFF.iter().any(|k| l.starts_with(&format!("{k} = ")));
+        assert_eq!(now.lines().filter(|l| !newer(l)).collect::<Vec<_>>(), before);
+    }
+
+    #[test]
+    fn maximum_is_never_suggested() {
+        for memory_gb in [8, 16, 32, 64, 128] {
+            for video_memory_gb in [None, Some(4), Some(8), Some(12), Some(16), Some(24), Some(32)] {
+                for rtx_series in [None, Some(3), Some(4), Some(5)] {
+                    for slow_processor in [false, true] {
+                        let f = Facts { shared_memory: false, memory_gb, video_memory_gb, rtx_series, slow_processor };
+                        assert_ne!(recommend(&f).0.id, "maximum");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_series_x_picture_keeps_the_console_level_where_ours_is_lower() {
+        let mut o = Options::default();
+        apply(find("console-sharp").unwrap(), &mut o, &mut Saved::default());
+        let sent: std::collections::HashMap<_, _> = crate::game_settings::engine_values(&o).into_iter().map(|(_, k, v)| (k, v)).collect();
+        for (key, _) in crate::picture::SERIES_X {
+            assert_eq!(sent[key], "default", "{key}");
+        }
+        for (key, ours) in [("lighting_quality", "high"), ("tree_quality", "medium"), ("texture_streaming_quality", "high"), ("water_tessellation_quality", "medium"), ("volumetrics_lighting_quality", "medium")] {
+            assert_eq!(sent[key], ours, "{key}");
+        }
+    }
+
+    #[test]
+    fn settings_without_a_choice_are_quality_light() {
         assert_eq!(current(&Options::default()), "console");
     }
 
@@ -514,7 +805,7 @@ mod tests {
         o.graphics.gamma = 18;
         let before = text(&o);
         let mut saved = Saved::default();
-        for id in ["low-memory", "very-low-memory", "slow-processor", "console-sharp", "console"] {
+        for id in PRESETS.iter().map(|p| p.id).chain(["console"]) {
             apply(find(id).unwrap(), &mut o, &mut saved);
         }
         assert_eq!(text(&o), before);
@@ -563,32 +854,257 @@ mod tests {
         }
     }
 
+    fn card(vram: u64) -> Specs {
+        pc("Intel Core i5", 12, 16_000, "NVIDIA GeForce RTX 4060", vram)
+    }
+
+    fn sent(o: &Options) -> BTreeMap<&'static str, String> {
+        crate::game_settings::engine_values(o).into_iter().map(|(_, k, v)| (k, v)).collect()
+    }
+
+    fn applied(id: &str) -> Options {
+        let mut o = Options::default();
+        apply(find(id).unwrap(), &mut o, &mut Saved::default());
+        o.validate().unwrap();
+        o
+    }
+
+    const RELEASED: &str = r#"{"theme":"winter","options":{"preset":"medium","console":"series-s","resolution":"1440","upscaler":"auto","dlss":"quality","dlssModel":"newest","frameGen":"off","frameGenX":2,"framePacing":"streamline","fpsCap":30,"textureDetail":0,"watchdogOff":true,"profileRun":false,"modMenu":true,"rtShadows":true,"fullscreen":true,"hdr":false,"mouseKeyboard":true,"englishKeyboard":true,"starterPipelines":null,"graphics":{"detailDistance":1.0,"grass":0.45,"smallObjects":1.0,"decorations":1,"textureSharpness":-0.5,"fog":"standard","longShadows":false,"particleShadows":false,"tintedShadows":false,"ambientOcclusion":2,"waterReflections":"medium","screenReflections":false,"motionBlur":false,"motionBlurStrength":1.0,"sharpen":true,"sharpenStrength":1.0,"fsrSharpness":0.2,"treeTessellation":false,"damageModels":true,"gamma":18}}}"#;
+
     #[test]
-    fn settings_from_an_older_version_move_to_the_recommended_preset_once() {
-        let mut cfg: Config = serde_json::from_str(r#"{"options":{"preset":"low","dlss":"performance","frameGen":"off","resolution":"1440","invertMouse":true,"pipelineWait":8,"streamBudgetMb":3000,"rtLights":true}}"#).unwrap();
+    fn an_update_keeps_every_setting_from_the_released_version() {
+        let old: serde_json::Value = serde_json::from_str(RELEASED).unwrap();
+        let mut cfg: Config = serde_json::from_str(RELEASED).unwrap();
         cfg.install_dir = std::env::temp_dir().join(format!("leila-upgrade-{}", std::process::id()));
-        let old = cfg.options.clone();
-        let s = pc("Intel Core i5", 12, 16_000, "NVIDIA GeForce RTX 4060", 8_000);
-        upgrade(&mut cfg, 0, &s);
-        assert_eq!(status(&cfg, &s).current, "console");
-        let o = &cfg.options;
-        assert_eq!((o.resolution.as_str(), o.invert_mouse, o.pipeline_wait, o.stream_budget_mb, o.frame_gen.as_str()), ("1440", true, 0, Some(0), "off"));
-        assert_eq!(status(&cfg, &s).moved_to, Some("High (Series S)"));
-        cfg.options.dlss = "quality".into();
-        let from = cfg.settings_version;
-        upgrade(&mut cfg, from, &s);
-        assert_eq!(cfg.options.dlss, "quality");
-        go_back(&mut cfg).unwrap();
-        assert_eq!(text(&cfg.options), text(&old));
-        assert_eq!(status(&cfg, &s).moved_to, None);
+        let before = (text(&cfg.options), sent(&cfg.options));
+        assert_eq!(cfg.settings_version, 0);
+        upgrade(&mut cfg);
+        assert_eq!(cfg.settings_version, crate::config::SETTINGS_VERSION);
+        assert_eq!((text(&cfg.options), sent(&cfg.options)), before);
+        let now = serde_json::to_value(&cfg.options).unwrap();
+        for (key, value) in old["options"].as_object().unwrap().iter().filter(|(k, _)| !["graphics", "profileRun", "englishKeyboard", "starterPipelines"].contains(&k.as_str())) {
+            assert_eq!(&now[key], value, "{key}");
+        }
+        for (key, value) in old["options"]["graphics"].as_object().unwrap() {
+            let same = match (now["graphics"][key].as_f64(), value.as_f64()) {
+                (Some(a), Some(b)) => (a - b).abs() < 0.001,
+                _ => &now["graphics"][key] == value,
+            };
+            assert!(same, "{key}");
+        }
+        let s = status(&cfg, &card(16_000));
+        assert_eq!((s.current.as_str(), s.recommended.as_str(), s.can_undo), (CUSTOM, "quality", false));
     }
 
     #[test]
-    fn nothing_is_said_when_the_update_changes_nothing() {
-        let mut cfg = Config { install_dir: std::env::temp_dir().join(format!("leila-upgrade-same-{}", std::process::id())), ..Default::default() };
-        let s = pc("Intel Core i5", 12, 16_000, "NVIDIA GeForce RTX 4060", 8_000);
-        upgrade(&mut cfg, 0, &s);
-        assert_eq!((status(&cfg, &s).current.as_str(), status(&cfg, &s).moved_to), ("console", None));
+    fn a_saved_preset_stays_after_an_update_picked_or_given() {
+        for vram in [4_000, 6_000, 8_000, 12_000, 16_000] {
+            for id in ["console", "console-sharp", "low-memory", "very-low-memory", "slow-processor", "maximum"] {
+                for chosen in ["", id] {
+                    for version in [0, crate::config::SETTINGS_VERSION] {
+                        let mut cfg = Config { install_dir: std::env::temp_dir().join("leila-kept-none"), settings_version: version, ..Default::default() };
+                        apply(find(id).unwrap(), &mut cfg.options, &mut cfg.presets);
+                        cfg.presets.chosen = chosen.into();
+                        let mut cfg: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+                        let before = serde_json::to_string(&(&cfg.options, &cfg.presets)).unwrap();
+                        upgrade(&mut cfg);
+                        assert_eq!(serde_json::to_string(&(&cfg.options, &cfg.presets)).unwrap(), before);
+                        assert_eq!(status(&cfg, &card(vram)).current, id);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn presets_saved_by_the_last_release_send_the_same_picture() {
+        for (id, detail, console, scale, textures, shown) in [
+            ("very-low-memory", "low", "series-s", "performance", 2, "very-low-memory"),
+            ("low-memory", "medium", "series-s", "performance", 2, "low-memory"),
+            ("console", "medium", "series-s", "console", 1, "console"),
+            ("slow-processor", "low", "series-s", "console", 1, "slow-processor"),
+            ("console-sharp", "medium", "series-x", "console", 0, CUSTOM),
+        ] {
+            let graphics = if detail == "low" {
+                r#"{"detailDistance":0.5,"grass":0.2,"smallObjects":2.0,"decorations":2,"textureSharpness":0.0,"ambientOcclusion":1,"waterReflections":"low","sharpen":false}"#
+            } else {
+                r#"{"detailDistance":1.0,"grass":0.5,"smallObjects":1.0,"decorations":1,"textureSharpness":-1.5,"ambientOcclusion":2,"waterReflections":"medium","sharpen":true}"#
+            };
+            let saved = format!(r#"{{"settingsVersion":22,"presets":{{"chosen":"{id}","moved":true}},"options":{{"preset":"{detail}","console":"{console}","dlss":"{scale}","textureDetail":{textures},"streamBudgetMb":0,"graphics":{graphics}}}}}"#);
+            let mut cfg: Config = serde_json::from_str(&saved).unwrap();
+            cfg.install_dir = std::env::temp_dir().join("leila-last-release-none");
+            cfg.options.validate().unwrap();
+            let before = text(&cfg.options);
+            upgrade(&mut cfg);
+            assert_eq!(text(&cfg.options), before, "{id}");
+            let now = sent(&cfg.options);
+            let (grass, objects) = if detail == "low" { ("0.25", "0.5") } else { ("0.5", "1") };
+            assert_eq!((now["grass_lod"].as_str(), now["object_detail_distance"].as_str(), now["mirror_quality"].as_str()), (grass, objects, "medium"), "{id}");
+            assert!(crate::picture::DIALS.iter().all(|key| !now.contains_key(key)), "{id}");
+            let s = status(&cfg, &card(16_000));
+            assert_eq!((s.current.as_str(), s.chosen.as_str()), (shown, id));
+        }
+    }
+
+    #[test]
+    fn a_new_install_starts_on_quality_when_the_card_has_room() {
+        for (vram, id, frame_gen) in [(6_000, "low-memory", "off"), (8_000, "console", "fsr"), (9_000, "console", "fsr"), (10_000, "quality", "off"), (12_000, "quality", "off"), (16_000, "quality", "off")] {
+            let mut cfg = Config { install_dir: std::env::temp_dir().join("leila-start-none"), ..Default::default() };
+            start(&mut cfg.options, &mut cfg.presets, &crate::hardware::facts_of(&card(vram)));
+            cfg.options.validate().unwrap();
+            let s = status(&cfg, &card(vram));
+            assert_eq!((s.current.as_str(), s.recommended.as_str(), cfg.options.frame_gen.as_str()), (id, id, frame_gen), "{vram}");
+            assert!(!s.too_small.contains_key(id), "{vram}");
+        }
+    }
+
+    #[test]
+    fn a_small_card_is_warned() {
+        let warned = |s: &Specs| status(&Config { install_dir: std::env::temp_dir().join("leila-warn-none"), ..Default::default() }, s).too_small;
+        let eight = warned(&card(8_000));
+        assert_eq!(eight.keys().copied().collect::<Vec<_>>(), ["cinematic", "console-sharp", "maximum"]);
+        assert!(eight["console-sharp"].starts_with("Your graphics card has 8 GB of video memory and this is made for 10 GB or more."));
+        assert_eq!(warned(&card(10_000)).keys().copied().collect::<Vec<_>>(), ["cinematic", "maximum"]);
+        assert!(warned(&card(16_000)).is_empty());
+        assert_eq!(warned(&card(4_000)).len(), PRESETS.len() - 1);
+        let mut shared = card(2_000);
+        shared.gpu.as_mut().unwrap().integrated = true;
+        assert!(!warned(&shared).contains_key("very-low-memory") && warned(&shared).contains_key("max-fps"));
+        shared.gpu = None;
+        assert!(warned(&shared).is_empty());
+    }
+
+    #[test]
+    fn quality_leaves_every_picture_level_to_the_game() {
+        for id in ["quality", "sharp"] {
+            let o = applied(id);
+            for (key, value) in sent(&o) {
+                if key != "gamma" {
+                    assert_eq!(value, crate::picture::CONSOLE, "{id}: {key}");
+                }
+            }
+            assert_eq!((o.console.as_str(), o.texture_detail, o.fps_cap), ("series-s", 0, 0));
+        }
+        assert_eq!(crate::launch::render_scale(&applied("quality").dlss), "0.667");
+        assert_eq!(crate::launch::render_scale(&applied("sharp").dlss), "0.77");
+    }
+
+    #[test]
+    fn the_faster_presets_change_only_what_their_text_says() {
+        let full = sent(&applied("quality"));
+        for (id, scale, textures, draw, streets) in [("max-fps", "0.5", 1, "50%", "40%"), ("performance", "0.58", 0, "70%", "50%"), ("balanced", "0.667", 0, "80%", "75%")] {
+            let o = applied(id);
+            assert_eq!((crate::launch::render_scale(&o.dlss), o.texture_detail, o.console.as_str()), (scale, textures, "series-s"), "{id}");
+            let mut wanted = full.clone();
+            wanted.extend([("draw_scale", draw.to_string()), ("crowd_density", streets.to_string()), ("traffic_density", streets.to_string())]);
+            assert_eq!(sent(&o), wanted, "{id}");
+            let p = find(id).unwrap();
+            let shown: Vec<_> = lines(p).into_iter().map(|l| (l.label, l.value)).collect();
+            assert!(shown.contains(&("Draw distance", draw.into())) && shown.contains(&("People and traffic", streets.into())));
+        }
+    }
+
+    #[test]
+    fn cinematic_is_the_series_x_with_some_levels_raised() {
+        let (o, x, max) = (applied("cinematic"), applied("console-sharp"), sent(&applied("maximum")));
+        assert_eq!((o.console.as_str(), o.fps_cap, o.texture_detail, o.dlss.as_str()), ("series-x", 30, 0, x.dlss.as_str()));
+        let (now, x) = (sent(&o), sent(&x));
+        assert_eq!(now["rt_dynamic_shadows"], "on");
+        let raised: Vec<_> = now.iter().filter(|(k, v)| x.get(*k) != Some(*v)).map(|(k, _)| *k).collect();
+        assert_eq!(raised.len(), crate::picture::CINEMATIC.len() + 1);
+        assert!(raised.len() < max.iter().filter(|(k, v)| x.get(*k) != Some(*v)).count());
+    }
+
+    #[test]
+    fn new_presets_leave_frame_generation_to_the_player() {
+        for id in ["max-fps", "performance", "balanced", "quality", "sharp", "cinematic"] {
+            for choice in ["off", "fsr", "dlss"] {
+                let mut o = Options { frame_gen: choice.into(), ..Default::default() };
+                apply(find(id).unwrap(), &mut o, &mut Saved::default());
+                assert_eq!(o.frame_gen, choice, "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn picking_any_preset_and_undoing_it_gives_back_the_old_setup() {
+        let mut mine: Config = serde_json::from_str(RELEASED).unwrap();
+        mine.install_dir = std::env::temp_dir().join("leila-undo-none");
+        mine.options.graphics.levels.insert("crowd_density".into(), "25%".into());
+        for from in [mine, Config { install_dir: std::env::temp_dir().join("leila-undo-none"), ..Default::default() }] {
+            for p in &PRESETS {
+                let mut cfg = from.clone();
+                let (mut next, mut saved) = (cfg.options.clone(), cfg.presets.clone());
+                apply(p, &mut next, &mut saved);
+                next.validate().unwrap();
+                choose(&mut cfg, next, saved).unwrap();
+                assert_eq!(status(&cfg, &card(16_000)).current, p.id);
+                go_back(&mut cfg).unwrap();
+                assert_eq!((text(&cfg.options), &cfg.presets.chosen), (text(&from.options), &from.presets.chosen), "{}", p.id);
+            }
+        }
+    }
+
+    #[test]
+    fn the_list_is_grouped_and_every_name_is_its_own() {
+        let names: BTreeSet<_> = PRESETS.iter().map(|p| p.name).collect();
+        assert_eq!(names.len(), PRESETS.len());
+        assert!(PRESETS.iter().all(|p| ["speed", "console", "picture"].contains(&p.group)));
+        for (id, name) in [("max-fps", "Max FPS"), ("performance", "Performance"), ("balanced", "Balanced"), ("quality", "Quality")] {
+            assert_eq!(find(id).unwrap().name, name);
+        }
+    }
+
+    #[test]
+    fn the_texts_say_what_the_values_do() {
+        for p in &PRESETS {
+            let all = format!("{} {} {}", p.description, p.gives_up, p.for_whom);
+            for word in ["\u{2013}", "\u{2014}", " - ", "FPS", "fps", "upscal"] {
+                assert!(!all.contains(word), "{}: {word}", p.id);
+            }
+            assert!([p.description, p.gives_up, p.for_whom].iter().all(|t| t.ends_with('.')), "{}", p.id);
+            let gives = |word: &str| p.gives_up.contains(word);
+            let (own, quality) = (sent(&applied(p.id)), sent(&applied(START)));
+            assert_eq!(gives("texture detail"), p.texture_detail > 0, "{}", p.id);
+            assert_eq!(gives("frame generation"), p.frame_gen == Some("off"), "{}", p.id);
+            assert_eq!(gives("above the limit"), p.fps_cap.is_some(), "{}", p.id);
+            assert_eq!(p.description.contains("limit of 30"), p.fps_cap == Some(30), "{}", p.id);
+            assert_eq!(gives("people and traffic"), p.streets.is_some(), "{}", p.id);
+            assert_eq!(gives("draw distance"), p.draw.is_some() || own["object_detail_distance"] == "0.5", "{}", p.id);
+            assert_eq!(gives("sharpness"), crate::launch::render_scale(p.upscaling) < crate::launch::render_scale("quality"), "{}", p.id);
+            assert_eq!(gives("grass"), matches!(own["grass_lod"].as_str(), "0.25" | "0.5"), "{}", p.id);
+            assert_eq!(gives("mirror and water detail"), own["mirror_quality"] == "medium", "{}", p.id);
+            assert_eq!(gives("shadows"), own["rt_dynamic_shadows"] == "off" && own["shadow_particle_shadows"] == "off", "{}", p.id);
+            assert_eq!(p.gives_up.starts_with("nothing."), own == quality && p.id == START, "{}", p.id);
+            if p.card_gb >= FULL_TEXTURES_GB {
+                assert!(p.for_whom.contains(&format!("{} GB of video memory or more", p.card_gb)), "{}", p.id);
+            }
+        }
+    }
+
+    #[test]
+    fn a_reset_forgets_what_older_presets_held() {
+        let dir = std::env::temp_dir().join("leila-reset-none");
+        for vram in [4_000, 6_000, 8_000, 12_000] {
+            let facts = crate::hardware::facts_of(&card(vram));
+            let mut cfg = Config { install_dir: dir.clone(), ..Default::default() };
+            for id in ["low-memory", "cinematic", "quality"] {
+                let (mut next, mut saved) = (cfg.options.clone(), cfg.presets.clone());
+                apply(find(id).unwrap(), &mut next, &mut saved);
+                choose(&mut cfg, next, saved).unwrap();
+            }
+            cfg.options.frame_gen = "dlss".into();
+            let before = text(&cfg.options);
+            reset(&mut cfg, &facts).unwrap();
+            let mut fresh = Config { install_dir: dir.clone(), options: Config::first().options, ..Default::default() };
+            start(&mut fresh.options, &mut fresh.presets, &facts);
+            assert_eq!(text(&cfg.options), text(&fresh.options), "{vram}");
+            assert_eq!(cfg.presets.chosen, fresh.presets.chosen);
+            assert_eq!((&cfg.presets.kept_frame_gen, cfg.presets.kept_fps_cap), (&fresh.presets.kept_frame_gen, fresh.presets.kept_fps_cap));
+            assert_eq!(status(&cfg, &card(vram)).current, recommend(&facts).0.id);
+            go_back(&mut cfg).unwrap();
+            assert_eq!(text(&cfg.options), before);
+        }
     }
 
     #[test]
@@ -612,8 +1128,8 @@ mod tests {
         assert_eq!(pick(&pc("Intel Core i5", 12, 16_000, "NVIDIA GeForce RTX 2060 SUPER", 8_000)), "console");
         assert_eq!(pick(&pc("Intel Core i5", 12, 16_000, "NVIDIA GeForce RTX 4060", 7_900)), "console");
         assert_eq!(pick(&pc("Intel Core i3", 8, 32_000, "NVIDIA GeForce RTX 4070", 12_000)), "slow-processor");
-        assert_eq!(pick(&pc("AMD Ryzen 7 7800X3D 8-Core Processor", 16, 32_000, "NVIDIA GeForce RTX 4070 SUPER", 12_000)), "console-sharp");
-        assert_eq!(pick(&pc("AMD Ryzen 5 5600", 12, 32_000, "NVIDIA GeForce RTX 3080", 10_000)), "console");
+        assert_eq!(pick(&pc("AMD Ryzen 7 7800X3D 8-Core Processor", 16, 32_000, "NVIDIA GeForce RTX 4070 SUPER", 12_000)), "quality");
+        assert_eq!(pick(&pc("AMD Ryzen 5 5600", 12, 32_000, "NVIDIA GeForce RTX 3080", 10_000)), "quality");
         assert_eq!(pick(&pc("Intel Core i5", 12, 8_000, "NVIDIA GeForce RTX 3060", 12_000)), "very-low-memory");
         let mut igpu = pc("AMD Ryzen 7 7840U", 16, 32_000, "AMD Radeon 780M", 2_000);
         igpu.gpu.as_mut().unwrap().integrated = true;
@@ -622,7 +1138,7 @@ mod tests {
         unknown.gpu = None;
         assert_eq!(pick(&unknown), "console");
         let (_, reason) = recommend(&crate::hardware::facts_of(&pc("Intel Core i5", 12, 16_000, "NVIDIA GeForce RTX 2060", 6_000)));
-        assert_eq!(reason, "Recommended for your PC: Medium, because your graphics card has 6 GB of video memory, less than the 8 GB the console picture needs.");
+        assert_eq!(reason, "Suggested for your PC: 6 GB Cards, because your graphics card has 6 GB of video memory.");
     }
 
     #[test]

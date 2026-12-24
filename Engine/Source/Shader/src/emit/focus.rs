@@ -89,7 +89,8 @@ pub(crate) fn keyed(digest: [u8; 32], hash: u64, program: Option<&NativeProgram>
 
 fn moved(digest: [u8; 32], off: bool) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
-    hash.update(&digest).update(&[u8::from(off)]).update(super::super::SCOPED_FOCUS.as_bytes());
+    hash.update(&digest).update(&[u8::from(off)]);
+    crate::identity::FOCUS.feed(&mut hash);
     *hash.finalize().as_bytes()
 }
 

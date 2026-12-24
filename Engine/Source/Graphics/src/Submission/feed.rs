@@ -4,9 +4,27 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 const MOST_OPEN: usize = 32;
 
+#[inline]
 pub(crate) fn clock_log() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| leila_core::switch::on("LEILA_CARD_CLOCK_LOG"))
+    clock_word().0
+}
+
+#[inline]
+pub(crate) fn clock_log_all() -> bool {
+    clock_word().1
+}
+
+#[inline]
+fn clock_word() -> (bool, bool) {
+    static ON: OnceLock<(bool, bool)> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let all = asks_for_all(std::env::var("LEILA_CARD_CLOCK_LOG").ok().as_deref());
+        (all || leila_core::switch::on("LEILA_CARD_CLOCK_LOG"), all)
+    })
+}
+
+fn asks_for_all(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "2")
 }
 
 fn left(value: Option<&str>) -> Option<u64> {
@@ -112,7 +130,15 @@ pub(crate) const REFUSED: usize = 6;
 const OPEN: usize = 7;
 const OPEN_US: usize = 8;
 pub(crate) const LIGHT: usize = 9;
-const N: usize = 10;
+pub(crate) const FIRST: usize = 10;
+pub(crate) const FIRST_US: usize = 11;
+pub(crate) const AHEAD: usize = 12;
+pub(crate) const AHEAD_COPIES: usize = 13;
+pub(crate) const AHEAD_US: usize = 14;
+pub(crate) const AHEAD_BUSY: usize = 15;
+pub(crate) const HEAP_COPIES: usize = 16;
+pub(crate) const FIRST_COPIES: usize = 17;
+const N: usize = 18;
 
 static STATS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -187,6 +213,7 @@ pub(crate) fn line(frames: f64) {
     }
     let frames = frames.max(1.0);
     let s = STATS.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames);
+    crate::waits::line(frames);
     if clock_log() {
         let ended: Vec<String> = SENTS
             .iter()
@@ -205,6 +232,27 @@ pub(crate) fn line(frames: f64) {
             s[OWN_US] / 1000.0,
             s[IDLE_WAITED_US] / 1000.0,
             if ended.is_empty() { "none".to_owned() } else { ended.join(", ") },
+        );
+        if clock_log_all() {
+            crate::gapcount::line(frames);
+        }
+    }
+    if clock_log() {
+        crate::traffic::line(frames);
+        crate::ownmem::line(frames);
+    }
+    if clock_log() && crate::flip::switches(crate::flip::COPIES_FIRST | crate::flip::COPIES_AHEAD) {
+        tracing::info!(
+            "the fed heap's copies per frame (LEILA_FLIP): {:.0} in all; sent {:.1} times ({:.0} copies) at the start \
+             of a submission, {:.2} ms; {:.1} times ({:.0} copies) while one waited for its lists, {:.2} ms, {:.1} looks found the lock taken",
+            s[HEAP_COPIES],
+            s[FIRST],
+            s[FIRST_COPIES],
+            s[FIRST_US] / 1000.0,
+            s[AHEAD],
+            s[AHEAD_COPIES],
+            s[AHEAD_US] / 1000.0,
+            s[AHEAD_BUSY],
         );
     }
     if early {
@@ -229,7 +277,15 @@ fn waited_since() -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{MOST_OPEN, Open, Waited, left};
+    use super::{MOST_OPEN, Open, Waited, asks_for_all, left};
+
+    #[test]
+    fn only_two_asks_for_the_counts_that_lock() {
+        assert!(asks_for_all(Some("2")) && asks_for_all(Some(" 2 ")));
+        for less in [None, Some(""), Some("0"), Some("1"), Some("on")] {
+            assert!(!asks_for_all(less), "{less:?}");
+        }
+    }
 
     #[test]
     fn only_one_and_two_turn_it_on() {

@@ -16,10 +16,10 @@ fn original_installer_unpacks_every_release_shader_and_its_metadata() {
         "/xsemu_shader_manifest.json"
     )))
     .unwrap();
-    assert_eq!(expected.len(), 446);
+    assert_eq!(expected.len(), 497);
     assert_eq!(
         expected.keys().filter(|n| n.ends_with(".dxil")).count(),
-        374
+        425
     );
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

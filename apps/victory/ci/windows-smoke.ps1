@@ -77,13 +77,20 @@ try {
         if (-not (Test-Path (Join-Path $pack $file))) { throw "Bundled engine file missing: $file" }
     }
     $shaderFiles = @(Get-ChildItem (Join-Path $pack 'shader-replace') -File -Recurse)
-    if ($shaderFiles.Count -ne 446 -or @($shaderFiles | Where-Object Extension -eq '.dxil').Count -ne 374) {
-        throw 'The original v2.2.0 replacement shader bundle is missing or incomplete'
+    if ($shaderFiles.Count -ne 497 -or @($shaderFiles | Where-Object Extension -eq '.dxil').Count -ne 425) {
+        throw 'The original v2.3.0 replacement shader bundle is missing or incomplete'
     }
-    Write-Host 'PASS: complete original v2.2.0 replacement shader bundle is packaged'
+    Write-Host 'PASS: complete original v2.3.0 replacement shader bundle is packaged'
     & (Join-Path $pack 'leila.exe') --help
     if ($LASTEXITCODE -ne 0) { throw 'Native engine CLI failed' }
     Write-Host 'PASS: source-built engine CLI and SDL/FSR/Agility runtime package'
+    $listed = & (Join-Path $pack 'leila.exe') input list-devices
+    if ($LASTEXITCODE -ne 0) { throw 'Native controller enumeration failed' }
+    $inputs = $listed | ConvertFrom-Json
+    if ($inputs.version -ne 1 -or $null -eq $inputs.devices) {
+        throw 'Native controller enumeration returned an invalid device list'
+    }
+    Write-Host 'PASS: original controller enumeration returns a valid device list'
 } finally {
     Close-Launcher
     $env:APPDATA = $oldRoaming

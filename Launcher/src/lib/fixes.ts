@@ -4,12 +4,17 @@ export const FIX_GROUPS: { id: string; name: string; hint: string; fixes: Record
   {
     id: "picture",
     name: "Picture",
-    hint: "Blur, black scenes, tearing and ghosting.",
+    hint: "Flickering, blur, black scenes, tearing and ghosting.",
     fixes: {
+      LEILA_PLAIN_SPEED: {
+        title: "The picture flickers or the sound crackles",
+        text: "Turns off Leila's newest speed-ups all together. They are not meant to change what you see or hear, so try this if something flickers, looks wrong for a moment, or the sound crackles.",
+        cost: "The game can run slower. Turn it off again if it did not help.",
+      },
       LEILA_DOF: {
         title: "Blurry flickering",
-        text: "May help if the whole picture goes blurry for a moment while you play.",
-        cost: "Backgrounds stay sharp in close-up shots and cutscenes, and FPS may drop a little.",
+        text: "Turns off depth of field, the blur of things that are out of focus. May help if the whole picture goes blurry for a moment while you play.",
+        cost: "Backgrounds stay sharp in close-up shots and cutscenes. The first start after a change takes a little longer.",
       },
       LEILA_AMD_CUTSCENE_COMPUTE: {
         title: "Black cutscenes on Radeon RX 6000",
@@ -40,22 +45,31 @@ export const FIX_GROUPS: { id: string; name: string; hint: string; fixes: Record
     fixes: {
       LEILA_WATER_UNWRITTEN: {
         title: "Specks or blue outlines on water",
-        text: "May help if stray bright or coloured dots or blue outlines show on water.",
-        cost: "The first start after turning it on takes longer.",
+        text: "Keeps stray bright or coloured dots and blue outlines off the water. Turn it off only if water looks worse with it.",
+        cost: "The first start after a change takes a little longer.",
+      },
+      LEILA_WATER_CLEAR: {
+        title: "Foam ring or coloured dots on the water around you",
+        text: "Starts the water clean, so old leftovers do not show on it. Turn it off only if water looks worse with it.",
+      },
+      LEILA_SSR_WAVEWIDE: {
+        title: "Small squares in reflections",
+        text: "Draws reflections on cars and glass without small squares. Radeon cards do not need it.",
+        cost: "The first start after a change takes a little longer.",
       },
       LEILA_FIX_SHORELINE: {
         title: "Coloured edges near water",
         text: "May help with blue, purple or green edges where plants and rocks meet water at dusk or night. Mostly for cards with less than 10 GB of memory.",
-        cost: "May use more graphics memory.",
+        cost: "May use more video memory.",
       },
       LEILA_ALIAS_SHARE: {
         title: "Green or red water edges",
         text: "May help with colours bleeding at the waterline. Mostly for cards with less than 10 GB of memory.",
-        cost: "Uses about 1.4 GB more graphics memory. Turn it off again if the game stutters.",
+        cost: "Uses about 1.4 GB more video memory. Turn it off again if the game stutters.",
       },
       LEILA_SAFE_PICTURE: {
         title: "Grainy water or strange lighting",
-        text: "May help if water, reflections or lighting look grainy or wrong. It turns off Leila's own speed-ups for the picture.",
+        text: "May help if water, reflections or lighting look grainy or wrong. It turns off Leila's own speed-ups for the picture, and the newest speed-ups too.",
         cost: "Lower FPS, and the first start after turning it on takes much longer.",
       },
     },
@@ -63,7 +77,7 @@ export const FIX_GROUPS: { id: string; name: string; hint: string; fixes: Record
   {
     id: "stutter",
     name: "Stutter and speed",
-    hint: "Short pauses, slow textures and low graphics memory.",
+    hint: "Short pauses, slow textures and low video memory.",
     fixes: {
       LEILA_KEEP_WORLD_LOAD: {
         title: "Hitches right after loading",
@@ -96,13 +110,13 @@ export const FIX_GROUPS: { id: string; name: string; hint: string; fixes: Record
         cost: "More work for the processor. Leave it off if Leila's files are on an SSD.",
       },
       LEILA_PACK_COPIES: {
-        title: "Low graphics memory",
-        text: "Saves graphics memory on cards with 4 to 6 GB.",
+        title: "Low video memory",
+        text: "Saves video memory on cards with 4 to 6 GB.",
       },
       LEILA_CVV: {
         title: "NVIDIA cards with Resizable BAR",
         text: "Sends small pieces of data straight to the graphics card, which may help speed. It does nothing when Resizable BAR is off.",
-        cost: "Uses a little graphics memory.",
+        cost: "Uses a little video memory.",
       },
     },
   },

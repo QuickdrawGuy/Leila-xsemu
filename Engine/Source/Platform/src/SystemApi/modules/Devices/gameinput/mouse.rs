@@ -3090,7 +3090,7 @@ pub fn handle_window_message(
             false
         }
         wm::WM_SYSKEYDOWN => {
-            if wparam == 0x79 && owns_capture(target) && !menu_open {
+            if wparam == 0x79  && owns_capture(target) && !menu_open {
                 set_capture(hwnd, false);
                 MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
             }
@@ -3107,11 +3107,11 @@ pub fn handle_window_message(
                 && !menu_open
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
             {
-                if wparam == 0x74 {
+                if wparam == 0x74  {
                     let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, Ordering::SeqCst);
                     tracing::info!(active = next, "mouse: force on-foot mode toggled (F5)");
                     return true;
-                } else if wparam == 0x75 {
+                } else if wparam == 0x75  {
                     if is_captured() {
                         if owns_capture(target) {
                             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
@@ -3129,11 +3129,11 @@ pub fn handle_window_message(
                     let _ = set_vehicle_auto_center_mode(next);
                     return true;
                 } else if owns_capture(target) {
-                    if wparam == 0xDB {
+                    if wparam == 0xDB  {
                         let next = adjust_sensitivity(1.0 / 1.15);
                         tracing::info!(sensitivity = next, "mouse sensitivity decreased");
                         return true;
-                    } else if wparam == 0xDD {
+                    } else if wparam == 0xDD  {
                         let next = adjust_sensitivity(1.15);
                         tracing::info!(sensitivity = next, "mouse sensitivity increased");
                         return true;
@@ -4237,7 +4237,6 @@ mod tests {
         discard_motion();
         assert!(!ARMED_AIMING.load(Ordering::Relaxed));
     }
-
 
     #[test]
     fn lmb_melee_only_on_foot_unarmed_and_when_on() {

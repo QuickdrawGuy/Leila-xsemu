@@ -1,0 +1,77 @@
+&[
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0xadc,
+        to: 0xaec,
+        every_host: true,
+        words: &[
+            0xD74B_001E,
+            0x03C9_E11E,
+            0x7E3C_A91E,
+            0x6A3C_3D1E,
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0xbfc,
+        to: 0xc0c,
+        every_host: true,
+        words: &[
+            0xD74B_001E,
+            0x03C9_E11E,
+            0x7E3C_A91E,
+            0x6A3C_3D1E,
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0xd2c,
+        to: 0xd3c,
+        every_host: true,
+        words: &[
+            0xD74B_001E,
+            0x03C9_E11E,
+            0x7E3C_A91E,
+            0x6A3C_3D1E,
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x104c,
+        to: 0x105c,
+        every_host: true,
+        words: &[
+            0xD74B_001B,
+            0x03C9_F11B,
+            0x7E36_A91B,
+            0x6A36_371B,
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x12fc,
+        to: 0x130c,
+        every_host: true,
+        words: &[
+            0xD74B_001B,
+            0x03C9_F11B,
+            0x7E36_A91B,
+            0x6A36_371B,
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x2288,
+        to: 0x228c,
+        every_host: true,
+        words: &[
+            0x3F7D_70A4,
+        ],
+    },
+]

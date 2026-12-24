@@ -29,14 +29,14 @@ fn bytes(hex: &str) -> Vec<u8> {
     (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex")).collect()
 }
 
-fn matches(base: usize, size: usize, at: usize, want: &[u8]) -> bool {
+pub(crate) fn matches(base: usize, size: usize, at: usize, want: &[u8]) -> bool {
     if at.checked_add(want.len()).is_none_or(|end| end > size) {
         return false;
     }
     unsafe { std::slice::from_raw_parts((base + at) as *const u8, want.len()) == want }
 }
 
-pub fn install(base: usize, size: usize) {
+pub fn install(hash: &str, base: usize, size: usize) {
     let Ok(mode) = std::env::var("LEILA_WEATHER") else { return };
     match mode.trim().to_ascii_lowercase().as_str() {
         "" | "off" | "0" => tracing::info!("title patch: weather fix left out (LEILA_WEATHER=off)"),
@@ -48,7 +48,14 @@ pub fn install(base: usize, size: usize) {
                 Err(why) => tracing::warn!("title patch: LEILA_WEATHER=chapters left out ({why}); Classic alone"),
             }
         }
-        other => tracing::warn!("title patch: LEILA_WEATHER={other} is not known (off, classic, chapters)"),
+        "seasons" if hash != leila_game::SERIES_MASTER_HASH => {
+            tracing::info!("title patch: LEILA_WEATHER=seasons left out (made for 1.0.2.1 only)");
+        }
+        "seasons" => match crate::weather_seasons::install(base, size) {
+            Ok(done) => tracing::info!("title patch: {done}"),
+            Err(why) => tracing::warn!("title patch: LEILA_WEATHER=seasons: {why}"),
+        },
+        other => tracing::warn!("title patch: LEILA_WEATHER={other} is not known (off, classic, chapters, seasons)"),
     }
 }
 

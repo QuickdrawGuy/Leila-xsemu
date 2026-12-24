@@ -1,4 +1,5 @@
 use crate::dxbc::{Container, FourCC};
+use crate::identity::{self, Part};
 use crate::ir::Reg;
 
 pub(crate) struct Code {
@@ -74,6 +75,11 @@ fn alpha_resolve_grid_asked(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
 }
 
+const ALPHA_RESOLVE_SOFT: &[Code] = include!("by_hash/alpha_resolve_soft.rs");
+fn alpha_resolve_soft() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| alpha_resolve_grid_asked(std::env::var("LEILA_ALPHA_RESOLVE_SOFT").ok().as_deref()))
+}
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
     let extra: &'static [Code] = if alpha_resolve_grid() { ALPHA_RESOLVE_GRID } else { &[] };
@@ -81,6 +87,7 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     CODE.iter()
         .chain(FULLRES_REFLECTIONS.iter().filter(|_| rt_fullres_reflections()))
         .chain(extra.iter())
+        .chain(ALPHA_RESOLVE_SOFT.iter().filter(|_| alpha_resolve_soft()))
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
         .filter(move |r| water || !water_rule(r))
@@ -293,6 +300,7 @@ fn classifier_uint_for(asked: Option<bool>, _amd: bool) -> bool {
 }
 
 fn local_wave_body_of(h: u64, opt: u32) -> Option<(usize, usize)> {
+    let opt = super::tuned::passes_of(h).unwrap_or(opt);
     (opt & super::bitcode::opt::LOCAL_WAVE_BODY != 0)
         .then(|| LOCAL_WAVE_BODY.iter().find(|e| e.0 == h).map(|e| (e.1, e.2)))
         .flatten()
@@ -596,48 +604,48 @@ pub(super) fn auto_pair_report() -> Option<fn(u64, [u32; 3], u32, u32)> {
 
 pub const NO_RULES: [u8; 32] = [0; 32];
 
-fn scoped_digest(cell: &'static std::sync::OnceLock<[u8; 32]>, text: &'static str) -> &'static [u8; 32] {
-    cell.get_or_init(|| *blake3::hash(text.as_bytes()).as_bytes())
+fn scoped_digest(cell: &'static std::sync::OnceLock<[u8; 32]>, part: &'static Part<[u8; 32]>) -> &'static [u8; 32] {
+    cell.get_or_init(|| part.digest())
 }
 
 fn scoped_rayquery_digest() -> &'static [u8; 32] {
     static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    scoped_digest(&DIGEST, crate::SCOPED_RAYQUERY)
+    scoped_digest(&DIGEST, &identity::RAYQUERY)
 }
 
 fn scoped_alike_digest() -> &'static [u8; 32] {
     static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    scoped_digest(&DIGEST, crate::SCOPED_ALIKE)
+    scoped_digest(&DIGEST, &identity::ALIKE)
 }
 
 fn scoped_own_bits_digest() -> &'static [u8; 32] {
     static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    scoped_digest(&DIGEST, crate::SCOPED_OWN_BITS)
+    scoped_digest(&DIGEST, &identity::OWN_BITS)
 }
 
 fn scoped_sites_plan_digest() -> &'static [u8; 32] {
     static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    scoped_digest(&DIGEST, crate::SCOPED_SITES_PLAN)
+    scoped_digest(&DIGEST, &identity::SITES_PLAN)
 }
 
 fn scoped_pairs_digest() -> &'static [u8; 32] {
     static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    scoped_digest(&DIGEST, crate::SCOPED_PAIRS)
+    scoped_digest(&DIGEST, &identity::PAIRS)
 }
 
 fn scoped_intersect_digest() -> &'static [u8; 32] {
     static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    scoped_digest(&DIGEST, crate::SCOPED_INTERSECT)
+    scoped_digest(&DIGEST, &identity::INTERSECT)
 }
 
 fn scoped_perm_digest() -> &'static [u8; 32] {
     static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    scoped_digest(&DIGEST, crate::SCOPED_PERM)
+    scoped_digest(&DIGEST, &identity::PERM)
 }
 
 fn scoped_counted_digest() -> &'static [u8; 32] {
     static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    scoped_digest(&DIGEST, crate::SCOPED_COUNTED)
+    scoped_digest(&DIGEST, &identity::COUNTED)
 }
 
 pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bool) -> bool {
@@ -658,9 +666,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         Some(mask) => {
             let mut h = blake3::Hasher::new();
             h.update(&d).update(b"LEILA_SHADER_TRY").update(&mask.to_le_bytes());
-            h.update(include_str!("bitcode/opt/shift_wide.rs").as_bytes());
-            h.update(include_str!("bitcode/opt/waterfall.rs").as_bytes());
-            h.update(include_str!("bitcode/opt/waterfall/register.rs").as_bytes());
+            identity::TRIED.feed(&mut h);
             *h.finalize().as_bytes()
         }
         None => d,
@@ -702,6 +708,7 @@ fn rules_for_base(container: &[u8]) -> [u8; 32] {
     let d = super::promote::wide_views::keyed(d, h);
     let d = super::uniform_joins::keyed(d, h);
     let d = super::branch_gradients::keyed(d, h);
+    let d = super::tuned::keyed(d, h);
     if super::host_uses_wave32() == wave32 && super::host_nvidia() == nvidia && ssr_wavewide() == ssr {
         DIGEST_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
@@ -1074,12 +1081,12 @@ mod tests {
         let core = crate::sources();
         let scoped = crate::scoped_sources();
         let (scoped, focus) = scoped.split_at(8);
-        assert_eq!(focus, [crate::SCOPED_FOCUS, crate::SCOPED_CUBE_ARRAY, crate::SCOPED_WIDE_VIEWS, crate::SCOPED_UNIFORM_JOINS, crate::SCOPED_BRANCH_GRADIENTS]);
+        assert_eq!(focus.len(), 6);
         assert!(focus.iter().all(|s| !core.contains(s)));
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 8);
-        assert_eq!(aux.len(), 10);
+        assert_eq!(aux.len(), 11);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");

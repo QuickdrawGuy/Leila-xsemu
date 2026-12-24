@@ -68,6 +68,7 @@ pub(crate) struct HostHeap {
     strides: Option<(ID3D12Resource, u64, usize)>,
     strides_held: Box<[std::sync::atomic::AtomicU32]>,
     shifts: Option<(ID3D12Resource, u64, std::sync::Arc<Shifts>)>,
+    strides_up: Option<std::sync::Arc<crate::cardtable::CardTable>>,
     _small_bar: Vec<crate::nvapi::SmallBarBytes>,
     buffers: Mutex<std::collections::BTreeSet<u32>>,
     is_buffer: Box<[std::sync::atomic::AtomicU64]>,
@@ -485,8 +486,18 @@ impl HostHeap {
                 .flatten()
         };
         let strides = table("element strides by view heap slot");
-        let shifts = table("raw view shifts by view heap slot")
-            .map(|(buffer, gpu, data)| (buffer, gpu, std::sync::Arc::new(Shifts::new(data as *mut u32))));
+        let shifts = table("raw view shifts by view heap slot");
+        let up = |table: &Option<(ID3D12Resource, u64, usize)>, what: &str| {
+            let bytes = u64::from(leila_shader::emit::SLOT_STRIDES_COUNT) * 4;
+            table.as_ref().and_then(|(source, ..)| crate::cardtable::make(host, source, bytes, what))
+        };
+        let strides_up = up(&strides, "element strides by view heap slot");
+        let shifts_up = up(&shifts, "raw view shifts by view heap slot");
+        let shifts = shifts.map(|(buffer, gpu, data)| {
+            let mut shifts = Shifts::new(data as *mut u32);
+            shifts.up = shifts_up;
+            (buffer, gpu, std::sync::Arc::new(shifts))
+        });
         let (dynamic, dynamic_base) = if sampler {
             (0, count)
         } else {
@@ -537,6 +548,7 @@ impl HostHeap {
             },
             strides,
             shifts,
+            strides_up,
             _small_bar: small_bar,
             buffers: Mutex::default(),
             is_buffer: (0..(count as usize).div_ceil(64))
@@ -1107,15 +1119,16 @@ impl HostHeap {
     }
 
     pub(crate) fn strides_gpu(&self) -> Option<u64> {
-        self.strides.as_ref().map(|s| s.1)
+        self.strides_up.as_ref().map(|t| unsafe { t.card.GetGPUVirtualAddress() }).or(self.strides.as_ref().map(|s| s.1))
     }
 
     pub(crate) fn shifts_gpu(&self) -> Option<u64> {
-        self.shifts.as_ref().map(|s| s.1)
+        let up = self.shifts.as_ref().and_then(|s| s.2.up.as_ref());
+        up.map(|t| unsafe { t.card.GetGPUVirtualAddress() }).or(self.shifts.as_ref().map(|s| s.1))
     }
 
     pub(crate) fn shifts_buffer(&self) -> Option<&ID3D12Resource> {
-        self.shifts.as_ref().map(|s| &s.0)
+        self.shifts.as_ref().map(|s| s.2.up.as_ref().map_or(&s.0, |t| &t.card))
     }
 
     pub(crate) fn set_shift(&self, index: u32, shift: u32) {
@@ -1128,7 +1141,7 @@ impl HostHeap {
     }
 
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
-        self.strides.as_ref().map(|s| &s.0)
+        self.strides_up.as_ref().map(|t| &t.card).or(self.strides.as_ref().map(|s| &s.0))
     }
 
     pub(crate) fn cbv_write_fast(&self, index: u32, handle: u64, view: &View, write: impl FnOnce()) -> bool {
@@ -1334,6 +1347,9 @@ impl HostHeap {
             };
             if write_wc {
                 unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride_val) };
+                if let Some(up) = &self.strides_up {
+                    up.changed(index);
+                }
             }
         }
         let word = (index as usize) >> 6;
@@ -2207,6 +2223,7 @@ fn raw_window(offset: u64, first: u64, count: u32, element: u32) -> Option<(u64,
 pub(crate) struct Shifts {
     card: *mut u32,
     held: Box<[std::sync::atomic::AtomicU8]>,
+    up: Option<std::sync::Arc<crate::cardtable::CardTable>>,
 }
 unsafe impl Send for Shifts {}
 unsafe impl Sync for Shifts {}
@@ -2217,7 +2234,7 @@ static SHIFTS_SET: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 impl Shifts {
     fn new(card: *mut u32) -> Self {
         let held = (0..leila_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
-        Self { card, held }
+        Self { card, held, up: None }
     }
 }
 
@@ -2234,6 +2251,9 @@ pub(super) fn write_shift(shifts: Option<&Shifts>, index: u32, shift: u32) {
     }
     held.store(shift as u8, Relaxed);
     unsafe { shifts.card.add(index as usize).write_volatile(shift) };
+    if let Some(up) = &shifts.up {
+        up.changed(index);
+    }
 }
 
 #[cfg(feature = "diagnostics")]
@@ -3272,11 +3292,11 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, content: &mut O
             Some((Some(texture.clone()), 0))
         }
         View::Sampler(words) => {
-            let desc = crate::mip_bias::adjust(unsafe {
+            let desc = crate::mip_bias::adjust(crate::sampler::plain(unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
-            });
+            }));
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
         }

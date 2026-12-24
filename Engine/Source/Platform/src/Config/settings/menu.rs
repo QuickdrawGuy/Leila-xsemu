@@ -863,8 +863,19 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
+    let when = give(s, o, to);
+    leila_core::say!(
+        "settings       menu: {} {} -> {}, {when}; {saved}",
+        def.key,
+        was,
+        s.opts[o].text(to)
+    );
+}
+
+pub(super) fn give(s: &mut State, o: usize, to: Pick) -> String {
     let opt = &mut s.opts[o];
-    let when = match opt.when(s.live) {
+    let def = opt.def;
+    match opt.when(s.live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, opt.written());
@@ -886,13 +897,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
             .to_owned()
         }
         When::Start(why) => format!("at the next start ({why})"),
-    };
-    leila_core::say!(
-        "settings       menu: {} {} -> {}, {when}; {saved}",
-        def.key,
-        was,
-        opt.text(to)
-    );
+    }
 }
 
 fn wrap(text: &str, width: usize) -> Vec<String> {

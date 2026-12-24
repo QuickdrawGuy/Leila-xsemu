@@ -2300,6 +2300,20 @@ pub fn turn_limit(blake3_hex: &str, base: usize) {
     }
 }
 
+pub fn gi_cycle(blake3_hex: &str, base: usize) {
+    if !leila_core::switch::on("LEILA_GI_SHORT_CYCLE") {
+        return;
+    }
+    let Some(l) = leila_game::hooks::hooks(blake3_hex).and_then(|h| h.gi_cycle) else {
+        tracing::warn!("hook: none for this build (LEILA_GI_SHORT_CYCLE): the light's random picks keep their 32-frame cycle");
+        return;
+    };
+    match unsafe { leila_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!("hook: LEILA_GI_SHORT_CYCLE=1: the light's random picks repeat every 8 frames (title+{:#x})", l.rva),
+        Err(e) => tracing::warn!("hook: the light's cycle at title+{:#x} not patched: {e}; it stays at 32 frames", l.rva),
+    }
+}
+
 pub fn settings(blake3_hex: &str, base: usize) {
     let Some(m) = leila_game::hooks::hooks(blake3_hex).and_then(|h| h.settings.as_ref()) else {
         tracing::warn!("hook: none for this build (frame_settings_mgr_apply): the title's settings are not changed");

@@ -16,21 +16,54 @@
     "switch": "LEILA_WATER_UNWRITTEN",
     "title": "Specks or blue outlines on water",
     "description": "Cleans up water reflections so stray bright or coloured dots and outlines do not show.",
-    "cost": "The first start after a change takes longer",
+    "cost": "The first start after a change takes a little longer",
     "cards": "All GPUs",
-    "experimental": true,
-    "default": false,
+    "default": true,
+    "always": true,
+    "on": "1",
+    "off": null
+  },
+  {
+    "switch": "LEILA_WATER_CLEAR",
+    "title": "Foam ring or coloured dots on the water around you",
+    "description": "Starts the water clean, so old leftovers do not show on it.",
+    "cost": "None that we know of",
+    "cards": "All GPUs",
+    "default": true,
+    "always": true,
+    "on": "1",
+    "off": null
+  },
+  {
+    "switch": "LEILA_SSR_WAVEWIDE",
+    "title": "Small squares in reflections",
+    "description": "Draws reflections on cars and glass the way the console does, without small squares.",
+    "cost": "The first start after a change takes a little longer",
+    "cards": "NVIDIA and Intel, Radeon cards already draw it this way",
+    "notVendor": "AMD",
+    "default": true,
+    "always": true,
     "on": "1",
     "off": null
   },
   {
     "switch": "LEILA_DOF",
     "title": "Blurry flickering",
-    "description": "Turns off depth of field, and makes the graphics card finish each step in a stricter order.",
-    "cost": "Backgrounds stay sharp in close-up shots and cutscenes, and FPS may drop a little",
+    "description": "Turns off depth of field, the blur of things that are out of focus.",
+    "cost": "Backgrounds stay sharp in close-up shots and cutscenes. The first start after a change takes a little longer",
     "cards": "All GPUs",
     "default": false,
     "on": "0",
+    "off": null
+  },
+  {
+    "switch": "LEILA_PLAIN_SPEED",
+    "title": "The picture flickers or the sound crackles",
+    "description": "Turns off the newest speed-ups all together. Try this if something flickers, looks wrong for a moment, or the sound crackles.",
+    "cost": "The game can run slower",
+    "cards": "All GPUs",
+    "default": false,
+    "on": "1",
     "off": null
   },
   {
@@ -58,7 +91,7 @@
   {
     "switch": "LEILA_ALIAS_SHARE",
     "title": "Green or red water edges",
-    "description": "Stops colours bleeding at the waterline, using about 1.4 GB more graphics memory.",
+    "description": "Stops colours bleeding at the waterline, using about 1.4 GB more video memory.",
     "cost": "About 1.4 GB more VRAM",
     "cards": "Mostly cards under 10 GB",
     "manualOnly": true,
@@ -80,8 +113,8 @@
   },
   {
     "switch": "LEILA_PACK_COPIES",
-    "title": "Low graphics memory",
-    "description": "Packs small pieces of data together to save graphics memory on 4–6 GB cards.",
+    "title": "Low video memory",
+    "description": "Packs small pieces of data together to save video memory on 4–6 GB cards.",
     "cost": "No picture or FPS change",
     "cards": "All GPUs · automatic on AMD cards under 10 GB on Windows",
     "experimental": true,
@@ -125,7 +158,7 @@
   {
     "switch": "LEILA_CVV",
     "title": "Faster uploads on NVIDIA with Resizable BAR",
-    "description": "Writes small per-frame data straight into graphics memory when Resizable BAR is on.",
+    "description": "Writes small per-frame data straight into video memory when Resizable BAR is on.",
     "cost": "Uses a little VRAM for small per-frame buffers; loads nvapi64.dll and stays inactive unless Resizable BAR is on and BAR1 is above 256 MiB",
     "cards": "NVIDIA RTX 20 (Turing); also Windows 10 or pre-24H2 RTX 30-50 with Resizable BAR",
     "vendor": "NVIDIA",

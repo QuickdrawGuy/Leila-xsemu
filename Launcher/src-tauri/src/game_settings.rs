@@ -1,4 +1,5 @@
 use crate::config::Options;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 fn float(v: f32) -> String {
@@ -17,7 +18,7 @@ pub fn values(o: &Options) -> Vec<(&'static str, String)> {
         "high" => (1024, 512),
         _ => (512, 256),
     };
-    vec![
+    let mut out = vec![
         ("graphics/hdr", flag(o.hdr)),
         ("graphics/gamma", g.gamma.min(30).to_string()),
         ("advancedGraphics/lodScale", float(g.detail_distance)),
@@ -43,8 +44,39 @@ pub fn values(o: &Options) -> Vec<(&'static str, String)> {
         ("advancedGraphics/damageModelsEnabled", flag(g.damage_models)),
         ("advancedGraphics/texLodScale_Global", float(if o.preset == "max" { 2.0 } else { 1.0 })),
         ("advancedGraphics/lensFlaresScreenResDivExponent", if o.preset == "max" { "3" } else { "2" }.to_string()),
-    ]
+    ];
+    for (key, level) in crate::picture::engine_levels(g) {
+        let Some((path, _)) = SAME_IN_GAME.iter().find(|(_, k)| *k == key) else { continue };
+        if let Some(line) = out.iter_mut().find(|(p, _)| p == path) {
+            line.1 = match (level.as_str(), line.1.contains('.')) {
+                ("on", _) => flag(true),
+                ("off", _) => flag(false),
+                (number, true) => number.parse().map_or(level, float),
+                _ => level,
+            };
+        }
+    }
+    out
 }
+
+const SAME_IN_GAME: &[(&str, &str)] = &[
+    ("advancedGraphics/lodScale", "object_detail_distance"),
+    ("advancedGraphics/grassLod", "grass_lod"),
+    ("advancedGraphics/smallCullThreshold", "small_cull_threshold"),
+    ("advancedGraphics/decorationResolutionShift", "decoration_texture_shift"),
+    ("advancedGraphics/volumetricsRaymarchResolutionUnclamped", "volumetrics_raymarch_resolution_unclamped"),
+    ("advancedGraphics/rtDynamicShadows", "rt_dynamic_shadows"),
+    ("advancedGraphics/shadowLongShadows", "shadow_long_shadows"),
+    ("advancedGraphics/shadowParticleShadows", "shadow_particle_shadows"),
+    ("advancedGraphics/shadowAlphaTintedShadows", "shadow_alpha_tinted_shadows"),
+    ("advancedGraphics/ssroSampleCount", "ssro_sample_count"),
+    ("advancedGraphics/waterReflectionResX", "water_reflection_res_x"),
+    ("advancedGraphics/waterReflectionResY", "water_reflection_res_y"),
+    ("advancedGraphics/waterReflectionSSR", "water_reflection_ssr"),
+    ("advancedGraphics/treeTessellationEnabled", "tree_tessellation_enabled"),
+    ("advancedGraphics/damageModelsEnabled", "damage_models_enabled"),
+    ("advancedGraphics/lensFlaresScreenResDivExponent", "lens_flares_screen_res_div_exponent"),
+];
 
 fn nearest(v: f32, offered: &[f32]) -> String {
     let pick = offered.iter().copied().min_by(|a, b| (a - v).abs().total_cmp(&(b - v).abs())).unwrap_or(v);
@@ -107,6 +139,12 @@ pub fn engine_values(o: &Options) -> Vec<(&'static str, &'static str, String)> {
         (u, "lens_flares_screen_res_div_exponent", if o.preset == "max" { "3" } else { "2" }.into()),
     ];
     out.extend(CONSOLE_LEVELS.iter().map(|&(k, v)| (u, k, v.to_string())));
+    for (key, level) in crate::picture::engine_levels(g) {
+        match out.iter_mut().find(|(_, k, _)| *k == key) {
+            Some(line) => line.2 = level,
+            None => out.push((u, key, level)),
+        }
+    }
     if let Some(mb) = o.stream_budget_mb {
         out.push(("layer", "stream_budget", mb.to_string()));
     }
@@ -229,7 +267,14 @@ fn write(file: &Path, o: &Options) -> std::io::Result<usize> {
         let _ = std::fs::write(&backup, &before);
     }
     let mut xml = before.clone();
-    let written = values(o).into_iter().filter(|(path, value)| set(&mut xml, path, value)).count();
+    let original = std::fs::read_to_string(&backup).unwrap_or_default();
+    let written = values(o)
+        .into_iter()
+        .filter(|(path, wanted)| {
+            let own = if wanted == crate::picture::CONSOLE { value(&original, path) } else { Some(wanted.as_str()) };
+            own.is_some_and(|v| set(&mut xml, path, v))
+        })
+        .count();
     let replaced = if xml == before { Ok(()) } else { replace(file, &xml) };
     let _ = std::fs::write(file.with_extension(WRITTEN), if replaced.is_ok() { &xml } else { &before });
     replaced.map(|_| written)
@@ -244,11 +289,20 @@ pub fn apply(data_dir: &Path, o: &Options) -> Result<usize, String> {
             Err(e) => failed = Some(e.to_string()),
         }
     }
-    let engine = engine_values(o);
+    let mut engine = engine_values(o);
+    let sent = engine.len();
+    let usual = engine_values(&Options::default());
+    let more: BTreeSet<&str> = engine.iter().map(|(_, k, _)| *k).filter(|k| crate::picture::LEVELS.iter().any(|(l, _)| l == k) && !usual.iter().any(|(_, u, _)| u == k)).collect();
+    let before = crate::engine_ini::more_levels(data_dir);
+    let gone: Vec<&str> = crate::picture::LEVELS.iter().map(|(k, _)| *k).filter(|k| before.contains(*k) && !more.contains(k)).collect();
+    engine.extend(gone.iter().map(|k| ("untested", *k, crate::picture::CONSOLE.to_string())));
+    let all: BTreeSet<&str> = more.iter().chain(&gone).copied().collect();
+    crate::engine_ini::keep_more_levels(data_dir, &all)?;
     crate::engine_ini::write(data_dir, &engine)?;
+    crate::engine_ini::keep_more_levels(data_dir, &more)?;
     match failed {
         Some(e) => Err(e),
-        None => Ok(written + engine.len()),
+        None => Ok(written + sent),
     }
 }
 
@@ -297,6 +351,62 @@ mod tests {
         assert_eq!(xml["advancedGraphics/motionBlur"], "true");
         assert_eq!(xml["advancedGraphics/rtDynamicShadows"], "false");
         assert!(!xml.contains_key("video/uiResolution/width"));
+    }
+
+    #[test]
+    fn going_back_from_maximum_leaves_nothing_behind() {
+        let (data, file) = game_file("maximum");
+        std::fs::write(&file, "<root><advancedGraphics><grassLod value=\"0.8\"/><rtDynamicShadows value=\"true\"/><ssroSampleCount value=\"2\"/></advancedGraphics></root>").unwrap();
+        let ini = || std::fs::read_to_string(data.join("7952987A").join("settings.ini")).unwrap();
+        let get = |key: &str| crate::engine_ini::value_in(&ini(), key);
+        let xml = |path: &str| value(&std::fs::read_to_string(&file).unwrap(), path).map(str::to_string);
+        let with = |detail: &str| {
+            let mut o = Options::default();
+            o.graphics = crate::config::Graphics::preset(detail);
+            apply(&data, &o).unwrap();
+        };
+        with("medium");
+        let usual = ini();
+        assert_eq!((get("particle_quality"), get("grass_lod").as_deref()), (None, Some("0.5")));
+        assert_eq!(xml("advancedGraphics/grassLod").as_deref(), Some("0.500000"));
+        with("maximum");
+        assert_eq!((get("particle_quality").as_deref(), get("grass_lod").as_deref(), get("water_reflection_res_x").as_deref()), (Some("ultra"), Some("2"), Some("2048")));
+        assert_eq!((xml("advancedGraphics/grassLod").as_deref(), xml("advancedGraphics/ssroSampleCount").as_deref()), (Some("2.000000"), Some("8")));
+        with("series-x");
+        assert_eq!((get("particle_quality").as_deref(), get("grass_lod").as_deref(), get("water_quality").as_deref()), (Some("default"), Some("default"), Some("default")));
+        assert_eq!((xml("advancedGraphics/grassLod").as_deref(), xml("advancedGraphics/rtDynamicShadows").as_deref()), (Some("0.8"), Some("true")));
+        with("medium");
+        let back = ini();
+        for line in usual.lines() {
+            assert!(back.lines().any(|l| l == line), "{line}");
+        }
+        assert!(back.lines().filter(|l| !usual.lines().any(|u| u == *l)).all(|l| l.ends_with("= default")));
+        assert!(crate::engine_ini::more_levels(&data).is_empty());
+        let edited = back.replace("particle_quality = default", "particle_quality = high");
+        std::fs::write(data.join("7952987A").join("settings.ini"), edited).unwrap();
+        with("medium");
+        assert_eq!(get("particle_quality").as_deref(), Some("high"));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn leaving_a_faster_preset_gives_the_streets_back() {
+        let (data, _) = game_file("streets");
+        let get = |key: &str| crate::engine_ini::value_in(&std::fs::read_to_string(data.join("7952987A").join("settings.ini")).unwrap(), key);
+        let with = |id: &str| {
+            let mut o = Options::default();
+            crate::presets::apply(crate::presets::find(id).unwrap(), &mut o, &mut Default::default());
+            apply(&data, &o).unwrap();
+        };
+        with("console");
+        assert!(crate::picture::DIALS.iter().all(|key| get(key).is_none()));
+        with("max-fps");
+        assert_eq!(crate::picture::DIALS.map(|key| get(key).unwrap()), ["50%", "40%", "40%"]);
+        for id in ["quality", "console"] {
+            with(id);
+            assert_eq!(crate::picture::DIALS.map(|key| get(key).unwrap()), ["default"; 3], "{id}");
+        }
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]
