@@ -19,6 +19,10 @@ pub(crate) fn on() -> bool {
     })
 }
 
+fn kept() -> bool {
+    on() || crate::heapfeed::in_place_wanted()
+}
+
 pub(crate) const WINDOW: u64 = 256 << 20;
 
 struct Section {
@@ -35,7 +39,7 @@ fn sections() -> std::sync::MutexGuard<'static, BTreeMap<usize, Section>> {
 }
 
 pub fn section_made(handle: usize, size: u64, whole: bool) {
-    if !on() {
+    if !kept() {
         return;
     }
     let old = sections().insert(handle, Section { size, whole, heap: None, windows: HashMap::new() });
@@ -45,7 +49,7 @@ pub fn section_made(handle: usize, size: u64, whole: bool) {
 }
 
 pub fn section_gone(handle: usize) {
-    if !on() {
+    if !kept() {
         return;
     }
     let gone = sections().remove(&handle);
@@ -145,6 +149,15 @@ pub(crate) fn counted_in_place(len: u64) {
     }
 }
 
+pub(crate) fn largest_section(at: usize, len: usize) -> Option<u64> {
+    let mut runs = Vec::new();
+    if !crate::titleviews::runs(at, len, &mut runs) {
+        return None;
+    }
+    let sections = sections();
+    runs.iter().try_fold(0, |most, run| sections.get(&run.0).filter(|s| s.whole).map(|s| most.max(s.size)))
+}
+
 pub(crate) fn sources(at: usize, len: usize, out: &mut Vec<Source>) -> bool {
     out.clear();
     thread_local!(static RUNS: std::cell::RefCell<Vec<(usize, u64, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) });
@@ -164,6 +177,10 @@ pub(crate) fn sources(at: usize, len: usize, out: &mut Vec<Source>) -> bool {
             let heap = section.heap.get_or_insert_with(|| match open(&host.device, handle) {
                 Ok(heap) => {
                     STATS[HEAPS].fetch_add(1, Ordering::Relaxed);
+                    tracing::info!(
+                        megabytes = section.size >> 20,
+                        "in place: a section of the title's memory opened as a heap for the copy queue"
+                    );
                     Some(heap)
                 }
                 Err(error) => {
@@ -211,7 +228,7 @@ fn refused_once(what: &str, handle: usize, error: &windows::core::Error) {
 }
 
 pub(crate) fn line(frames: f64) {
-    if !on() || !stats_on() {
+    if !kept() || !stats_on() {
         return;
     }
     let s: [f64; 9] = std::array::from_fn(|k| STATS[k].swap(0, Ordering::Relaxed) as f64 / frames);

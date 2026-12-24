@@ -107,6 +107,11 @@ impl Object {
         })
     }
 
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    pub(crate) fn bind(&self) -> u16 {
+        self.bind
+    }
+
     pub(crate) fn in_class(&self) -> bool {
         self.left.load(Relaxed) == 0
     }
@@ -960,7 +965,6 @@ pub(crate) mod check {
     use super::{CHANGED, CHECK_BYTES, CHECKS, Object, UNREADABLE, add, objects};
 
     const PER_FRAME: usize = 16 << 20;
-
 
     pub(crate) fn hash(bytes: &[u8]) -> u64 {
         let h = blake3::hash(bytes);

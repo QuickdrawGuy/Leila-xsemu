@@ -1,7 +1,8 @@
 import { Cpu, Laptop, Monitor, RotateCcw, Sparkles } from "lucide-react";
 import { useEffect, useState } from "react";
-import { api, Focus, Pc, PcCard, Picker, Plan, Storage } from "../lib/api";
+import { api, Focus, Pc, PcCard, Picker, Plan, PresetInfo, Storage } from "../lib/api";
 import { Dialog } from "./Dialog";
+import { giveUp } from "./PresetPicker";
 
 const QUALITY: Record<string, string> = {
   console: "As tested", dlaa: "Native", ultraquality: "Ultra Quality", quality: "Quality",
@@ -9,10 +10,12 @@ const QUALITY: Record<string, string> = {
 };
 
 const focusHints = {
-  performance: "Smoother play with a softer picture.",
-  balanced: "A balance of sharpness and speed for this PC.",
-  quality: "A sharper picture that needs a stronger PC.",
+  performance: "A lighter preset for more speed.",
+  balanced: "The preset Leila suggests for this PC.",
+  quality: "A nicer picture that needs a stronger PC.",
 };
+
+const focusNames = { performance: "Faster", balanced: "Suggested", quality: "Better picture" };
 
 const storageNames: Record<Storage, string> = {
   nvme: "NVMe SSD (fast)",
@@ -30,7 +33,7 @@ export function FocusChoice({ value, onChange }: { value: Focus; onChange: (focu
       <div className="pc-choice" role="group" aria-label="Focus">
         {(["performance", "balanced", "quality"] as const).map(f =>
           <button key={f} title={focusHints[f]} aria-pressed={value === f}
-            onClick={() => value !== f && onChange(f)}>{f[0].toUpperCase() + f.slice(1)}</button>)}
+            onClick={() => value !== f && onChange(f)}>{focusNames[f]}</button>)}
       </div>
       <p>{focusHints[value]}</p>
     </div>
@@ -40,19 +43,22 @@ export function FocusChoice({ value, onChange }: { value: Focus; onChange: (focu
 const matches = (pc: Pc, card: PcCard) =>
   card.name === pc.gpu && card.vram === pc.vram && card.laptop === pc.laptop;
 
-function Preview({ plan, storage, cacheStorage }: { plan: Plan; storage: Storage; cacheStorage: Storage }) {
+function Preview({ plan, preset, storage, cacheStorage }: { plan: Plan; preset?: PresetInfo; storage: Storage; cacheStorage: Storage }) {
   const { options: o } = plan;
   const g = o.graphics;
+  const level = (key: string, on: boolean) => ({ default: "As on console", on: "On", off: "Off" })[g.levels?.[key] ?? (on ? "on" : "off")] ?? "Off";
   const fg = o.frameGen === "off" ? "Off" : o.frameGen.toUpperCase() + " " + o.frameGenX + "×";
   const resolution = o.resolution === "auto" ? "My screen" : o.resolution === "4k" ? "4K" : ["720", "1080", "1440"].includes(o.resolution) ? o.resolution + "p" : o.resolution;
   return (
     <section className="pc-preview" aria-live="polite">
       <div className="pc-tier"><Sparkles size={17} /> {plan.tier} <span>Series {o.console === "series-x" ? "X" : "S"} · {resolution}</span></div>
+      {preset && <p className="muted">{preset.description} {giveUp(preset)}</p>}
       <dl>
-        <div><dt>Upscaling</dt><dd className="pc-scaling">{o.upscaler === "auto" ? "Auto" : o.upscaler.toUpperCase()} {QUALITY[o.dlss] ?? "As tested"}{o.upscaler === "dlss" && o.dlssModel !== "newest" && ` · version ${o.dlssModel}`}</dd></div>
+        <div><dt>Upscaling quality</dt><dd>{o.upscaler === "auto" ? "Auto" : o.upscaler === "xess" ? "XeSS" : o.upscaler.toUpperCase()} · {QUALITY[o.dlss] ?? "As tested"}{o.upscaler === "dlss" && o.dlssModel !== "newest" && ` · version ${o.dlssModel}`}</dd></div>
         <div><dt>Frame generation</dt><dd>{fg}</dd></div>
-        <div><dt>Ray-traced moving shadows · Fog</dt><dd>{o.rtShadows ? "On" : "Off"} · {g.fullVolumetrics ? "Sharp" : "Standard"}</dd></div>
-        <div><dt>Textures · Texture memory</dt><dd>{["Full", "One step lower", "Two steps lower"][o.textureDetail] ?? "Full"} · {o.streamBudgetMb ? o.streamBudgetMb + " MB" : "Auto"}</dd></div>
+        <div><dt>Ray-traced moving shadows</dt><dd>{level("rt_dynamic_shadows", o.rtShadows)}</dd></div>
+        <div><dt>Sharp fog and light rays</dt><dd>{level("volumetrics_raymarch_resolution_unclamped", g.fullVolumetrics)}</dd></div>
+        <div><dt>Texture detail · Texture memory</dt><dd>{["Full", "One step lower", "Two steps lower"][o.textureDetail] ?? "Full"} · {o.streamBudgetMb ? o.streamBudgetMb + " MB" : "Auto"}</dd></div>
         <div><dt>Drive</dt><dd>{storageLabel(storage)}{cacheStorage !== storage ? ` · Leila on ${storageLabel(cacheStorage)}` : ""}</dd></div>
       </dl>
       {plan.advice.map(note => <p className="pc-advice" key={note}>{note}</p>)}
@@ -67,6 +73,10 @@ export function PcPicker({ saved, first, onApply, onClose }: {
   onClose: () => void;
 }) {
   const [data, setData] = useState<Picker>();
+  const [presets, setPresets] = useState<PresetInfo[]>([]);
+  useEffect(() => {
+    api.presetsList().then(setPresets, () => {});
+  }, []);
   const [pc, setPc] = useState<Pc>();
   const [result, setResult] = useState<{ pc: Pc; plan: Plan }>();
   const [busy, setBusy] = useState(false);
@@ -175,7 +185,7 @@ export function PcPicker({ saved, first, onApply, onClose }: {
             </div>
             <button className="pc-detect" onClick={() => setPc({ ...data.detected, focus: pc.focus })}><RotateCcw size={14} /> Use what Leila found</button>
           </fieldset>
-          {preview ? <Preview plan={preview} storage={pc.storage} cacheStorage={pc.cacheStorage} /> : <p role="status">{!error && "Working out settings…"}</p>}
+          {preview ? <Preview plan={preview} preset={presets.find(p => p.name === preview.tier)} storage={pc.storage} cacheStorage={pc.cacheStorage} /> : <p role="status">{!error && "Working out settings…"}</p>}
         </div> : !error && <p>Reading hardware…</p>}
         <footer>
           <p><Cpu size={15} />This is a suggestion. You can change any setting later.</p>

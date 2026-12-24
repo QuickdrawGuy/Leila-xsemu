@@ -485,9 +485,33 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
     (held, pad_buttons, raw_vks)
 }
 
+fn mod_menu_keeps(open: bool, leaving: bool, closing: &std::sync::atomic::AtomicBool) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let keeps = !open && leaving && closing.load(Relaxed);
+    closing.store(open || keeps, Relaxed);
+    keeps
+}
+
+#[cfg(test)]
+#[test]
+fn the_press_that_closes_the_mod_menu_is_not_the_titles() {
+    let closing = std::sync::atomic::AtomicBool::new(false);
+    assert!(!mod_menu_keeps(false, true, &closing), "Esc is the title's while the menu is away");
+    assert!(!mod_menu_keeps(true, true, &closing));
+    assert!(mod_menu_keeps(false, true, &closing) && mod_menu_keeps(false, true, &closing));
+    assert!(!mod_menu_keeps(false, false, &closing));
+    assert!(!mod_menu_keeps(false, true, &closing));
+}
+
 fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
     use crate::settings as menu;
-    if leila_gpu::modmenu::OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+    static CLOSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let open = leila_gpu::modmenu::OPEN.load(std::sync::atomic::Ordering::Relaxed);
+    let leaving = pads.iter().flatten().any(|p| p.buttons & B != 0) || keys.iter().any(|k| matches!(k.virtual_key, 0x08 | 0x1b));
+    if mod_menu_keeps(open, leaving, &CLOSING) {
+        return true;
+    }
+    if open {
         let mut held = 0u8;
         for pad in pads.iter().flatten() {
             for (i, bit) in [UP, DOWN, LEFT, RIGHT, A, B, LEFT_SHOULDER, RIGHT_SHOULDER].into_iter().enumerate() {
@@ -1988,7 +2012,6 @@ mod host {
             process == GetCurrentProcessId()
         }
     }
-
 }
 
 mod menu_share {

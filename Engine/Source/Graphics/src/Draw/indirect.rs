@@ -689,6 +689,7 @@ fn clamp_into_at(
 ) -> bool {
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
+        list.note_work();
         if crate::barriers::clamp_buffer_barrier() {
             crate::barriers::wait_buffers(list, crate::barriers::Wait::ClampAfter, &[dst]);
         } else {

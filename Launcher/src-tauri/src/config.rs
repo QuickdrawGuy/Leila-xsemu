@@ -28,6 +28,10 @@ pub struct Graphics {
     pub tree_tessellation: bool,
     pub damage_models: bool,
     pub gamma: u32,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub levels: std::collections::BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub extras: std::collections::BTreeSet<String>,
 }
 
 impl Graphics {
@@ -54,6 +58,8 @@ impl Graphics {
             tree_tessellation: false,
             damage_models: true,
             gamma: 15,
+            levels: Default::default(),
+            extras: Default::default(),
         };
         match name {
             "max" => Graphics {
@@ -91,6 +97,18 @@ impl Graphics {
                 ambient_occlusion: 2,
                 water_reflections: "medium".into(),
                 screen_reflections: true,
+                ..base
+            },
+            "series-s" => Graphics { levels: crate::picture::levels(crate::picture::SERIES_S), ..base },
+            "cinematic" => {
+                let mut levels = crate::picture::levels(crate::picture::SERIES_X);
+                levels.extend(crate::picture::levels(crate::picture::CINEMATIC));
+                Graphics { levels, ..base }
+            }
+            "series-x" => Graphics { levels: crate::picture::levels(crate::picture::SERIES_X), ..base },
+            "maximum" => Graphics {
+                levels: crate::picture::levels(crate::picture::MAXIMUM),
+                extras: crate::picture::extras(crate::picture::MAXIMUM_EXTRAS),
                 ..base
             },
             _ => base,
@@ -433,10 +451,10 @@ impl Options {
     pub fn validate(&self) -> Result<(), String> {
         let g = &self.graphics;
         for (field, value, allowed) in [
-            ("preset", &self.preset, "max low medium high custom"),
+            ("preset", &self.preset, "max low medium high series-s series-x cinematic maximum custom"),
             ("console", &self.console, "series-s series-x"),
             ("resolution", &self.resolution, "auto 720 1080 1080to1440 1440 3440x1440 5120x1440 4k"),
-            ("upscaler", &self.upscaler, "auto off fsr dlss"),
+            ("upscaler", &self.upscaler, "auto off fsr dlss xess"),
             ("quality", &self.dlss, "console dlaa ultraquality quality balanced performance ultraperformance"),
             ("reflex", &self.reflex, "off on boost"),
             ("model", &self.dlss_model, "classic newest J K L M"),
@@ -463,7 +481,7 @@ impl Options {
             || !(0.5..=3.0).contains(&g.small_objects) || g.decorations > 3
             || !(-1.5..=1.0).contains(&g.texture_sharpness) || !(1..=4).contains(&g.ambient_occlusion)
             || !(0.2..=1.5).contains(&g.motion_blur_strength) || !(0.1..=2.0).contains(&g.sharpen_strength)
-            || !(0.0..=1.0).contains(&g.fsr_sharpness) || g.gamma > 30 {
+            || !(0.0..=1.0).contains(&g.fsr_sharpness) || g.gamma > 30 || !crate::picture::supported(g) {
             return Err("A launcher setting is outside its supported range.".into());
         }
         Ok(())
@@ -482,6 +500,28 @@ mod tests {
         assert_eq!(cfg.settings_version, 0);
         cfg.options.validate().unwrap();
         assert!(!cfg.offer_import);
+    }
+
+    #[test]
+    fn older_settings_keep_every_choice_and_the_same_engine_values() {
+        let old = r#"{"settingsVersion":22,"options":{"preset":"custom","console":"series-x","textureDetail":0,"rtShadows":true,"fixes":{"LEILA_WATER_UNWRITTEN":false,"LEILA_DOF":true},"graphics":{"detailDistance":0.75,"grass":1.0,"smallObjects":0.5,"decorations":0,"textureSharpness":-1.0,"fog":"high","fullVolumetrics":true,"longShadows":true,"particleShadows":true,"tintedShadows":true,"ambientOcclusion":4,"waterReflections":"high","screenReflections":true,"motionBlur":false,"motionBlurStrength":1.0,"sharpen":true,"sharpenStrength":1.0,"fsrSharpness":0.2,"treeTessellation":true,"damageModels":false,"gamma":18}}}"#;
+        let cfg: Config = serde_json::from_str(old).unwrap();
+        cfg.options.validate().unwrap();
+        assert!(cfg.options.graphics.levels.is_empty() && cfg.options.graphics.extras.is_empty());
+        let sent: std::collections::HashMap<_, _> = crate::game_settings::engine_values(&cfg.options).into_iter().map(|(_, k, v)| (k, v)).collect();
+        for (key, value) in [
+            ("object_detail_distance", "0.75"), ("grass_lod", "1"), ("small_cull_threshold", "0.5"), ("decoration_texture_shift", "0"),
+            ("volumetrics_raymarch_resolution_unclamped", "on"), ("shadow_long_shadows", "on"), ("shadow_particle_shadows", "on"),
+            ("shadow_alpha_tinted_shadows", "on"), ("ssro_sample_count", "4"), ("water_reflection_res_x", "1024"), ("water_reflection_ssr", "on"),
+            ("tree_tessellation_enabled", "on"), ("damage_models_enabled", "off"), ("rt_dynamic_shadows", "on"), ("gamma", "18"),
+            ("mirror_quality", "medium"), ("volumetrics_quality", "high"), ("water_quality", "high"),
+        ] {
+            assert_eq!(sent[key], value, "{key}");
+        }
+        assert_eq!(sent.len(), crate::game_settings::engine_values(&Options::default()).len());
+        let back: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(serde_json::to_string(&back.options).unwrap(), serde_json::to_string(&cfg.options).unwrap());
+        assert!(!serde_json::to_string(&cfg.options).unwrap().contains("levels"));
     }
 
     #[test]

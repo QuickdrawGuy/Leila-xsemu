@@ -14,6 +14,227 @@ struct Journal {
     ahead: Vec<(usize, usize)>,
     ahead_asked: u64,
     kept: bool,
+    small: SmallPages,
+}
+
+struct SmallPages {
+    asked: u64,
+    written: BTreeMap<usize, [u64; PAGE / KERNEL_PAGE]>,
+    unsure: Vec<(usize, usize)>,
+}
+
+impl SmallPages {
+    const fn new() -> Self {
+        SmallPages { asked: 0, written: BTreeMap::new(), unsure: Vec::new() }
+    }
+
+    fn note(&mut self, found: impl IntoIterator<Item = usize>) {
+        self.asked += 1;
+        for at in found {
+            self.written.entry(at / PAGE).or_insert([0; PAGE / KERNEL_PAGE])[at % PAGE / KERNEL_PAGE] = self.asked;
+        }
+    }
+
+    fn after(&self, since: u64, first: usize, last: usize, runs: &mut Vec<(usize, usize)>) {
+        const EACH: usize = PAGE / KERNEL_PAGE;
+        runs.clear();
+        if first >= last {
+            return;
+        }
+        if since == 0 {
+            runs.push((first * KERNEL_PAGE, last * KERNEL_PAGE));
+            return;
+        }
+        for (&block, pages) in self.written.range(first / EACH..=(last - 1) / EACH) {
+            for (i, &asking) in pages.iter().enumerate() {
+                let page = block * EACH + i;
+                if asking <= since || page < first || page >= last {
+                    continue;
+                }
+                let (from, to) = (page * KERNEL_PAGE, (page + 1) * KERNEL_PAGE);
+                match runs.last_mut() {
+                    Some(run) if run.1 == from => run.1 = to,
+                    _ => runs.push((from, to)),
+                }
+            }
+        }
+        let from = self.unsure.partition_point(|&(_, b)| b <= first);
+        for &(a, b) in self.unsure[from..].iter().take_while(|&&(a, _)| a < last) {
+            insert_ahead_run(runs, a.max(first) * KERNEL_PAGE, b.min(last) * KERNEL_PAGE);
+        }
+    }
+}
+
+fn small_kept() -> bool {
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| {
+        leila_core::switch::on("LEILA_COMPARE_WATCH")
+            || leila_core::switch::on("LEILA_TAKEN_WATCH")
+            || crate::flip::switches(crate::flip::COMPARE_WATCH | crate::flip::TAKEN_WATCH)
+    })
+}
+
+fn kernel_pages(at: usize, len: usize) -> impl Iterator<Item = usize> {
+    let end = if len == 0 { at / KERNEL_PAGE } else { at.saturating_add(len).div_ceil(KERNEL_PAGE) };
+    (at / KERNEL_PAGE..end).map(|page| page * KERNEL_PAGE)
+}
+
+fn small_told(at: usize, len: usize) {
+    if len == 0 || !small_kept() || !(crate::regions::meets_wc_heap(at, len) || crate::regions::in_coherent(at, len)) {
+        return;
+    }
+    journal_write().small.note(kernel_pages(at, len));
+}
+
+pub fn kernel_writes_later(at: usize, len: usize) {
+    crate::heapfeed::frozen_written_later(at, at.saturating_add(len));
+    if len == 0 || !small_kept() {
+        return;
+    }
+    let (first, last) = (at / KERNEL_PAGE, at.saturating_add(len).div_ceil(KERNEL_PAGE));
+    insert_ahead_run(&mut journal_write().small.unsure, first, last);
+}
+
+pub(crate) fn small_ask_ns() -> [u64; 2] {
+    SMALL_ASK_NS.each_ref().map(|ns| ns.swap(0, Ordering::Relaxed))
+}
+
+static SMALL_ASK_NS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn small_ask_took(which: usize, since: Option<std::time::Instant>) {
+    if let Some(since) = since {
+        SMALL_ASK_NS[which].fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+fn small_journal() -> std::sync::RwLockWriteGuard<'static, Journal> {
+    let waiting = crate::feed::clock_log().then(std::time::Instant::now);
+    let j = journal_write();
+    small_ask_took(0, waiting);
+    j
+}
+
+fn take_written(j: &mut Journal, first: usize, last: usize) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    let mut count = last - first;
+    j.found.resize(count.max(j.found.len()), 0);
+    let mut granularity = 0;
+    let asking = crate::feed::clock_log().then(std::time::Instant::now);
+    let failed = crate::vmcalls::timed(
+        || unsafe {
+            GetWriteWatch(
+                WRITE_WATCH_FLAG_RESET,
+                (first * KERNEL_PAGE) as *const _,
+                (last - first) * KERNEL_PAGE,
+                j.found.as_mut_ptr().cast(),
+                &mut count,
+                &mut granularity,
+            )
+        },
+        |r| if *r == 0 { crate::vmcalls::Vm::Watch } else { crate::vmcalls::Vm::WatchFailed },
+    ) != 0;
+    small_ask_took(1, asking);
+    if failed {
+        return None;
+    }
+    crate::faultlog::watched(count);
+    let Journal { asked, found, written, small, .. } = j;
+    let found = &found[..count];
+    if !found.is_empty() {
+        *asked += 1;
+        let mut last_page = usize::MAX;
+        for &at in found {
+            let page = at / PAGE;
+            if page != last_page {
+                last_page = page;
+                written.insert(page, *asked);
+            }
+        }
+    }
+    small.note(found.iter().copied());
+    Some(count)
+}
+
+pub(crate) fn changed_since(
+    start: usize,
+    end: usize,
+    since: u64,
+    runs: &mut Vec<(usize, usize)>,
+) -> Option<(u64, usize)> {
+    runs.clear();
+    let (first, last) = (start / KERNEL_PAGE, end.div_ceil(KERNEL_PAGE));
+    if first >= last {
+        return None;
+    }
+    let mut j = small_journal();
+    let count = take_written(&mut j, first, last)?;
+    j.small.after(since, first, last, runs);
+    Some((j.small.asked, count))
+}
+
+pub(crate) struct Question {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) since: u64,
+    pub(crate) answer: Answered,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Answered {
+    NotAsked,
+    Refused,
+    Pages(u64, Vec<(usize, usize)>),
+}
+
+const NEAR: usize = 16;
+
+fn near_runs(ranges: &[(usize, usize)]) -> Vec<(usize, usize, usize)> {
+    let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+    for &(first, last) in ranges {
+        match runs.last_mut() {
+            Some(run) if first <= run.1 + NEAR => (run.1, run.2) = (run.1.max(last), run.2 + 1),
+            _ => runs.push((first, last, 1)),
+        }
+    }
+    runs
+}
+
+pub(crate) fn changed_in(questions: &mut [Question], least: usize) -> (usize, usize) {
+    questions.sort_by_key(|q| q.start);
+    let pages = |q: &Question| (q.start / KERNEL_PAGE, q.end.div_ceil(KERNEL_PAGE));
+    let ranges: Vec<(usize, usize)> = questions.iter().map(pages).collect();
+    let (mut calls, mut told) = (0, 0);
+    let mut rest = questions;
+    for (first, last, n) in near_runs(&ranges) {
+        let (group, others) = std::mem::take(&mut rest).split_at_mut(n);
+        rest = others;
+        if first >= last || group.iter().map(|q| q.end - q.start).sum::<usize>() < least {
+            continue;
+        }
+        let mut j = small_journal();
+        calls += 1;
+        let together = take_written(&mut j, first, last);
+        told += together.unwrap_or(0);
+        for q in group {
+            let (first, last) = pages(q);
+            let answered = together.is_some()
+                || n > 1 && {
+                    calls += 1;
+                    let alone = take_written(&mut j, first, last);
+                    told += alone.unwrap_or(0);
+                    alone.is_some()
+                };
+            q.answer = if answered {
+                let mut runs = Vec::new();
+                j.small.after(q.since, first, last, &mut runs);
+                Answered::Pages(j.small.asked, runs)
+            } else {
+                Answered::Refused
+            };
+        }
+    }
+    (calls, told)
 }
 
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
@@ -23,6 +244,7 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     ahead: Vec::new(),
     ahead_asked: 0,
     kept: false,
+    small: SmallPages::new(),
 });
 
 static KEPT: AtomicBool = AtomicBool::new(false);
@@ -297,7 +519,10 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     }
     let now = j.ahead_asked;
     crate::faultlog::watched(count);
-    let Journal { found, written, .. } = j;
+    let Journal { found, written, small, .. } = j;
+    if small_kept() {
+        small.note(found[..count].iter().copied());
+    }
     let mut last_page = usize::MAX;
     for &at in &found[..count] {
         let page = at / PAGE;
@@ -419,7 +644,10 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     j.asked += 1;
     let now = j.asked;
     crate::faultlog::watched(count);
-    let Journal { found, written, .. } = j;
+    let Journal { found, written, small, .. } = j;
+    if small_kept() {
+        small.note(found[..count].iter().copied());
+    }
     let mut last_page = usize::MAX;
     for &at in &found[..count] {
         let page = at / PAGE;
@@ -854,6 +1082,11 @@ pub(crate) fn views_mapped(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    crate::heapfeed::frozen_shown_again(|| {
+        let mut others = Vec::new();
+        crate::titleviews::aliases_of_range(at, len, usize::MAX, |a| others.push(a));
+        others
+    });
     let mut g = guards();
     if g.clean.is_empty() {
         return;
@@ -972,6 +1205,20 @@ fn open(g: &mut Guards, start: usize, end: usize) -> bool {
     opened
 }
 
+pub(crate) fn unguarded_then<R>(start: usize, end: usize, f: impl FnOnce() -> R) -> Option<R> {
+    let g = guards();
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    let guarded = (!g.protected.is_empty() && (first..last).any(|b| g.protected.contains(b)))
+        || g.alias.range(first..last).next().is_some();
+    (!guarded).then(f)
+}
+
+pub(crate) fn thawing(start: usize, end: usize, f: impl FnOnce()) {
+    let mut g = guards();
+    open(&mut g, start, end);
+    f();
+}
+
 pub(crate) fn opening(ranges: impl Iterator<Item = (usize, usize)>) {
     let ranges: Vec<(usize, usize)> = ranges.collect();
     for &(at, len) in &ranges {
@@ -980,6 +1227,7 @@ pub(crate) fn opening(ranges: impl Iterator<Item = (usize, usize)>) {
     let ranges = ranges.into_iter();
     let mut spans: Vec<(usize, usize)> = Vec::new();
     for (at, len) in ranges {
+        crate::heapfeed::frozen_release(at, at.saturating_add(len));
         spans.push((at, at.saturating_add(len)));
     }
     let mut g = guards();
@@ -1070,6 +1318,8 @@ impl Drop for Writing {
 }
 
 fn write_begins(at: usize, len: usize) {
+    crate::heapfeed::frozen_write_begins(at, at.saturating_add(len));
+    crate::heapfeed::frozen_release(at, at.saturating_add(len));
     crate::finals::written(at, len, false);
     let end = at.saturating_add(len);
     let mut g = guards();
@@ -1079,6 +1329,8 @@ fn write_begins(at: usize, len: usize) {
 }
 
 fn write_told(at: usize, len: usize) {
+    crate::heapfeed::frozen_write_ends(at, at.saturating_add(len));
+    small_told(at, len);
     crate::texevents::ours(at, len);
     crate::heapfeed::layer_wrote(at, len);
 }
@@ -1094,7 +1346,15 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
     let r = if skip_guards {
         write()
     } else {
-        let mut g = guards();
+        let mut g = loop {
+            crate::heapfeed::frozen_release(at, end);
+            let g = guards();
+            if crate::heapfeed::frozen_clear(at, end) {
+                break g;
+            }
+            drop(g);
+            std::hint::spin_loop();
+        };
         open(&mut g, at, end);
         #[cfg(feature = "diagnostics")]
         unobserve(at, end);
@@ -1412,6 +1672,7 @@ impl Drop for Remapping {
 
 pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
     install_gap();
+    crate::heapfeed::frozen_release(at, at.saturating_add(len));
     let end = at.saturating_add(len);
     widen_changed(&CHANGED, at, end);
     CHANGING.set(CHANGING.get() + 1);
@@ -1436,6 +1697,7 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
         }
         Span(id, true)
     };
+    crate::heapfeed::frozen_release(at, end);
     #[cfg(feature = "diagnostics")]
     {
         count_remapping();
@@ -1612,6 +1874,9 @@ fn install() {
         }
         let at = r.ExceptionInformation[1];
         let _noted = crate::stall::doing(crate::stall::Doing::Handler, at as u64);
+        if crate::heapfeed::frozen_faulted(at) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         let mut g = guards();
         #[cfg(feature = "diagnostics")]
         let observed = unobserve(at, at + 1);
@@ -1708,7 +1973,7 @@ fn accessible(at: usize, write: bool) -> bool {
     n != 0 && info.State == MEM_COMMIT && can
 }
 
-fn writable(at: usize) -> bool {
+pub(crate) fn writable(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
     };
@@ -1827,6 +2092,162 @@ mod tests {
             out.insert(b);
         }
         out
+    }
+
+    #[test]
+    fn small_pages_are_told_apart_by_the_asking_that_found_them() {
+        let k = |page: usize| page * KERNEL_PAGE;
+        let mut small = SmallPages::new();
+        let mut runs = Vec::new();
+        small.after(0, 3, 40, &mut runs);
+        assert_eq!(runs, [(k(3), k(40))]);
+        small.note([k(3), k(15), k(16), k(39)]);
+        let mine = small.asked;
+        small.after(mine, 3, 40, &mut runs);
+        assert!(runs.is_empty());
+        small.note([k(15), k(16), k(41)]);
+        small.note([k(20)]);
+        small.after(mine, 3, 40, &mut runs);
+        assert_eq!(runs, [(k(15), k(17)), (k(20), k(21))]);
+        small.after(mine, 16, 20, &mut runs);
+        assert_eq!(runs, [(k(16), k(17))]);
+        small.after(small.asked, 0, 64, &mut runs);
+        assert!(runs.is_empty());
+        small.after(mine, 5, 5, &mut runs);
+        assert!(runs.is_empty());
+        let before = small.asked;
+        small.note(kernel_pages(k(30) + 100, KERNEL_PAGE));
+        small.after(before, 0, 64, &mut runs);
+        assert_eq!(runs, [(k(30), k(32))]);
+        assert_eq!(kernel_pages(k(7), KERNEL_PAGE).collect::<Vec<_>>(), [k(7)]);
+        assert_eq!(kernel_pages(k(7), 0).count(), 0);
+    }
+
+    #[test]
+    fn pages_no_asking_can_answer_for_are_always_told() {
+        let k = |page: usize| page * KERNEL_PAGE;
+        let mut small = SmallPages::new();
+        let mut runs = Vec::new();
+        insert_ahead_run(&mut small.unsure, 10, 12);
+        insert_ahead_run(&mut small.unsure, 30, 31);
+        small.note([k(9), k(20)]);
+        for _ in 0..3 {
+            let now = small.asked;
+            small.after(now, 0, 64, &mut runs);
+            assert_eq!(runs, [(k(10), k(12)), (k(30), k(31))]);
+            small.after(now, 11, 30, &mut runs);
+            assert_eq!(runs, [(k(11), k(12))]);
+            small.after(now, 12, 30, &mut runs);
+            assert!(runs.is_empty());
+            small.note([]);
+        }
+        small.note([k(9), k(20), k(31)]);
+        small.after(small.asked - 1, 0, 64, &mut runs);
+        assert_eq!(runs, [(k(9), k(12)), (k(20), k(21)), (k(30), k(32))]);
+        kernel_writes_later(0x5000_0000, 1 << 20);
+        assert!(journal_read().small.unsure.is_empty());
+    }
+
+    #[test]
+    fn ranges_near_each_other_are_one_question() {
+        assert_eq!(near_runs(&[]), []);
+        let far = 40 + NEAR + 1;
+        assert_eq!(
+            near_runs(&[(0, 10), (2, 5), (10 + NEAR, 40), (far, far + 1)]),
+            [(0, 40, 3), (far, far + 1, 1)]
+        );
+    }
+
+    #[test]
+    fn many_ranges_are_answered_by_one_call() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let len = 100 * KERNEL_PAGE;
+        let at = unsafe {
+            VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as *mut u8;
+        assert!(!at.is_null());
+        let page = |n: usize| at as usize + n * KERNEL_PAGE;
+        let write = |n: usize| unsafe { at.add(n * KERNEL_PAGE + 9).write_volatile(1) };
+        let plain = vec![0u8; 3 * KERNEL_PAGE];
+        let ask = |since: [u64; 3]| {
+            let of = |start, end, since| Question { start, end, since, answer: Answered::NotAsked };
+            let mut questions = vec![
+                of(page(90), page(91), 0),
+                of(page(4), page(9) - 7, since[1]),
+                of(page(0) + 3, page(4) + 5, since[0]),
+                of(page(40), page(60), since[2]),
+                of(plain.as_ptr() as usize, plain.as_ptr() as usize + 2 * KERNEL_PAGE, 0),
+            ];
+            let calls = changed_in(&mut questions, 2 * KERNEL_PAGE).0;
+            questions.retain(|q| q.start != plain.as_ptr() as usize || {
+                assert_eq!(q.answer, Answered::Refused);
+                false
+            });
+            assert!(questions.windows(2).all(|q| q[0].start <= q[1].start));
+            assert_eq!(questions[3].answer, Answered::NotAsked);
+            assert_eq!(calls, 3);
+            let mut answers = questions[..3].iter().map(|q| match &q.answer {
+                Answered::Pages(now, runs) => (*now, runs.clone()),
+                other => panic!("{other:?}"),
+            });
+            [answers.next().unwrap(), answers.next().unwrap(), answers.next().unwrap()]
+        };
+        let first = ask([0; 3]);
+        assert_eq!(first.each_ref().map(|a| a.1.clone()), [
+            vec![(page(0), page(5))],
+            vec![(page(4), page(9))],
+            vec![(page(40), page(60))]
+        ]);
+        let mut since = first.map(|a| a.0);
+        for n in [4, 7, 20, 41, 59, 60] {
+            write(n);
+        }
+        let mut runs = Vec::new();
+        changed_since(page(41), page(42), 0, &mut runs).unwrap();
+        for want in [[vec![(page(4), page(5))], vec![(page(4), page(5)), (page(7), page(8))], vec![(page(41), page(42)), (page(59), page(60))]], [vec![], vec![], vec![]]] {
+            let got = ask(since);
+            assert_eq!(got.each_ref().map(|a| a.1.clone()), want);
+            since = got.map(|a| a.0);
+        }
+        unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn the_kernel_names_the_pages_written_since_the_last_asking() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let len = 40 * KERNEL_PAGE;
+        let at = unsafe {
+            VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as *mut u8;
+        assert!(!at.is_null());
+        let base = at as usize;
+        let page = |n: usize| base + n * KERNEL_PAGE;
+        let mut runs = Vec::new();
+        let write = |n: usize| unsafe { at.add(n * KERNEL_PAGE + 9).write_volatile(0) };
+        (0..40).for_each(write);
+        let (first, told) = changed_since(base + 16, base + len - 16, 0, &mut runs).unwrap();
+        assert_eq!((runs.as_slice(), told), (&[(base, base + len)][..], 40));
+        let (second, told) = changed_since(base, base + len, first, &mut runs).unwrap();
+        assert!(runs.is_empty() && told == 0 && second > first);
+        for n in [5, 6, 30] {
+            write(n);
+        }
+        unsafe { at.add(20 * KERNEL_PAGE).read_volatile() };
+        let (third, _) = changed_since(base, page(20), second, &mut runs).unwrap();
+        assert_eq!(runs, [(page(5), page(7))]);
+        let (_, told) = changed_since(base, base + len, second, &mut runs).unwrap();
+        assert_eq!((runs.as_slice(), told), (&[(page(5), page(7)), (page(30), page(31))][..], 1));
+        changed_since(base, page(20), third, &mut runs).unwrap();
+        assert!(runs.is_empty());
+        unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) };
+        let plain = vec![0u8; 3 * KERNEL_PAGE];
+        assert!(changed_since(plain.as_ptr() as usize, plain.as_ptr() as usize + 100, 0, &mut runs).is_none());
     }
 
     #[test]

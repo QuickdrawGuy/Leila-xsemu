@@ -21,7 +21,7 @@ jobs:
       - name: Verify original release source and locked dependencies
         shell: pwsh
         run: |
-          git fetch --depth=1 https://github.com/tshadofr/Leila.git 8c58ecf9ff15c9615b618f4cffc4d0be7b1da4df
+          git fetch --depth=1 https://github.com/tshadofr/Leila.git 0c76f06cc35af17247e0c67964830734e95f9e26
           if ($LASTEXITCODE -ne 0) { throw 'Upstream release fetch failed' }
           python apps/victory/ci/verify-upstream.py
           if ($LASTEXITCODE -ne 0) { throw 'Upstream source preservation failed' }
@@ -36,7 +36,7 @@ jobs:
       - name: Save built runner before launch validation
         uses: actions/upload-artifact@v4
         with:
-          name: leila-v2.2.0-xsemu-${{ github.sha }}
+          name: leila-v2.3.0-xsemu-${{ github.sha }}
           path: ${{ runner.temp }}/leila-target/x86_64-pc-windows-msvc/release/victory.exe
           if-no-files-found: error
       - name: Run original launcher tests and compatibility format tests

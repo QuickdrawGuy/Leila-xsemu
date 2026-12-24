@@ -13,12 +13,13 @@ const IDENTITY: usize = 32;
 const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
 
-const RUNTIME_ONLY: [&str; 517] = [
+const RUNTIME_ONLY: [&str; 553] = [
     "LEILA_CARD_TIMES_FILE",
     "LEILA_FRAME_WAITS",
     "LEILA_FAULT_LOG",
     "LEILA_FENCE_ASKED_SETTLE",
     "LEILA_WEATHER",
+    "LEILA_RAIN",
     "LEILA_RECORD_POOL",
     "LEILA_PIPELINE_WAIT_LOG",
     "LEILA_DISPATCH_LOG",
@@ -29,6 +30,17 @@ const RUNTIME_ONLY: [&str; 517] = [
     "LEILA_THIN_SCHED",
     "LEILA_COPY_WAIT_CPU",
     "LEILA_CORES",
+    "LEILA_COMPARE_IN_PLACE",
+    "LEILA_COMPARE_WATCH",
+    "LEILA_COMPARE_ONCE",
+    "LEILA_COMPARE_OBJECTS",
+    "LEILA_COMPARE_LATER",
+    "LEILA_COMPARE_SMALL",
+    "LEILA_TAKEN_WATCH",
+    "LEILA_JOB_CORES",
+    "LEILA_FLIP",
+    "LEILA_FLIP_SETTINGS",
+    "LEILA_FLIP_HOLD",
     "LEILA_OPT_RECORD_PRIORITY",
     "LEILA_PRELOAD_CORES",
     "LEILA_PRELOAD",
@@ -150,6 +162,7 @@ const RUNTIME_ONLY: [&str; 517] = [
     "LEILA_DLSS_REACTIVE",
     "LEILA_GRAPHICS_QUEUE_LOCK",
     "LEILA_TURN_FIX",
+    "LEILA_GI_SHORT_CYCLE",
     "LEILA_RT_TRIANGLES",
     "LEILA_RT_SHARE_PACKED_INDICES",
     "LEILA_RT_FAST_BUILD",
@@ -240,6 +253,9 @@ const RUNTIME_ONLY: [&str; 517] = [
     "LEILA_UPLOAD_RETRY",
     "LEILA_DSTORAGE_READ_RETRY",
     "LEILA_FALLBACK_AHEAD",
+    "LEILA_HEAP_SPLIT",
+    "LEILA_CARD_TABLES",
+    "LEILA_COMPARE_STEP_KB",
     "LEILA_FIRST_BIND_LOCK",
     "LEILA_SHARPEN_DIRECT",
     "LEILA_ARC_LISTS",
@@ -394,6 +410,7 @@ const RUNTIME_ONLY: [&str; 517] = [
     "LEILA_WIDE_SMALL",
     "LEILA_PIECES_WHOLE_MB",
     "LEILA_PLANE_AREA",
+    "LEILA_FG_SMALL_PLANE",
     "LEILA_BYTEVIEW_PLAIN",
     "LEILA_PIPELINE_MEMORY_GUARD",
     "LEILA_BLOB_QUEUE_GUARD",
@@ -426,6 +443,10 @@ const RUNTIME_ONLY: [&str; 517] = [
     "LEILA_SWAP_BUFFERS",
     "LEILA_BARRIER_BRACKET_SCOPE",
     "LEILA_BARRIER_TWIN_SCOPE",
+    "LEILA_BARRIER_LEAN",
+    "LEILA_BARRIER_COVERED",
+    "LEILA_BARRIER_READS",
+    "LEILA_BARRIER_EARLY",
     "LEILA_RR_GUIDE_CACHE",
     "LEILA_RR_HIT_DIRECT",
     "LEILA_STREAM_SMALL_RESERVE",
@@ -506,7 +527,20 @@ const RUNTIME_ONLY: [&str; 517] = [
     "LEILA_STREAM_CATEGORIES",
     "LEILA_GLOBAL_TABLE_BLOCK_LOCKS",
     "LEILA_GLOBAL_TABLE_PARALLEL",
+    "LEILA_HEAP_LANES_FREE",
     "LEILA_HEAP_SMALL_LANES",
+    "LEILA_HEAP_STREAM",
+    "LEILA_HEAP_IN_PLACE",
+    "LEILA_HEAP_FROZEN",
+    "LEILA_HEAP_IN_PLACE_ALL",
+    "LEILA_PAGES_CHANGED",
+    "LEILA_HEAP_PAGES",
+    "LEILA_COPY_LAST_BYTES",
+    "LEILA_TRAFFIC_SAME",
+    "LEILA_VIDEO_DIRECT",
+    "LEILA_ARENA_WARM",
+    "LEILA_LISTS_WORDS",
+    "LEILA_LISTS_STATE",
     "LEILA_BUFOBJ_LEAN",
     "LEILA_TRIM_CAP",
     "LEILA_TRIM_V2",
@@ -531,6 +565,8 @@ const RUNTIME_ONLY: [&str; 517] = [
     "LEILA_DIRECT_MISS_STATS",
     "LEILA_CBV_REMEMBER",
     "LEILA_CBV_CACHE_WAYS",
+    "LEILA_SHADER_LAB",
+    "LEILA_TRANSLATE_LAYOUT",
 ];
 const RUNTIME_ONLY_PREFIXES: [&str; 8] = [
     "LEILA_PRELOAD_",
@@ -972,6 +1008,11 @@ fn translation_settings_for_host(float_bits: u32, inline_rt: bool) -> [u8; 32] {
     hash.update(&[u8::from(leila_shader::emit::host_ray_queries())]);
     hash.update(&leila_shader::emit::shader_opt().to_le_bytes());
     hash.update(&leila_shader::emit::learned_no_live_quads_digest());
+    hash_translation_switches(&mut hash, |name| std::env::var_os(name));
+    *hash.finalize().as_bytes()
+}
+
+fn hash_translation_switches(hash: &mut blake3::Hasher, value_of: impl Fn(&str) -> Option<OsString>) {
     hash.update(&(leila_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in leila_shader::SWITCHES {
         if !hashes_translation_switch(name) {
@@ -979,7 +1020,7 @@ fn translation_settings_for_host(float_bits: u32, inline_rt: bool) -> [u8; 32] {
         }
         hash.update(&(name.len() as u64).to_le_bytes());
         hash.update(name.as_bytes());
-        match std::env::var_os(name) {
+        match value_of(name).filter(|_| !leila_shader::NAME_KEYED_SWITCHES.contains(name)) {
             Some(value) => {
                 let value = value.as_encoded_bytes();
                 hash.update(&[1]);
@@ -991,7 +1032,6 @@ fn translation_settings_for_host(float_bits: u32, inline_rt: bool) -> [u8; 32] {
             }
         }
     }
-    *hash.finalize().as_bytes()
 }
 
 fn exe_hash() -> io::Result<[u8; 32]> {
@@ -1222,6 +1262,19 @@ mod tests {
     }
 
     #[test]
+    fn name_keyed_switches_leave_the_translation_settings_alone() {
+        let hashed = |set: Option<&str>| {
+            let mut hash = blake3::Hasher::new();
+            hash_translation_switches(&mut hash, |name| (Some(name) == set).then(|| OsString::from("1")));
+            *hash.finalize().as_bytes()
+        };
+        for &name in leila_shader::SWITCHES {
+            let keyed = hashes_translation_switch(name) && !leila_shader::NAME_KEYED_SWITCHES.contains(&name);
+            assert_eq!(hashed(Some(name)) != hashed(None), keyed, "{name}");
+        }
+    }
+
+    #[test]
     fn changing_runtime_knobs_reuses_the_warm_manifest() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
@@ -1417,6 +1470,7 @@ mod tests {
             ("LEILA_LPT_HOIST_DEP", "cap6"),
             ("LEILA_TLS_ELIDE", "1"),
             ("LEILA_TLS_KEEP_INDEX", "1"),
+            ("LEILA_GI_SHORT_CYCLE", "1"),
             ("LEILA_RT_LOW", "1"),
         ] {
             let mut recording = base.clone();
@@ -1474,6 +1528,10 @@ mod tests {
             "LEILA_PASS_ECHO",
             "LEILA_COPY_MEMO",
             "LEILA_OPT_VIEW_MIRROR",
+            "LEILA_WEATHER",
+            "LEILA_RAIN",
+            "LEILA_FLIP_SETTINGS",
+            "LEILA_FLIP_HOLD",
         ] {
             assert!(RUNTIME_ONLY.contains(&key), "{key} is not listed as runtime-only");
             assert!(!affects_blobs(OsStr::new(key)), "{key} changes the manifest identity");
@@ -1505,7 +1563,15 @@ mod tests {
         for knob in RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }
-        for knob in ["LEILA_RT"] {
+        for knob in [
+            "LEILA_RT",
+            "LEILA_GI_STEADY",
+            "LEILA_ANISO_16",
+            "LEILA_SHADOW_COVERAGE",
+            "LEILA_SUN_ALPHA_TEST",
+            "LEILA_SUN_ALPHA_FAR",
+            "LEILA_TUNED",
+        ] {
             assert!(affects_blobs(OsStr::new(knob)), "{knob} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&knob), "{knob} is listed as runtime-only");
         }
@@ -1523,6 +1589,7 @@ mod tests {
             "LEILA_SHADER_SAVE",
             "LEILA_PIECES_WHOLE_MB",
             "LEILA_PLANE_AREA",
+            "LEILA_FG_SMALL_PLANE",
             "LEILA_BYTEVIEW_PLAIN",
             "LEILA_PIPELINE_BACKGROUND_THREADS",
         ] {

@@ -26,7 +26,7 @@ export function Fixes({ view, report, locked, spot, onChange, onReset }: {
   useEffect(() => reveal(spotted.current), [spot]);
   const o = view.config.options;
   const gpu = report?.specs.gpu;
-  const wrongCard = (f: Fix) => !!f.vendor && gpu?.vendor !== f.vendor;
+  const wrongCard = (f: Fix) => (!!f.vendor && gpu?.vendor !== f.vendor) || (!!f.notVendor && gpu?.vendor === f.notVendor);
   const search = query.trim().toLowerCase();
   const groups = FIX_GROUPS.map(group => ({
     ...group,
@@ -82,7 +82,7 @@ export function Fixes({ view, report, locked, spot, onChange, onReset }: {
                         <p>{text}</p>
                         {cost && <p className="fix-note"><Info size={13} /> {cost}</p>}
                         {unavailable && <p className="fix-note">{gpu
-                          ? "Not available on this graphics card."
+                          ? f.notVendor ? "Not needed on this graphics card." : "Not available on this graphics card."
                           : report ? "Leila could not read your graphics card, so this switch cannot be used." : "Checking your graphics card…"}</p>}
                       </div>
                     </div>

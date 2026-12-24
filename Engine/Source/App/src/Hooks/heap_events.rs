@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
-use leila_game::hooks::{Function, HeapEvents, ViewItems};
+use leila_game::hooks::{FrameHeapGlobals, Function, HeapEvents, ViewItems};
 use leila_hle::heapfeed::{self, Event};
 
 static TABLE: OnceLock<(HeapEvents, usize)> = OnceLock::new();
@@ -125,10 +125,14 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
         return original(address, len);
     }
     if let Some((t, image)) = TABLE.get() {
-        if len > 0 {
-            heapfeed::written(address, len, Event::WriteBack);
-        }
         let f = &t.frame_heaps;
+        if len > 0 {
+            if heapfeed::frame_heaps_in_place() && unsafe { in_frame_heap(f, *image, address, len) } {
+                heapfeed::frame_heap_written(address, len);
+            } else {
+                heapfeed::written(address, len, Event::WriteBack);
+            }
+        }
         for (i, &heap) in f.written_back.iter().enumerate() {
             let base: usize = unsafe { global(image + f.base + size_of::<u64>() * heap) };
             if base != 0 && base == address {
@@ -137,6 +141,57 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
         }
     }
     original(address, len)
+}
+
+unsafe fn in_frame_heap(f: &FrameHeapGlobals, image: usize, address: usize, len: usize) -> bool {
+    f.written_back.iter().any(|&heap| {
+        let (base, size) = unsafe {
+            (
+                global::<usize>(image + f.base + size_of::<u64>() * heap),
+                global::<u32>(image + f.sizes + size_of::<u32>() * heap) as usize,
+            )
+        };
+        inside(base, size, address, len)
+    })
+}
+
+fn inside(base: usize, size: usize, address: usize, len: usize) -> bool {
+    base != 0 && address >= base && address.saturating_add(len) <= base + size
+}
+
+fn next_buffer(buffers: &[usize], current: usize) -> Option<usize> {
+    let live = buffers.iter().position(|&b| b == 0).unwrap_or(buffers.len());
+    let at = buffers[..live].iter().position(|&b| b == current)?;
+    Some(buffers[(at + 1) % live])
+}
+
+unsafe fn frame_buffers(f: &FrameHeapGlobals, image: usize) -> [(usize, usize, usize); 3] {
+    f.written_back.map(|heap| {
+        unsafe {
+            let base: usize = global(image + f.base + size_of::<u64>() * heap);
+            let size = global::<u32>(image + f.sizes + size_of::<u32>() * heap) as usize;
+            let count = (global::<u32>(image + f.counts + size_of::<u32>() * heap) as usize).min(f.buffer_slots);
+            let ring: Vec<usize> = (0..count)
+                .map(|slot| global(image + f.buffers + f.buffer_stride * heap + size_of::<u64>() * slot))
+                .collect();
+            (base, next_buffer(&ring, base).unwrap_or(0), size)
+        }
+    })
+}
+
+unsafe fn flip_when_read(f: &FrameHeapGlobals, image: usize, original: extern "system" fn() -> u64) -> u64 {
+    let before = unsafe { frame_buffers(f, image) };
+    for &(_, next, size) in before.iter().filter(|b| b.1 != 0) {
+        heapfeed::frame_heap_reused(next, next + size);
+    }
+    let result = original();
+    let after = unsafe { frame_buffers(f, image) };
+    for (&(_, next, _), &(base, _, size)) in before.iter().zip(&after) {
+        if base != 0 && base != next {
+            heapfeed::frame_heap_reused(base, base + size);
+        }
+    }
+    result
 }
 
 extern "system" fn flipping() -> u64 {
@@ -150,6 +205,9 @@ extern "system" fn flipping() -> u64 {
         let flips = FLIPS.fetch_add(1, Ordering::Relaxed) + 1;
         if flips % FLIPS_PER_LINE == 0 {
             print_seen();
+        }
+        if heapfeed::any_lent() {
+            return unsafe { flip_when_read(&t.frame_heaps, *image, original) };
         }
     }
     original()
@@ -332,7 +390,7 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
         });
         walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
             if memory != 0 && memory != held.kept && !freed.contains(&memory) {
-                heapfeed::written(memory, page, Event::TransientRetired);
+                heapfeed::page_written(memory, page, Event::TransientRetired);
             }
         });
     }
@@ -341,7 +399,7 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
         && let Some(mark) = MARKS.pool(t, image).and_then(|p| p.mark(memory))
         && mark.load(Ordering::Acquire) == cursor
     {
-        heapfeed::written(memory, cursor - memory, Event::TransientRetired);
+        heapfeed::page_written(memory, cursor - memory, Event::TransientRetired);
     }
 }
 
@@ -367,7 +425,7 @@ fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
         }
     };
     if top > memory {
-        heapfeed::written(memory, top - memory, Event::TransientRelease);
+        heapfeed::page_written(memory, top - memory, Event::TransientRelease);
     }
 }
 
@@ -423,7 +481,7 @@ unsafe fn kept(t: &HeapEvents, image: usize, cmdbuf: usize) -> Option<PageState>
         }
     };
     if top > state.cursor {
-        heapfeed::written(state.cursor, top - state.cursor, Event::TransientKick);
+        heapfeed::page_written(state.cursor, top - state.cursor, Event::TransientKick);
     }
     Some(state)
 }
@@ -482,7 +540,7 @@ extern "system" fn enqueueing_lists(batch: usize, b: usize, c: usize) -> u64 {
     }
     if let Some((t, image)) = TABLE.get() {
         let held = KEEPING.take().map_or_else(Held::default, |keeping| unsafe { kept_at_enqueue(t, *image, keeping) });
-        unsafe { enqueue_pages(t, *image, batch, held) };
+        heapfeed::batched(|| unsafe { enqueue_pages(t, *image, batch, held) });
     }
     original(batch, b, c)
 }
@@ -493,7 +551,7 @@ extern "system" fn enqueueing_batch(queue: usize, batch: usize, c: usize) -> u64
         return original(queue, batch, c);
     }
     if let Some((t, image)) = TABLE.get() {
-        unsafe { release_freed(t, *image, batch) };
+        heapfeed::batched(|| unsafe { release_freed(t, *image, batch) });
     }
     original(queue, batch, c)
 }
@@ -553,7 +611,7 @@ extern "system" fn kicking_async(cmdbuf: usize, token: usize, cctx: usize) -> u6
         let now = unsafe { page_state(t, cmdbuf) };
         let expected = trimmed(t, entry);
         if now.record == entry.record && now.cursor < expected {
-            heapfeed::written(now.cursor, entry.cursor - now.cursor, Event::TransientKick);
+            heapfeed::page_written(now.cursor, entry.cursor - now.cursor, Event::TransientKick);
             if let Some(mark) = MARKS.pool(t, *image).and_then(|p| p.mark(entry.memory)) {
                 mark.store(now.cursor, Ordering::Release);
             }
@@ -1177,7 +1235,22 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{push_card_range, CARD_RANGES};
+    use super::{inside, next_buffer, push_card_range, CARD_RANGES};
+
+    #[test]
+    fn the_buffer_after_the_last_is_the_first_and_unused_slots_are_none() {
+        assert_eq!([10, 20, 30].map(|b| next_buffer(&[10, 20, 30], b)), [Some(20), Some(30), Some(10)]);
+        assert_eq!([10, 20].map(|b| next_buffer(&[10, 20, 0], b)), [Some(20), Some(10)]);
+        assert_eq!(next_buffer(&[10, 0, 0], 10), Some(10));
+        assert_eq!([next_buffer(&[10, 20], 5), next_buffer(&[], 5), next_buffer(&[0], 0)], [None; 3]);
+    }
+
+    #[test]
+    fn a_range_is_a_frame_heaps_only_with_every_byte() {
+        assert!(inside(0x1000, 0x100, 0x1000, 0x100) && inside(0x1000, 0x100, 0x10ff, 1));
+        assert!(!inside(0x1000, 0x100, 0xfff, 2) && !inside(0x1000, 0x100, 0x10ff, 2));
+        assert!(!inside(0, 0x100, 0x10, 1) && !inside(0x1000, 0x100, usize::MAX, 2));
+    }
 
     const INPUTS: [(usize, usize); 5] = [
         (0x1000, 0x100),

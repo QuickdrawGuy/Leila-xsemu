@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::{Mutex, OnceLock};
 
 use leila_shader::emit::StaticSampler;
@@ -37,6 +38,32 @@ const TITLE: [Words; 27] = [
     [0x0, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
 ];
 
+const TITLE_ANISO_16: [Words; 4] = [
+    [0x55, 0x1, 0x1, 0x1, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000],
+    [0x55, 0x4, 0x4, 0x4, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000],
+    [0x55, 0x3, 0x3, 0x3, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000],
+    [0x55, 0x1, 0x1, 0x1, 0xbfc00000, 0x10, 0x1, 0x0, 0x0, 0x41400000],
+];
+
+pub(crate) fn asked(samplers: &[StaticSampler]) -> Cow<'_, [StaticSampler]> {
+    if crate::sampler::aniso_16() { raised(samplers) } else { Cow::Borrowed(samplers) }
+}
+
+fn raised(samplers: &[StaticSampler]) -> Cow<'_, [StaticSampler]> {
+    const PLAIN_ANISOTROPIC: u32 = 0x55;
+    fn raise(s: &StaticSampler) -> bool {
+        s.filter == PLAIN_ANISOTROPIC && s.max_anisotropy > 1
+    }
+    if !samplers.iter().any(raise) {
+        return Cow::Borrowed(samplers);
+    }
+    let mut samplers = samplers.to_vec();
+    for s in samplers.iter_mut().filter(|s| raise(s)) {
+        s.max_anisotropy = crate::sampler::MOST_ANISOTROPY;
+    }
+    Cow::Owned(samplers)
+}
+
 const GENERATION: u32 = 1;
 
 struct List {
@@ -56,6 +83,20 @@ impl List {
         (Self::primed(TITLE.len()), None)
     }
 
+    fn prime_aniso_16<E>(
+        &mut self,
+        mut make: impl FnMut(&Words) -> Result<(), E>,
+    ) -> Option<(&'static Words, E)> {
+        for w in &TITLE_ANISO_16 {
+            if let Err(e) = make(w) {
+                return Some((w, e));
+            }
+            self.samplers.push(*w);
+            self.placed += 1;
+        }
+        None
+    }
+
     fn primed(placed: usize) -> Self {
         Self {
             samplers: TITLE[..placed].to_vec(),
@@ -65,7 +106,7 @@ impl List {
 
     fn identity(&self) -> Vec<u8> {
         let mut identity = b"title places".to_vec();
-        if self.placed < TITLE.len() {
+        if self.placed != TITLE.len() {
             identity.extend((self.placed as u32).to_le_bytes());
         }
         identity
@@ -93,7 +134,11 @@ pub(crate) fn prime(device: &ID3D12Device) {
         return;
     }
     let mut roots = Vec::with_capacity(TITLE.len());
-    let (list, refused) = List::prime(|w| root_with(device, w).map(|root| roots.push(root)));
+    let mut make = |w: &Words| root_with(device, w).map(|root| roots.push(root));
+    let (mut list, mut refused) = List::prime(&mut make);
+    if refused.is_none() && crate::sampler::aniso_16() {
+        refused = list.prime_aniso_16(&mut make);
+    }
     match refused {
         Some((w, e)) => {
             tracing::warn!(error = %e, sampler = ?w, placed = list.placed, "static samplers: one was refused, the order ends before it this run; pipelines with it or a later one are compiled at every start")
@@ -334,6 +379,48 @@ mod tests {
              Windows NVIDIA, with no error (blocky shadows, dark skin); it needs a maintainer's \
              decision and a Cache FULL release"
         );
+    }
+
+    #[test]
+    fn the_16_sample_ones_follow_the_titles() {
+        let (mut list, refused) = List::prime(|_| Ok::<(), ()>(()));
+        assert!(refused.is_none());
+        assert_eq!(list.identity(), b"title places");
+        assert!(list.prime_aniso_16(|_| Ok::<(), ()>(())).is_none());
+        assert_eq!(list.placed, TITLE.len() + TITLE_ANISO_16.len());
+        assert_eq!(list.samplers, [&TITLE[..], &TITLE_ANISO_16[..]].concat());
+        assert_ne!(list.identity(), b"title places");
+
+        let own: Vec<StaticSampler> = TITLE.iter().map(sampler).collect();
+        let mut moved = Vec::new();
+        for (place, (now, own)) in raised(&own).iter().zip(&own).enumerate() {
+            let at = list.samplers.iter().position(|w| *w == words(now)).expect("placed");
+            assert!(at < list.placed);
+            if own.filter == 0x55 {
+                assert_eq!(*now, StaticSampler { max_anisotropy: 16, ..*own });
+                moved.push((place, at));
+            } else {
+                assert_eq!((now, at), (own, place));
+            }
+        }
+        assert_eq!(moved, [(10, 27), (14, 28), (16, 29), (17, 29), (18, 30)]);
+
+        for (filter, max_anisotropy) in [(0xd5, 4), (0x155, 4), (0x55, 1), (0x15, 1)] {
+            let one = [StaticSampler { filter, max_anisotropy, ..own[10] }];
+            assert!(matches!(raised(&one), Cow::Borrowed(s) if s == one));
+        }
+    }
+
+    #[test]
+    fn a_refused_16_sample_one_keeps_the_places_before_it() {
+        let mut list = List::primed(TITLE.len());
+        let mut asked = 0;
+        let refused = list.prime_aniso_16(|_| {
+            asked += 1;
+            if asked == 3 { Err("refused") } else { Ok(()) }
+        });
+        assert_eq!(refused, Some((&TITLE_ANISO_16[2], "refused")));
+        assert_eq!((asked, list.placed, list.samplers.len()), (3, TITLE.len() + 2, TITLE.len() + 2));
     }
 
     #[test]

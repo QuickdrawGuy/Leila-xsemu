@@ -529,7 +529,6 @@ pub fn facts(pc: &Pc) -> presets::Facts {
         memory_gb: pc.ram,
         video_memory_gb: (pc.vram > 0).then_some(pc.vram),
         rtx_series: series,
-        x3d: pc.cpu == "x3d",
         slow_processor: slow_cpu(pc),
     }
 }
@@ -548,7 +547,7 @@ pub fn facts_of(specs: &Specs) -> presets::Facts {
 
 fn lighter(id: &str) -> &'static str {
     match id {
-        "console-sharp" => "console",
+        presets::START => "performance",
         "console" => "low-memory",
         _ => "very-low-memory",
     }
@@ -558,8 +557,9 @@ fn sharper(id: &str, pc: &Pc) -> &'static str {
     match id {
         "very-low-memory" if !shares_memory(pc) => "low-memory",
         "very-low-memory" => "very-low-memory",
-        "console" if pc.vram >= 12 && pc.ram >= 32 => "console-sharp",
-        "console-sharp" => "console-sharp",
+        "console" if pc.vram >= presets::FULL_TEXTURES_GB => presets::START,
+        presets::START if pc.vram >= presets::ROOMY_GB && pc.ram >= 32 => "console-sharp",
+        presets::START => "sharp",
         _ => "console",
     }
 }
@@ -620,7 +620,8 @@ pub fn plan(pc: &Pc, mut o: Options, mut saved: presets::Saved) -> Result<Plan, 
     }
     o.validate()?;
 
-    let mut advice: Vec<&str> = Vec::new();
+    let warning = presets::too_small(preset, &facts(pc));
+    let mut advice: Vec<&str> = warning.iter().map(String::as_str).collect();
     if !pc.avx2 {
         advice.push("This processor is too old to start the game.");
     }

@@ -329,7 +329,7 @@ fn added_gtx16_rows_are_recognised_without_changing_tiers() {
     ] {
         let pc = detect(&gpu_pc(name, "NVIDIA", 4096, 0, "Intel Core i5-9400F", 6, 16300));
         assert_eq!((pc.gpu.as_str(), pc.vram, pc.laptop), (expected, 4, laptop), "{name}");
-        assert_eq!(planned(&pc).tier, "Low", "{name}");
+        assert_eq!(planned(&pc).tier, "4 GB Cards", "{name}");
     }
     let identified = detect(&gpu_pc("NVIDIA GeForce GTX 1660 SUPER", "NVIDIA", 6144, 8644,
         "Intel Core i5-9400F", 6, 16300));
@@ -457,7 +457,7 @@ fn older_six_core_cpus_are_detected_by_cores_features_and_ram() {
         "AMD Radeon(TM) Graphics", "AMD", 512, 16306));
     assert_eq!((igpu.gpu.as_str(), igpu.integrated), ("Other", true));
     let p = planned(&igpu);
-    assert_eq!((p.tier, p.options.resolution.as_str(), p.options.frame_gen.as_str()), ("Low", "720", "off"));
+    assert_eq!((p.tier, p.options.resolution.as_str(), p.options.frame_gen.as_str()), ("4 GB Cards", "720", "off"));
     assert!(!detect(&cpu_specs("AMD Ryzen 5 3600", 6, 12, true, false,
         "AMD Radeon RX 580", "AMD", 8192, 16306)).integrated);
     let old: Pc = serde_json::from_str(
@@ -489,7 +489,7 @@ fn card(gpu: &str, vram: u32, cpu: &str, ram: u32) -> Pc {
 #[test]
 fn an_8_gb_card_gets_the_measured_console_setup() {
     let p = planned(&card("RTX 4060", 8, "modern", 16));
-    assert_eq!(p.tier, "High (Series S)");
+    assert_eq!(p.tier, "Quality Light");
     assert_eq!(serde_json::to_value(&p.options).unwrap(), serde_json::to_value(Options::default()).unwrap());
 }
 
@@ -505,13 +505,34 @@ fn every_card_gets_the_recommended_preset_and_every_focus_is_valid() {
                 for focus in [Focus::Performance, Focus::Quality] {
                     pc.focus = focus;
                     let p = planned(&pc);
-                    if g.vram < 12 || m.gb < 32 {
+                    if g.vram < presets::ROOMY_GB || m.gb < 32 {
                         assert_eq!(p.options.console, "series-s", "{} {}", g.name, g.vram);
                     }
                 }
             }
         }
     }
+}
+
+#[test]
+fn faster_and_sharper_go_one_step_from_quality() {
+    for (gpu, vram, ram, faster, sharper) in [("RTX 3060", 12, 32, "Performance", "Ultra (Series X)"), ("RTX 3060", 12, 16, "Performance", "Extra Sharp"), ("RTX 3080", 10, 32, "Performance", "Ultra (Series X)")] {
+        let mut pc = card(gpu, vram, "modern", ram);
+        assert_eq!(planned(&pc).tier, "Quality");
+        pc.focus = Focus::Performance;
+        assert_eq!(planned(&pc).tier, faster);
+        pc.focus = Focus::Quality;
+        assert_eq!(planned(&pc).tier, sharper);
+    }
+}
+
+#[test]
+fn a_better_picture_on_8_gb_is_quality() {
+    let mut pc = card("RTX 4060", 8, "modern", 16);
+    pc.focus = Focus::Quality;
+    let p = planned(&pc);
+    assert_eq!(p.tier, "Quality");
+    assert!(!p.advice.iter().any(|a| a.contains("video memory")));
 }
 
 #[test]

@@ -24,6 +24,20 @@ struct Fixes {
     sanitize: bool,
     aniso_point_mip: bool,
     aniso_point_plain: bool,
+    aniso_16: bool,
+}
+
+pub(crate) const MOST_ANISOTROPY: u32 = 16;
+
+pub(crate) fn aniso_16() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leila_core::switch::on("LEILA_ANISO_16");
+        if on {
+            tracing::info!("samplers: anisotropic filters take up to {MOST_ANISOTROPY} samples (LEILA_ANISO_16)");
+        }
+        on
+    })
 }
 
 fn secondary_bias_enabled() -> bool {
@@ -62,6 +76,11 @@ impl Fields {
     fn point_in_name_only(&self) -> bool {
         const ANISO_POINT: u32 = 2;
         self.anisotropy <= 1 && [self.mag, self.min].contains(&ANISO_POINT)
+    }
+
+    fn takes_more_samples(&self, reduction: u32) -> bool {
+        const ANISO_LINEAR: u32 = 3;
+        reduction == 0 && self.min == ANISO_LINEAR && self.anisotropy > 1
     }
 
     fn host(&self, fixes: Fixes) -> D3D12_SAMPLER_DESC {
@@ -129,8 +148,10 @@ impl Fields {
             AddressV: address(1),
             AddressW: address(2),
             MipLODBias: mip_lod_bias,
-            MaxAnisotropy: if aniso {
-                self.anisotropy.clamp(1, 16)
+            MaxAnisotropy: if fixes.aniso_16 && self.takes_more_samples(reduction) {
+                MOST_ANISOTROPY
+            } else if aniso {
+                self.anisotropy.clamp(1, MOST_ANISOTROPY)
             } else {
                 1
             },
@@ -226,8 +247,21 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
         sanitize: sanitize_enabled(),
         aniso_point_mip,
         aniso_point_plain: aniso_point_plain_enabled(),
+        aniso_16: aniso_16(),
     };
     console_with(words, fixes)
+}
+
+pub(crate) fn plain(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    if aniso_16() { raised(desc) } else { desc }
+}
+
+fn raised(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    if matches!(desc.Filter.0, 0x54 | 0x55) && desc.MaxAnisotropy > 1 {
+        D3D12_SAMPLER_DESC { MaxAnisotropy: MOST_ANISOTROPY, ..desc }
+    } else {
+        desc
+    }
 }
 
 fn console_with(words: &[u32; 27], fixes: Fixes) -> D3D12_SAMPLER_DESC {
@@ -439,6 +473,44 @@ mod tests {
             assert_eq!(console_with(&w, plain).Filter.0, 0x80 | filter);
             w[5] = 1;
             assert_eq!(console_with(&w, plain).Filter.0, 0x100 | filter);
+        }
+    }
+
+    #[test]
+    fn sixteen_samples_only_for_plain_anisotropic_filters() {
+        let sixteen = Fixes { aniso_16: true, ..Fixes::default() };
+        for (mag, min, most, compare, mode, count) in [
+            (3, 3, 2, 0, 0, 16),
+            (3, 3, 4, 0, 0, 16),
+            (3, 3, 8, 1, 0, 16),
+            (1, 3, 8, 8, 0, 16),
+            (3, 3, 16, 0, 0, 16),
+            (3, 3, 1, 0, 0, 1),
+            (2, 2, 4, 0, 0, 4),
+            (3, 3, 4, 4, 0, 4),
+            (3, 3, 4, 0, 1, 4),
+            (3, 3, 4, 0, 2, 4),
+            (1, 1, 8, 0, 0, 1),
+            (0, 0, 8, 0, 0, 1),
+        ] {
+            let mut w = [0u32; 27];
+            (w[1], w[2], w[3], w[5], w[13], w[16]) = (mag, min, 2, mode, most, compare);
+            let (title, raised) = (console_with(&w, Fixes::default()), console_with(&w, sixteen));
+            assert_eq!(raised.MaxAnisotropy, count, "{mag} {min} {most} {compare} {mode}");
+            assert_eq!(raised.Filter, title.Filter);
+            assert_eq!(raised.ComparisonFunc, title.ComparisonFunc);
+            assert_eq!((raised.MipLODBias, raised.MinLOD, raised.MaxLOD), (title.MipLODBias, title.MinLOD, title.MaxLOD));
+        }
+    }
+
+    #[test]
+    fn plain_descriptions_are_raised_the_same_way() {
+        use super::{D3D12_FILTER, D3D12_SAMPLER_DESC, raised};
+        for (filter, most, count) in
+            [(0x55, 4, 16), (0x54, 8, 16), (0x55, 1, 1), (0xd5, 4, 4), (0x155, 4, 4), (0x1d5, 4, 4), (0x15, 4, 4)]
+        {
+            let own = D3D12_SAMPLER_DESC { Filter: D3D12_FILTER(filter), MaxAnisotropy: most, ..Default::default() };
+            assert_eq!(raised(own), D3D12_SAMPLER_DESC { MaxAnisotropy: count, ..own }, "{filter:#x} {most}");
         }
     }
 

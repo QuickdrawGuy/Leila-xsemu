@@ -123,6 +123,99 @@ fn area_filter() -> bool {
     *ON.get_or_init(|| leila_core::switch::on("LEILA_PLANE_AREA"))
 }
 
+const SMALL: &str = r#"
+Texture2D<float4> plane : register(t0);
+SamplerState stretch : register(s0);
+cbuffer Params : register(b0) {
+    float2 ratio;
+    uint halved;
+    uint unused;
+};
+float4 corner(uint i : SV_VertexID) : SV_Position {
+    float2 uv = float2(float(i & 1), float(i >> 1)) * 2.0;
+    return float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+}
+float4 smaller(float4 pixel : SV_Position) : SV_Target {
+    uint w, h;
+    plane.GetDimensions(w, h);
+    [branch] if (halved != 0u) {
+        return plane.SampleLevel(stretch, pixel.xy * ratio / float2(w, h), 0.0);
+    }
+    float2 lo = floor(pixel.xy) * ratio;
+    float2 hi = lo + ratio;
+    int2 first = int2(floor(lo));
+    int2 last = min(int2(ceil(hi)) - 1, min(first + 7, int2(w, h) - 1));
+    float4 sum = 0.0;
+    float total = 0.0;
+    [loop] for (int y = first.y; y <= last.y; ++y) {
+        float wy = max(min(hi.y, y + 1.0) - max(lo.y, float(y)), 0.0);
+        [loop] for (int x = first.x; x <= last.x; ++x) {
+            float wx = max(min(hi.x, x + 1.0) - max(lo.x, float(x)), 0.0);
+            sum += wx * wy * plane.Load(int3(x, y, 0));
+            total += wx * wy;
+        }
+    }
+    return sum / max(total, 1e-6);
+}
+"#;
+
+const SMALL_MOST: u32 = 7;
+
+pub(crate) fn small_planes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leila_core::switch::on("LEILA_FG_SMALL_PLANE"))
+}
+
+pub(crate) fn small_plane(
+    device: &ID3D12Device,
+    plane: &D3D12_RESOURCE_DESC,
+    viewed: DXGI_FORMAT,
+    out: [u32; 2],
+) -> Result<[u32; 2], &'static str> {
+    if !small_planes() {
+        return Err("LEILA_FG_SMALL_PLANE is off");
+    }
+    small_plane_for(plane, out, crate::hdr::hdr_active(), aspect_viewport(out).is_some())?;
+    match small_pass(device).and_then(|small| small.pass.pipeline(device, viewed, false)) {
+        Some(_) => Ok(out),
+        None => Err("there is no pipeline to make it smaller with"),
+    }
+}
+
+fn small_plane_for(plane: &D3D12_RESOURCE_DESC, out: [u32; 2], hdr: bool, bars: bool) -> Result<(), &'static str> {
+    let (width, height) = (plane.Width, u64::from(plane.Height));
+    let [w, h] = out.map(u64::from);
+    if w == 0 || h == 0 || width <= w || height <= h {
+        return Err("it is not larger than the output");
+    }
+    if width * h != height * w {
+        return Err("its shape is not the output's");
+    }
+    if width > w * u64::from(SMALL_MOST) {
+        return Err("it is too large for the filter");
+    }
+    if hdr {
+        return Err("the output is HDR");
+    }
+    if bars {
+        return Err("the window shows the output with bars");
+    }
+    if matches!(
+        plane.Format,
+        DXGI_FORMAT_R10G10B10A2_TYPELESS | DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R10G10B10A2_UINT
+    ) {
+        return Err("its format has too little alpha");
+    }
+    if plane.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || plane.DepthOrArraySize != 1
+        || plane.SampleDesc.Count != 1
+        || plane.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 != 0
+    {
+        return Err("a shader cannot read it");
+    }
+    Ok(())
+}
+
 const WARP: &str = r#"
 Texture2D<float4> clean_scene : register(t1);
 cbuffer Rotation : register(b1) {
@@ -183,6 +276,7 @@ const VIEWS: u32 = 64;
 
 struct Pass {
     warp: bool,
+    small: bool,
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -205,6 +299,39 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
         }
     })
     .as_ref()
+}
+
+struct SmallPass {
+    pass: Pass,
+    target: Mutex<ID3D12DescriptorHeap>,
+}
+
+unsafe impl Send for SmallPass {}
+unsafe impl Sync for SmallPass {}
+
+fn small_pass(device: &ID3D12Device) -> Option<&'static SmallPass> {
+    static PASS: OnceLock<Option<SmallPass>> = OnceLock::new();
+    PASS.get_or_init(|| {
+        SmallPass::new(device)
+            .inspect_err(|e| tracing::warn!(error = %e, "present planes: nothing to make a plane smaller with, it is copied whole"))
+            .ok()
+    })
+    .as_ref()
+}
+
+impl SmallPass {
+    fn new(device: &ID3D12Device) -> windows::core::Result<SmallPass> {
+        let mut pass = Pass::new(device, false)?;
+        pass.small = true;
+        let target: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 1,
+                ..Default::default()
+            })
+        }?;
+        Ok(SmallPass { pass, target: Mutex::new(target) })
+    }
 }
 
 impl Pass {
@@ -278,6 +405,7 @@ impl Pass {
             })?;
             Ok(Pass {
                 warp,
+                small: false,
                 cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: device.GetDescriptorHandleIncrementSize(kind),
@@ -307,8 +435,10 @@ impl Pass {
 
     fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
-        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let ps = if self.warp {
+        let vs = crate::host::compile(if self.small { SMALL } else { SOURCE }, s!("corner"), s!("vs_5_1"))?;
+        let ps = if self.small {
+            crate::host::compile(SMALL, s!("smaller"), s!("ps_5_1"))?
+        } else if self.warp {
             crate::host::compile(&[SOURCE, WARP].concat(), s!("warped"), s!("ps_5_1"))?
         } else if area_filter() {
             crate::host::compile(&[SOURCE, AREA_FILTER].concat(), s!("texel_area"), s!("ps_5_1"))?
@@ -607,6 +737,62 @@ pub(crate) fn record(
     true
 }
 
+pub(crate) fn record_small(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    ours: &ID3D12Resource,
+    out: [u32; 2],
+) {
+    let Some(small) = small_pass(device) else { return };
+    let pass = &small.pass;
+    let Some(pipeline) = pass.pipeline(device, viewed, false) else { return };
+    let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: viewed,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+        },
+    };
+    let offset = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS * pass.step;
+    let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + offset as usize };
+    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(offset) };
+    let targets = small.target.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        let from = plane.GetDesc();
+        let constants = small_constants([from.Width, u64::from(from.Height)], out);
+        let target = targets.GetCPUDescriptorHandleForHeapStart();
+        device.CreateShaderResourceView(plane, Some(&view), cpu);
+        crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
+        device.CreateRenderTargetView(ours, None, target);
+        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        list.SetGraphicsRootSignature(&pass.root);
+        list.SetPipelineState(&pipeline);
+        list.SetGraphicsRootDescriptorTable(0, gpu);
+        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
+        list.OMSetRenderTargets(1, Some(&target), false, None);
+        list.RSSetViewports(&[D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: out[0] as f32,
+            Height: out[1] as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }]);
+        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: out[0] as i32, bottom: out[1] as i32 }]);
+        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+        list.DrawInstanced(3, 1, 0, 0);
+    }
+}
+
+fn small_constants(plane: [u64; 2], out: [u32; 2]) -> [u32; 4] {
+    let ratio = |i: usize| (plane[i] as f32 / out[i] as f32).to_bits();
+    let halved = plane == out.map(|side| u64::from(side) * 2);
+    [ratio(0), ratio(1), u32::from(halved), 0]
+}
+
 fn plane_flags(hdr: bool, blend: bool, has_hudless: bool, fixes: bool) -> u32 {
     let base = if hdr && blend {
         2
@@ -638,6 +824,99 @@ mod tests {
         assert!(AREA_FILTER.contains("[branch] if (foot.x <= 1.01 && foot.y <= 1.01)"));
         crate::host::compile(&source, windows::core::s!("texel_area"), windows::core::s!("ps_5_1"))
             .expect("area filter pixel shader compiles");
+    }
+
+    fn interface_plane(width: u64, height: u32) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_a_larger_plane_of_the_outputs_shape_is_made_smaller() {
+        let plane = interface_plane(3840, 2160);
+        for out in [[1920, 1080], [2560, 1440], [1600, 900], [1280, 720]] {
+            assert_eq!(small_plane_for(&plane, out, false, false), Ok(()), "{out:?}");
+        }
+        for out in [[3840, 2160], [5120, 2880], [3440, 1440], [1920, 1200], [1366, 768], [0, 0], [480, 270]] {
+            assert!(small_plane_for(&plane, out, false, false).is_err(), "{out:?}");
+        }
+        assert_eq!(small_plane_for(&interface_plane(5160, 2160), [3440, 1440], false, false), Ok(()));
+        assert!(small_plane_for(&plane, [1920, 1080], true, false).is_err());
+        assert!(small_plane_for(&plane, [1920, 1080], false, true).is_err());
+    }
+
+    #[test]
+    fn a_plane_no_shader_can_read_is_copied_whole() {
+        let mut plane = interface_plane(3840, 2160);
+        plane.Flags = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+        assert!(small_plane_for(&plane, [1920, 1080], false, false).is_err());
+        plane = interface_plane(3840, 2160);
+        plane.SampleDesc.Count = 4;
+        assert!(small_plane_for(&plane, [1920, 1080], false, false).is_err());
+    }
+
+    #[test]
+    fn a_plane_with_two_bits_of_alpha_is_copied_whole() {
+        let mut plane = interface_plane(3840, 2160);
+        for format in [DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM] {
+            plane.Format = format;
+            assert!(small_plane_for(&plane, [1920, 1080], false, false).is_err());
+        }
+        plane.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        assert_eq!(small_plane_for(&plane, [1920, 1080], false, false), Ok(()));
+    }
+
+    #[test]
+    fn a_small_plane_is_drawn_over_the_whole_output() {
+        assert_eq!(interface_u_scale([1920, 1080], [1920, 1080]), 0.0);
+        assert_eq!(interface_u_scale([2560, 1440], [2560, 1440]), 0.0);
+        assert_eq!(interface_u_scale([3440, 1440], [3440, 1440]), 0.0);
+    }
+
+    #[test]
+    fn the_single_sample_is_only_for_exact_halves() {
+        assert_eq!(small_constants([3840, 2160], [1920, 1080]), [2.0f32.to_bits(), 2.0f32.to_bits(), 1, 0]);
+        assert_eq!(small_constants([3840, 2160], [2560, 1440]), [1.5f32.to_bits(), 1.5f32.to_bits(), 0, 0]);
+        assert_eq!(small_constants([3840, 2160], [1280, 720])[2], 0);
+    }
+
+    #[test]
+    fn the_small_plane_shaders_and_pipelines_work_on_the_software_adapter() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        use windows::core::s;
+
+        crate::host::compile(SMALL, s!("corner"), s!("vs_5_1")).expect("small plane vertex shader");
+        crate::host::compile(SMALL, s!("smaller"), s!("ps_5_1")).expect("small plane pixel shader");
+        let device = unsafe {
+            (|| -> windows::core::Result<ID3D12Device> {
+                let adapter: IDXGIAdapter = CreateDXGIFactory1::<IDXGIFactory4>()?.EnumWarpAdapter()?;
+                let mut device = None;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)?;
+                Ok(device.unwrap())
+            })()
+        };
+        let Ok(device) = device else {
+            eprintln!("software adapter unavailable, shader compilation only");
+            return;
+        };
+        let small = SmallPass::new(&device).expect("small plane pass");
+        for format in [
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+        ] {
+            small.pass.make(&device, format, false).expect("small plane pipeline");
+        }
     }
 
     #[test]

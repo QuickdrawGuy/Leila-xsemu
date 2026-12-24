@@ -1,5 +1,5 @@
 use super::aurora::{Line, View};
-use super::{MUSIC, PLAYER, WORLD};
+use super::{FPS, HEAL, INFO, MONEY, MUSIC, PLAYER, ROWS, STARS, TELEPORT, VEHICLES, WEAPONS, WORLD};
 use crate::overlay::card::{dock_background, mix, shape, straight};
 use crate::overlay::painted::canvas::{Align, Canvas, Face};
 
@@ -9,8 +9,11 @@ const MUTED: Color = [205, 181, 210];
 const PINK: Color = [244, 169, 210];
 const CORAL: Color = [255, 158, 122];
 const INK: Color = [34, 16, 42];
-const PAGES: [(&str, char); 5] = [
+const PAGES: [(&str, char); 8] = [
     ("Player", '\u{e77b}'),
+    ("Teleport", '\u{e707}'),
+    ("Vehicles", '\u{e804}'),
+    ("Weapons", '\u{e81d}'),
     ("World", '\u{e774}'),
     ("Info", '\u{e946}'),
     ("Music", '\u{e8d6}'),
@@ -109,7 +112,7 @@ fn locate(page: usize, x: f32, y: f32) -> Option<Hit> {
     }
     if (172.0..285.0).contains(&y) {
         return TABS
-            .get(((x - 20.0) / 120.0) as usize)
+            .get(((x - 20.0) / TAB) as usize)
             .copied()
             .map(Hit::Page);
     }
@@ -143,17 +146,11 @@ fn locate(page: usize, x: f32, y: f32) -> Option<Hit> {
 
 const WIDTH: f32 = 640.0;
 const FIRST: f32 = 294.0;
-const TABS: [usize; 5] = [PLAYER, WORLD, 3, MUSIC, 4];
+const TAB: f32 = 75.0;
+const TABS: [usize; 8] = [PLAYER, TELEPORT, VEHICLES, WEAPONS, WORLD, INFO, MUSIC, FPS];
 
 fn layout(page: usize) -> (usize, f32) {
-    match page {
-        WORLD => (9, 59.0),
-        MUSIC => (8, 65.0),
-        3 => (5, 80.0),
-        4 => (2, 90.0),
-        0 => (5, 75.0),
-        _ => (4, 90.0),
-    }
+    if page == FPS { (2, 90.0) } else { (ROWS, 65.0) }
 }
 
 fn geometry(page: usize, w: u32, h: u32) -> (u32, u32, f32) {
@@ -172,25 +169,13 @@ fn glyph(c: &mut Canvas, x: f32, y: f32, ch: char, size: f32, color: Color) {
     c.face = Face::Segoe;
 }
 
-fn symbol(page: usize, i: usize) -> char {
-    match page {
-        PLAYER => ['\u{e77b}', '\u{e735}', '\u{e75c}', '\u{ea18}'][i],
-        WORLD if i < 6 => '\u{e823}',
-        WORLD => '\u{e9ca}',
-        MUSIC if i == 0 => '\u{e721}',
-        MUSIC => '\u{e8d6}',
-        3 => ['\u{e707}', '\u{e823}', '\u{e774}', '\u{e735}', '\u{e9d9}'][i],
-        0 => PAGES[i].1,
-        _ => '\u{e9d9}',
-    }
-}
-
 fn row(c: &mut Canvas, v: &View, i: usize, step: f32) {
     let Line::Item {
         text: name,
         detail,
         state,
         picked,
+        icon,
     } = &v.lines[i];
     let y = FIRST + (i as f32 + 0.5) * step;
     let ink = if *picked { INK } else { TEXT };
@@ -213,31 +198,29 @@ fn row(c: &mut Canvas, v: &View, i: usize, step: f32) {
             false,
         );
     }
-    if v.page == PLAYER && i == 0 {
+    if *icon == HEAL {
         panel(c, [47.0, y - 3.0, 26.0, 6.0], 2.0, [ink; 2], 1.0, false);
         panel(c, [57.0, y - 13.0, 6.0, 26.0], 2.0, [ink; 2], 1.0, false);
     } else {
-        glyph(c, 60.0, y, symbol(v.page, i), 24.0, ink);
+        glyph(c, 60.0, y, *icon, 24.0, ink);
     }
     let value = detail.replace('\u{3}', "‹").replace('\u{4}', "›");
-    let wanted = v.page == PLAYER && i == 1;
+    let wanted = value.starts_with(STARS);
     let reserved = if wanted {
         248.0
     } else if state.is_some() {
         85.0
     } else if value.is_empty() {
         48.0
-    } else if v.page == 3 {
+    } else if v.page == INFO {
         300.0
     } else {
         201.0
     };
     let size = if v.page == MUSIC {
         19.0
-    } else if v.page == WORLD {
-        22.0
     } else {
-        25.0
+        23.0
     };
     text(c, [93.0, y, 510.0 - reserved], size, ink, Align::Left, name);
     if let Some(on) = state {
@@ -259,7 +242,7 @@ fn row(c: &mut Canvas, v: &View, i: usize, step: f32) {
         );
     } else if wanted {
         let stars = value
-            .trim_matches(['‹', '›', ' '])
+            .trim_start_matches(STARS)
             .parse::<usize>()
             .unwrap_or(0);
         for n in 0..5 {
@@ -275,7 +258,7 @@ fn row(c: &mut Canvas, v: &View, i: usize, step: f32) {
         for (x, s) in [(375.0, "‹"), (589.0, "›")] {
             text(c, [x, y, 30.0], 32.0, ink, Align::Middle, s);
         }
-    } else if value.is_empty() && v.page != MUSIC && v.page != 3 {
+    } else if value.is_empty() && v.page != MUSIC && v.page != INFO {
         text(c, [595.0, y, 45.0], 26.0, ink, Align::Right, "↵");
     } else {
         text(
@@ -289,27 +272,8 @@ fn row(c: &mut Canvas, v: &View, i: usize, step: f32) {
     }
 }
 
-fn guidance(v: &View, i: usize) -> &str {
-    if !v.note.is_empty() {
-        return &v.note;
-    }
-    match (v.page, i) {
-        (PLAYER, 0) => "Restore health and armour together.",
-        (PLAYER, 1) => "Use ← → to change your wanted level.",
-        (PLAYER, 2) => "Remove all wanted stars.",
-        (PLAYER, _) => "Prevent new wanted stars until switched off.",
-        (WORLD, 0) => "Use ← → to adjust the hour.",
-        (WORLD, 1..=4) => "Select a preset to set the time.",
-        (WORLD, 5) => "Hold the clock at the current time.",
-        (WORLD, 6) => "Use ← → to change the weather.",
-        (WORLD, 7) => "Keep the current weather.",
-        (WORLD, _) => "Resume natural weather changes.",
-        (3, _) => "Live player and world information",
-        (4, 0) => "Enable the counter to choose a layout.",
-        (4, _) => "Use ← → to switch between Normal and Detailed.",
-        (MUSIC, _) => &v.subtitle,
-        _ => "Choose a page.",
-    }
+fn guidance(v: &View) -> &str {
+    if v.note.is_empty() { &v.subtitle } else { &v.note }
 }
 
 pub(super) fn picture(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
@@ -331,7 +295,7 @@ pub(super) fn picture(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]
     let current = if v.page == 0 {
         picked
     } else {
-        TABS.iter().position(|&p| p == v.page).unwrap_or(0)
+        TABS.iter().position(|&p| p == if v.page == MONEY { PLAYER } else { v.page }).unwrap_or(0)
     };
     let mut c = dock_background(width, height, k, current as u8, |c| {
         c.k = k;
@@ -350,14 +314,14 @@ pub(super) fn picture(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]
             panel(c, [26.0, y, 588.0, 1.0], 0.5, [PINK, CORAL], 0.35, false);
         }
         for (j, (name, ch)) in PAGES.iter().enumerate() {
-            let x = 80.0 + j as f32 * 120.0;
+            let x = 20.0 + (j as f32 + 0.5) * TAB;
             let col = if j == current { TEXT } else { MUTED };
             glyph(c, x, 211.0, *ch, 28.0, col);
-            text(c, [x, 252.0, 115.0], 21.0, col, Align::Middle, name);
+            text(c, [x, 252.0, TAB], 17.0, col, Align::Middle, name);
             if j == current {
                 panel(
                     c,
-                    [x - 49.0, 275.0, 98.0, 5.0],
+                    [x - 32.0, 275.0, 64.0, 5.0],
                     2.5,
                     [PINK, CORAL],
                     1.0,
@@ -371,6 +335,12 @@ pub(super) fn picture(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]
     c.halo = false;
     for i in 0..count.min(v.lines.len()) {
         row(&mut c, v, i, step);
+    }
+    if let Some((top, total)) = v.scroll {
+        let long = count as f32 * step - 12.0;
+        let part = |n: usize| n as f32 / total.max(1) as f32 * long;
+        panel(&mut c, [628.0, FIRST + 6.0, 4.0, long], 2.0, [PINK, CORAL], 0.18, false);
+        panel(&mut c, [628.0, FIRST + 6.0 + part(top), 4.0, part(count).min(long)], 2.0, [PINK, CORAL], 0.9, false);
     }
     if let Some((elapsed, total)) = v.playback.filter(|(_, t)| *t > 0) {
         panel(
@@ -393,11 +363,11 @@ pub(super) fn picture(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]
         18.0,
         MUTED,
         Align::Middle,
-        guidance(v, picked),
+        guidance(v),
     );
     let music = v.page == MUSIC;
-    let naming = music && v.keys.iter().any(|(_, s)| s == "Keep");
-    let back = music && v.keys.iter().any(|(k, s)| k == "Esc" && s != "Close");
+    let naming = v.keys.iter().any(|(_, s)| s == "Keep");
+    let back = v.keys.iter().any(|(k, s)| k == "Esc" && s != "Close");
     let actions = if naming {
         [("Enter", "Save"), ("Bksp", "Erase"), ("Esc", "Cancel")]
     } else if v.cap == "Pad" {
@@ -413,7 +383,7 @@ pub(super) fn picture(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]
             ("Esc", if back { "Back" } else { "Close" }),
         ]
     } else {
-        [("Q  E", "Pages"), ("↑ ↓", "Move"), ("Esc", "Close")]
+        [("Q  E", "Pages"), ("↑ ↓", "Move"), ("Esc", if back { "Back" } else { "Close" })]
     };
     for (j, (key, label)) in actions.into_iter().enumerate() {
         let x = 40.0 + j as f32 * 199.0;
@@ -444,7 +414,7 @@ mod tests {
     fn navigation_matches_drawn_rows() {
         for (index, page) in TABS.into_iter().enumerate() {
             assert!(
-                matches!(locate(page,80.0+120.0*index as f32,220.0),Some(Hit::Page(p)) if p==page)
+                matches!(locate(page,20.0+TAB*(index as f32+0.5),220.0),Some(Hit::Page(p)) if p==page)
             );
             let (n, step) = layout(page);
             for i in 0..n {
@@ -458,8 +428,18 @@ mod tests {
     #[test]
     fn every_dock_fits_and_keeps_transparent_corners() {
         let mut menu = super::super::Leila::new();
-        for page in 0..=5 {
-            menu.page = page;
+        for page in 0..super::super::PAGES.len() + 2 {
+            menu.page = page.min(super::super::PAGES.len() - 1);
+            menu.settle();
+            if page >= super::super::PAGES.len() {
+                menu.page = VEHICLES;
+                menu.open_list(super::super::browse::What::Kinds);
+                if page > super::super::PAGES.len() {
+                    menu.press(super::super::VK_RETURN, true);
+                    menu.press(super::super::VK_ESCAPE, true);
+                    menu.open_list(super::super::browse::What::Guns(4));
+                }
+            }
             let view = if page == MUSIC {
                 View {
                     page,

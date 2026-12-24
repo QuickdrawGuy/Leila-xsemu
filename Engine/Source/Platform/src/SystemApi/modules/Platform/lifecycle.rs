@@ -264,6 +264,8 @@ fn hook(hwnd: HWND) {
                 .insert(hwnd as usize, replaced);
         }
     }
+    #[cfg(windows)]
+    leila_gpu::title_window_made(hwnd.cast());
     super::theme::apply(hwnd);
     detach_ime(hwnd);
 }

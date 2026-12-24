@@ -67,6 +67,8 @@ export type Graphics = {
   treeTessellation: boolean;
   damageModels: boolean;
   gamma: number;
+  levels?: Record<string, string>;
+  extras?: string[];
 };
 
 export type Options = {
@@ -155,7 +157,7 @@ export type Picker = {
 };
 export type Plan = { tier: string; options: Options; advice: string[] };
 
-export type Mode = { up: "off" | "fsr" | "dlss"; kind: string; times: number | null; pending: boolean };
+export type Mode = { up: "off" | "fsr" | "dlss" | "xess"; kind: string; times: number | null; pending: boolean };
 export type Fix = {
   switch: string;
   title: string;
@@ -164,6 +166,7 @@ export type Fix = {
   cards: string;
   note: string | null;
   vendor: string | null;
+  notVendor: string | null;
   experimental: boolean;
   manualOnly: boolean;
   default: boolean;
@@ -196,13 +199,12 @@ export type View = {
 };
 
 export type PresetLine = { label: string; value: string; lower: boolean };
-export type PresetInfo = { id: string; name: string; description: string; givesUp: string; forWhom: string; lines: PresetLine[] };
-export type PresetStatus = { current: string; chosen: string; recommended: string; reason: string; canUndo: boolean; movedTo: string | null };
+export type PresetInfo = { id: string; name: string; group: string; description: string; givesUp: string; forWhom: string; lines: PresetLine[]; levels: Record<string, string> };
+export type PresetStatus = { current: string; chosen: string; recommended: string; reason: string; canUndo: boolean; tooSmall: Record<string, string> };
 
 export type InstallCheck = { dir: string; official: boolean; hasData: boolean; cloud: boolean; hasSaves: boolean };
 export type Bring = "move" | "copy" | "add" | "use";
 export type Moved = { left: string[]; spare: string | null };
-
 
 export type Gpu = { name: string; vramMb: number; vendor: string; deviceId: number; sharedMb: number; integrated: boolean };
 
@@ -281,7 +283,7 @@ export const api = {
   presetsList: () => invoke<PresetInfo[]>("presets_list"),
   presetsStatus: (options: Options) => invoke<PresetStatus>("presets_status", { options }),
   presetsApply: (id: string, options: Options) => invoke<Options>("presets_apply", { id, options }),
-  presetsKeep: () => invoke<void>("presets_keep"),
+  presetsReset: () => invoke<Options>("presets_reset"),
   presetsUndo: () => invoke<Options>("presets_undo"),
 };
 

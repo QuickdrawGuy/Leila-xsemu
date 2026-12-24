@@ -797,6 +797,7 @@ impl Module {
         }
         if passes & DEAD != 0 && passes & LOADS != 0 && !self.blocks.is_empty()
             && std::env::var_os("LEILA_SHADER_FORWARD").is_some_and(|v| v == "1")
+            && !crate::emit::tuned::off(crate::emit::tuned::FORWARD)
         {
             let effects = effects.as_deref().expect("load effects");
             let late = passes & (REUSE | LOADS | FIXED | DOM_LOADS);
@@ -821,7 +822,10 @@ impl Module {
             self.schedule_inputs();
         }
         if passes & DEAD != 0 && std::env::var_os("LEILA_SHADER_SCHEDULE").is_some_and(|v| v == "1") {
+            if !crate::emit::tuned::off(crate::emit::tuned::SCHEDULE)
+            {
             self.shorten_integer_lifetimes();
+            }
         }
     }
 

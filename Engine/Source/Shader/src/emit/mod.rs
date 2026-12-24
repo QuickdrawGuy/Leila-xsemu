@@ -12,6 +12,7 @@ mod counted;
 pub mod focus;
 pub mod cube_array;
 mod uniform_joins;
+mod tuned;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
@@ -100,6 +101,7 @@ pub fn shader_opt() -> u32 {
     if let Some(mask) = shader::TEST_OPT_MASK.get() {
         return mask;
     }
+    if let Some(passes) = tuned::passes() { return passes; }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LEILA_SHADER_OPT").ok().as_deref()))
 }
@@ -131,6 +133,7 @@ fn hoist_cap_for(asked: Option<bool>, is_amd: bool) -> bool {
 }
 
 pub fn select_trees() -> bool {
+    if tuned::off(tuned::SELECT_TREES) { return false; }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("LEILA_SELECT_TREES")
@@ -602,6 +605,16 @@ fn translate_structured(c: &Container, native: &NativeProgram, p: &ir::Program) 
     emit(c, native, p, &st, &io, &res)
 }
 
+thread_local! {
+    static HALF_WAVE_RESULTS: std::cell::Cell<Option<(usize, &'static str)>> = const { std::cell::Cell::new(None) };
+}
+pub fn half_wave_results() -> Option<(usize, &'static str)> {
+    HALF_WAVE_RESULTS.take()
+}
+fn note_half_wave(p: &ir::Program, st: &structure::Structured) {
+    let first = lower::wave_local(p, st).err().unwrap_or((0, "a mask or lane read of the whole wave"));
+    HALF_WAVE_RESULTS.set(Some(first));
+}
 pub fn emit(
     c: &Container,
     native: &NativeProgram,
@@ -702,6 +715,7 @@ fn forms(
 ) -> Result<HostShader, ShaderError> {
     lower::take_needs();
     lower::take_live_quads();
+    HALF_WAVE_RESULTS.set(None);
     let _rules = by_hash::enter(by_hash::rules(c));
     let hash = by_hash::hash(c);
     let _hash = by_hash::enter_hash(hash);
@@ -715,6 +729,7 @@ fn forms(
         && let Some((threads, paired_barriers)) =
             try_auto_lane_pairs(&mut shader, native, p, stock_barriers, || lane_pairs(c, native, p))
     {
+        HALF_WAVE_RESULTS.set(None);
         report(hash, threads, stock_barriers, paired_barriers);
     }
     Ok(shader)
@@ -854,6 +869,9 @@ fn regular_forms(
             if idiom(0, p, st) == exact {
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 if done(&local) {
+                    if !exact {
+                        note_half_wave(p, st);
+                    }
                     return local.map(|(shader, _)| shader);
                 }
             }
@@ -863,6 +881,9 @@ fn regular_forms(
                 {
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     if done(&local) {
+                        if !exact {
+                            note_half_wave(p, st);
+                        }
                         return local.map(|(shader, _)| shader);
                     }
                 }
@@ -873,12 +894,14 @@ fn regular_forms(
                 if let Some((p, st, io, res)) = f {
                     let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                     if done(&local) {
+                        note_half_wave(p, st);
                         return local.map(|(shader, _)| shader);
                     }
                 }
             }
             let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
             if done(&local) {
+                note_half_wave(p, st);
                 return local.map(|(shader, _)| shader);
             }
         }

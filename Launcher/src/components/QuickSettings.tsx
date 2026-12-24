@@ -1,7 +1,7 @@
 import { ChevronDown, Gamepad2, Keyboard, Layers, Maximize, SlidersHorizontal, Sparkles, Wand2 } from "lucide-react";
 import { useState } from "react";
 import { Mode, Options, PresetStatus, Report } from "../lib/api";
-import { recommended } from "../lib/options";
+import { useRecommended } from "../lib/options";
 import { PresetQuick, usePresets } from "./PresetPicker";
 
 type Pick<T> = { value: T; label: string; disabled?: boolean };
@@ -74,14 +74,14 @@ export function QuickSettings({
 }) {
   const [open, setOpen] = useState(false);
   const o = options;
-  const rec = recommended(o);
+  const rec = useRecommended(o);
   const { status, find } = usePresets(o, presets);
   const gpu = report?.specs.gpu;
   const rtx = Boolean(gpu && gpu.vendor === "NVIDIA" && gpu.name.toUpperCase().includes("RTX"));
   const dlssFrames = Boolean(gpu && /RTX\s*(30|40|50)\d\d/i.test(gpu.name));
   const set = (patch: Partial<Options>) => onChange({ ...o, ...patch });
-  const up = ["auto", "dlss", "fsr", "off"].includes(o.upscaler) ? (o.upscaler === "dlss" && !rtx ? "fsr" : o.upscaler) : "auto";
-  const upName = up === "off" ? "off" : up === "fsr" || !rtx ? "FSR" : "DLSS";
+  const up = ["auto", "dlss", "fsr", "xess", "off"].includes(o.upscaler) ? (o.upscaler === "dlss" && !rtx ? "fsr" : o.upscaler) : "auto";
+  const upName = up === "off" ? "off" : up === "xess" ? "XeSS" : up === "fsr" || !rtx ? "FSR" : "DLSS";
   const quality = QUALITY[o.dlss] ? o.dlss : "console";
   const presetLabel = status?.current === "custom" ? "Custom" : find(status?.current)?.name ?? "Preset";
   const onOff: Pick<boolean>[] = [
@@ -109,7 +109,7 @@ export function QuickSettings({
           </span>
           <span>
             <SlidersHorizontal size={12} />
-            {mode.up === "off" ? "Game's own" : `${mode.up.toUpperCase()} ${QUALITY[quality]}${mode.pending ? "*" : ""}`}
+            {mode.up === "off" ? "Game's own" : `${mode.up === "xess" ? "XeSS" : mode.up.toUpperCase()} ${QUALITY[quality]}${mode.pending ? "*" : ""}`}
           </span>
           <span>
             <Layers size={12} />
@@ -152,14 +152,14 @@ export function QuickSettings({
           <Line
             icon={<Layers size={13} />}
             label="Frame gen"
-            hint="Adds in-between frames for smoother motion. Controls still react at the normal speed."
+            hint="Adds in-between frames for smoother motion. Controls still react at the normal speed. On a new setup it starts on with Quality Light and off with Quality."
             value={o.frameGen}
             rec={rec.frameGen}
             disabled={locked || up === "off"}
             onPick={(v) => set({ frameGen: v, frameGenX: 2 })}
             picks={[
               { value: "off", label: "Off" },
-              { value: "dlss", label: "DLSS", disabled: !rtx || !dlssFrames || up === "fsr" },
+              { value: "dlss", label: "DLSS", disabled: !rtx || !dlssFrames || up === "fsr" || up === "xess" },
               { value: "fsr", label: "FSR" },
             ]}
           />

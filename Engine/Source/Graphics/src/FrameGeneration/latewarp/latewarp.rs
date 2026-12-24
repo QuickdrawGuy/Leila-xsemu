@@ -1,6 +1,6 @@
 //! NVIDIA's experimental NGX Frame Warp feature, with the parameter contract
 //! adapted from chasmlol/reflex2-framewarp-reshade (MIT, commit 020e048d60c1).
-//! See docs/licenses/chasmlol-frame-warp.txt. No NVIDIA runtime is bundled.
+//! See Docs/licenses/chasmlol-frame-warp.txt. No NVIDIA runtime is bundled.
 
 mod depth;
 mod runtime;

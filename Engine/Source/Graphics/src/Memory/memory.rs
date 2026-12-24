@@ -627,6 +627,9 @@ pub(crate) fn ready(
                 if each == 2 && list.first_use(key(4, c.id)) {
                     count(W_IDLE, len);
                 }
+                if each == 3 {
+                    c.shadow.card_may_write();
+                }
                 continue;
             }
             if !list.first_use(key(each, c.id)) {

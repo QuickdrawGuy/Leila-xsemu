@@ -18,7 +18,7 @@ export function TitleBar({ theme, onTheme, title }: { theme: Theme; onTheme: (t:
       className="title-bar relative z-50 flex h-11 shrink-0 select-none items-center justify-end border-b border-white/5 bg-black/20 px-2 backdrop-blur-2xl"
     >
       <span data-tauri-drag-region className="mr-auto text-[10px] tracking-wide brand-name">
-        {title ?? "Leila v2.2"}
+        {title ?? "Leila v2.3"}
       </span>
       <CornerLinks />
       <div role="group" aria-label="Launcher theme" className="theme-switch">

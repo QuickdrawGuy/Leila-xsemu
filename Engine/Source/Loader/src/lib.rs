@@ -14,7 +14,7 @@ pub mod ps5_rumble;
 mod after;
 #[path = "Patching/callhook.rs"]
 pub mod callhook;
-#[path = "Gameplay/leila_actions.rs"]
+#[path = "Gameplay/leila_actions/leila_actions.rs"]
 pub mod leila_actions;
 #[path = "Image/relocate.rs"]
 mod relocate;

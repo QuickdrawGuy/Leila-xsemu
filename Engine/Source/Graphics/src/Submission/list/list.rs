@@ -330,7 +330,9 @@ pub(crate) fn with_recording<R>(
     host.note_gpu_work();
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
     state.mark_used();
-    Some(f(host, &mut state))
+    let done = f(host, &mut state);
+    host.note_work();
+    Some(done)
 }
 
 pub(crate) struct Detached {
@@ -954,7 +956,11 @@ extern "system" fn close(this: This) -> HRESULT {
     let _zone = leila_tracy::zone!("list: close");
     if let Some(host) = host_list_made(this) {
         let state = unsafe { &(*this.cast::<List>()).state };
-        state.lock().unwrap_or_else(|e| e.into_inner()).flush_kept(host);
+        {
+            let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+            state.flush_kept(host);
+            state.closed();
+        }
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
     }
@@ -970,6 +976,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         recording_priority();
     }
     let _zone = leila_tracy::zone!("list: reset");
+    if crate::feed::clock_log_all() {
+        crate::gapcount::rate_reset(this as usize, pipeline);
+    }
     crate::dlssfg::discard_recording(this);
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -990,6 +999,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
+        state.borrow_worked();
     });
     S_OK
 }
@@ -1057,7 +1067,7 @@ fn record_priority_wanted(mode: u8, phase: bool) -> bool {
 }
 
 pub(crate) fn record_priority_line() {
-    if crate::perf_flags::record_priority_if_read() != 2 {
+    if crate::perf_flags::record_priority_if_read() != 2 || crate::flip::armed() {
         return;
     }
     let was = RECORD_PRIORITY_PHASE.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
@@ -1300,6 +1310,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     host.len(),
                 )
             };
+            crate::waits::noted(Some(list), crate::waits::By::TitleLegacy);
             unsafe { list.list.ResourceBarrier(host) };
         }
     }
@@ -1388,6 +1399,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
+    list.note_work();
     crate::barriers::wait_buffers(list, crate::barriers::Wait::CopyAfter, &[&from.buffer, &to.buffer]);
     true
 }
@@ -1428,6 +1440,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         return;
     };
     list.flush_pending_barriers();
+    list.note_work();
     if let (Some(to), Some(from)) = (
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
@@ -1485,6 +1498,7 @@ extern "system" fn copy_texture_region(
         return;
     };
     list.flush_pending_barriers();
+    list.note_work();
     let Some(to) = crate::resource::host_resource(dst.resource) else {
         static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -1616,6 +1630,7 @@ fn owned_footprint_source(
     crate::regions::on_card(0, data as usize, bytes as usize);
     let at = shadow.offset(data);
     crate::barriers::wait_buffers(list, crate::barriers::Wait::CopyBefore, &[&shadow.buffer]);
+    list.note_work();
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
         return Some((shadow.buffer.clone(), at));
     }
@@ -1697,6 +1712,7 @@ fn read_back(
             list.list
                 .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
         };
+        list.note_work();
         crate::barriers::wait_buffers(list, crate::barriers::Wait::CopyAfter, &[&buffer]);
         return Ok(());
     }
@@ -1775,6 +1791,7 @@ pub(crate) fn copy_into_block(
         list = direct;
     }
     list.flush_pending_barriers();
+    list.note_work();
     let texture = &copy.texture;
     let bracket = if copy.rest().is_none() {
         match copy_bracket(layout) {
@@ -1815,6 +1832,7 @@ pub(crate) fn copy_into_block(
     if let Some([_, from_barrier]) = bracket {
         crate::barriers::record_textures(&list.list, &[from_barrier]);
     } else if copy.rest().is_none() {
+        list.note_work();
         crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
     }
     list.keep(buffer);
@@ -1851,6 +1869,7 @@ extern "system" fn resolve(
         )
     {
         list.flush_pending_barriers();
+        list.note_work();
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOLVE_MODE_AVERAGE;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -1914,6 +1933,7 @@ extern "system" fn clear_rtv(
         return;
     };
     list.flush_pending_barriers();
+    list.note_work();
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),
@@ -1960,6 +1980,7 @@ extern "system" fn clear_dsv(
         return;
     };
     list.flush_pending_barriers();
+    list.note_work();
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),
@@ -2129,6 +2150,9 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = leila_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
+    if crate::feed::clock_log_all() {
+        crate::gapcount::pipeline_set(this as usize, pipeline);
+    }
     with_state(this, |_, state| state.set_pipeline(pipeline));
 }
 
@@ -2177,6 +2201,12 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
 }
 
 extern "system" fn ignored_state(_: This) {}
+
+extern "system" fn shading_rate(this: This, rate: u32) {
+    if crate::feed::clock_log_all() {
+        crate::gapcount::rate_set(this as usize, rate);
+    }
+}
 
 mod state {
     use super::{This, with_state};
@@ -2877,7 +2907,7 @@ const METHODS: [(usize, *const ()); 55] = [
     (73, ignored_state as *const ()),
     (83, copy_texture_region_x as *const ()),
     (84, copy_resource_x as *const ()),
-    (124, ignored_state as *const ()),
+    (124, shading_rate as *const ()),
     (127, state::dispatch_mesh as *const ()),
 ];
 const MORE_METHODS: [(usize, *const ()); 9] = [

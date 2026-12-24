@@ -1264,7 +1264,10 @@ impl Queue {
 
     fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
         let made = match made {
-            Some(Made::Own(buffer, data)) => return Ok(((buffer, 0, data), None)),
+            Some(Made::Own(buffer, data)) => {
+                crate::traffic::add(crate::traffic::TEXTURES, len);
+                return Ok(((buffer, 0, data), None));
+            }
             made => made,
         };
         if len > OWN_UPLOAD {
@@ -1286,6 +1289,7 @@ impl Queue {
         let a = self.arena.as_mut().ok_or(Want::Arena)?;
         let at = a.used;
         a.used += len;
+        crate::traffic::add(crate::traffic::TEXTURES, len);
         if a.used * 4 > arena * 3 {
             make_next();
         }
@@ -3153,7 +3157,8 @@ fn feed_made(
     let runs = union(jobs.iter().flat_map(|(.., runs)| runs.iter().copied()).collect());
     let mut hash = None;
     let mut fed = Vec::with_capacity(jobs.len());
-    let ((), _missing) = with_runs(address, size, &runs, Reader::Object, |tiled| {
+    let video = matches!(fill, Fill::Video { .. });
+    let take = |tiled: &[u8]| {
         if check_on() {
             hash = Some(hash_runs(tiled, &runs));
         }
@@ -3181,10 +3186,27 @@ fn feed_made(
                 .collect();
             add(counts.textures + kind, 1);
             add(counts.bytes + kind, f.total);
+            if video {
+                crate::traffic::add(crate::traffic::VIDEO_UP, f.total);
+            }
             with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies }));
             fed.push((resource, host));
         }
-    });
+    };
+    if video {
+        crate::traffic::add(crate::traffic::VIDEO_READ, runs.iter().map(|r| r.1).sum());
+        if crate::traffic::same_on() {
+            crate::traffic::seen(crate::traffic::PLANES, address as usize, size);
+        }
+    }
+    let _missing = if video && video_direct() && plane_there(address, size) {
+        VIDEO_MET[1].store(true, Relaxed);
+        crate::traffic::add(crate::traffic::VIDEO_DIRECT, runs.iter().map(|r| r.1).sum());
+        take(unsafe { std::slice::from_raw_parts(address as *const u8, size) });
+        0
+    } else {
+        with_runs(address, size, &runs, Reader::Object, take).1
+    };
     let uploaded = fed.len();
     if uploaded == 0 {
         stated(address, fill, from);
@@ -3253,13 +3275,83 @@ pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32,
     add(VIDEO_WRITEBACKS, 1);
     if with_objects(|o| o.last_set.insert(player, set)) == Some(set) {
         add(VIDEO_SAME_SET, 1);
+        crate::traffic::add(crate::traffic::VIDEO_AGAIN, 1);
     }
+    crate::traffic::add(crate::traffic::VIDEO_BACKS, 1);
     for &(plane, at) in planes {
         let address = windows.bound(at) as u64;
+        if crate::feed::clock_log() {
+            say_plane(player, set, plane, address);
+        }
         video_plane(address, at, plane, set);
     }
     #[cfg(feature = "diagnostics")]
     add(VIDEO_US, began.elapsed().as_micros() as u64);
+}
+
+fn video_direct() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let configured = *ON.get_or_init(|| {
+        let on = leila_core::switch::on("LEILA_VIDEO_DIRECT");
+        tracing::info!(on, "texture events: video planes detiled where they lie (LEILA_VIDEO_DIRECT)");
+        on
+    });
+    configured != crate::flip::on(crate::flip::VIDEO_DIRECT)
+}
+
+fn plane_there(address: u64, size: usize) -> bool {
+    size != 0 && crate::pager::in_arena(address as usize, size) && crate::texture::committed(address as *const u8, size)
+}
+
+static VIDEO_MET: [std::sync::atomic::AtomicBool; 3] = [const { std::sync::atomic::AtomicBool::new(false) }; 3];
+
+pub(crate) fn flip_idle(arm: u64) -> Option<&'static str> {
+    let [met, direct, left] = VIDEO_MET.each_ref().map(|m| m.load(Relaxed));
+    video_idle(arm, met, direct, left)
+}
+
+fn video_idle(arm: u64, met: bool, direct: bool, left: bool) -> Option<&'static str> {
+    use crate::flip::{NO_VIDEO, VIDEO_DIRECT};
+    if arm & (VIDEO_DIRECT | NO_VIDEO) != 0 && !met {
+        return Some("no video plane was written back");
+    }
+    if arm & VIDEO_DIRECT != 0 && !direct {
+        return Some("no video plane with a host copy lay whole in the streaming arena");
+    }
+    if arm & NO_VIDEO != 0 && !left {
+        return Some("no video plane had a picture on the card to keep");
+    }
+    None
+}
+
+fn say_plane(player: usize, set: u32, plane: u32, address: u64) {
+    static SAID: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+    {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if said.len() >= 64 || !said.insert(address) {
+            return;
+        }
+    }
+    let found = crate::resource::textures_at(address);
+    let layout = found
+        .first()
+        .and_then(|t| crate::resource::texture_layout(&t.desc)?.planes.first().map(|p| p.layout.clone()));
+    let [width, height, element_bytes] =
+        layout.as_ref().map_or([0; 3], |l| [l.desc.width, l.desc.height, l.desc.element_bytes]);
+    tracing::info!(
+        player = format_args!("{player:#x}"),
+        set,
+        plane,
+        address = format_args!("{address:#x}"),
+        width,
+        height,
+        element_bytes,
+        bytes = layout.as_ref().map_or(0, |l| l.size),
+        textures = found.len(),
+        with_host_copy = found.iter().filter(|t| t.host.is_some()).count(),
+        in_arena = crate::pager::in_arena(address as usize, 1),
+        "texture events: a video's plane"
+    );
 }
 
 fn video_plane(address: u64, at: usize, plane: u32, set: u32) {
@@ -3277,6 +3369,13 @@ fn video_plane(address: u64, at: usize, plane: u32, set: u32) {
                 "texture events: a video plane written back with no texture the title fills at its address"
             );
         }
+        return;
+    }
+    if !VIDEO_MET[0].load(Relaxed) {
+        VIDEO_MET[0].store(true, Relaxed);
+    }
+    if crate::flip::on(crate::flip::NO_VIDEO) && found.iter().all(|t| t.host.as_ref().is_some_and(|h| h.fed())) {
+        VIDEO_MET[2].store(true, Relaxed);
         return;
     }
     if feed(address, found, Fill::Video { plane, set }, &VIDEO_COUNTS, 0) > 0 {
@@ -5086,5 +5185,30 @@ mod base_mip_tests {
         assert_eq!(handle_unaligned.levels(), (7, 7));
         assert!(!Arc::ptr_eq(&aligned, &handle_aligned));
         assert!(!Arc::ptr_eq(&handle_aligned, &handle_unaligned));
+    }
+}
+
+#[cfg(test)]
+mod video_tests {
+    use super::*;
+    use crate::flip::{ARENA_WARM, NO_VIDEO, VIDEO_DIRECT};
+
+    #[test]
+    fn a_video_arm_says_what_it_missed() {
+        assert_eq!(video_idle(ARENA_WARM, false, false, false), None);
+        for arm in [VIDEO_DIRECT, NO_VIDEO] {
+            assert_eq!(video_idle(arm, false, false, false), Some("no video plane was written back"));
+            assert!(video_idle(arm, true, false, false).is_some_and(|why| !why.contains(';')));
+            assert_eq!(video_idle(arm, true, true, true), None);
+        }
+        assert!(video_idle(VIDEO_DIRECT, true, false, true).is_some());
+        assert!(video_idle(NO_VIDEO, true, true, false).is_some());
+    }
+
+    #[test]
+    fn memory_outside_the_arena_is_not_read_in_place() {
+        let bytes = [0u8; 64];
+        assert!(!plane_there(bytes.as_ptr() as u64, bytes.len()));
+        assert!(!plane_there(0, 0));
     }
 }

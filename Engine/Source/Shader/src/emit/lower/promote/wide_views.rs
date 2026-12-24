@@ -89,7 +89,8 @@ pub(crate) fn keyed(digest: [u8; 32], hash: u64) -> [u8; 32] {
 
 fn moved(digest: [u8; 32]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(&digest).update(crate::SCOPED_WIDE_VIEWS.as_bytes());
+    h.update(&digest);
+    crate::identity::WIDE_VIEWS.feed(&mut h);
     *h.finalize().as_bytes()
 }
 

@@ -532,9 +532,19 @@ pub struct Hooks {
     pub record_room: Option<RecordRoom>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
+    pub gi_cycle: Option<Load>,
+    pub population: Option<Population>,
     pub first_person: Option<FirstPerson>,
     pub turn_limit: Option<Load>,
     pub constant_alignments: &'static [usize],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Population {
+    pub people_limit: Function,
+    pub people_walking: Function,
+    pub people_standing: Function,
+    pub vehicles_driving: Function,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -1158,6 +1168,29 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
         force_stereo_rva: 0x9AE_A534,
     }),
+    gi_cycle: Some(Load { rva: 0x22_A4A0, old: &[0xBA, 0x1F, 0x00, 0x00, 0x00], new: &[0xBA, 0x07, 0x00, 0x00, 0x00] }),
+    population: Some(Population {
+        people_limit: Function {
+            rva: 0x4_0580,
+            entry: &[0x48, 0x83, 0xEC, 0x48, 0xC5, 0xF8, 0x29, 0x7C, 0x24, 0x30],
+            rip_relative: &[],
+        },
+        people_walking: Function {
+            rva: 0x4ED_4F00,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x09, 0xF0, 0x01],
+            rip_relative: &[4],
+        },
+        people_standing: Function {
+            rva: 0xE_9F40,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x3C, 0xB9, 0xCE, 0x06],
+            rip_relative: &[4],
+        },
+        vehicles_driving: Function {
+            rva: 0x513_F300,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x0C, 0x8A, 0x36, 0x05],
+            rip_relative: &[4],
+        },
+    }),
     first_person: Some(FirstPerson {
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
         view_state: 0x507_3C20,
@@ -1223,6 +1256,36 @@ mod tests {
             .expect("1.0.2.1 turn_limit entry");
         assert_eq!(l.rva, 0x87_52D4);
         assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn the_population_functions_are_whole_instructions_at_their_own_places() {
+        for p in HOOKS.iter().filter_map(|h| h.population) {
+            let all = [p.people_limit, p.people_walking, p.people_standing, p.vehicles_driving];
+            for (i, f) in all.iter().enumerate() {
+                assert!(all[..i].iter().all(|g| g.rva != f.rva), "{:#x} twice", f.rva);
+                match f.rip_relative {
+                    [] => assert_eq!(f.entry[..4], [0x48, 0x83, 0xEC, 0x48], "sub rsp, 48h"),
+                    at => assert_eq!((at, &f.entry[..4], f.entry.len()), (&[4][..], &[0xC5, 0xFA, 0x10, 0x05][..], 8)),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_light_cycle_patch_changes_only_the_mask() {
+        for h in HOOKS {
+            let Some(l) = h.gi_cycle else { continue };
+            assert_eq!((l.old.len(), l.new.len()), (5, 5));
+            assert_eq!((l.old[0], l.new[0]), (0xBA, 0xBA), "a mov edx, imm32");
+            let mask = |b: &[u8]| u32::from_le_bytes(b[1..].try_into().unwrap());
+            assert_eq!(mask(l.old), 31);
+            assert_eq!(mask(l.new), 7);
+        }
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.gi_cycle)
+            .expect("1.0.2.1 gi_cycle entry");
+        assert_eq!(l.rva, 0x22_A4A0);
     }
 
     #[test]

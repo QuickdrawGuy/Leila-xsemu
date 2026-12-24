@@ -430,7 +430,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 }
             }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
-            result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            result = Some(if crate::ablate::left_out(crate::flip::NO_UPSCALE) {
+                ffx::OK
+            } else {
+                unsafe { (api.dispatch)(&mut *context, &d.header) }
+            });
         } else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -499,7 +503,6 @@ pub(crate) fn report(frames: f64) -> String {
         REFUSED.load(Relaxed),
     )
 }
-
 
 #[derive(Debug, PartialEq, Eq)]
 enum VersionOverride<'a> {

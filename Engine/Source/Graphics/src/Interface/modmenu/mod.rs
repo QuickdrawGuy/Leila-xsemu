@@ -1,4 +1,3 @@
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -8,6 +7,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_BACK,
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 mod aurora;
+mod browse;
+mod lists;
 mod plum;
 pub mod music;
 
@@ -21,25 +22,81 @@ pub static SETTINGS_OPEN: AtomicBool = AtomicBool::new(false);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 static FPS_TENTHS: AtomicU32 = AtomicU32::new(0);
 
-
 pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum Keep {
+    Invincible,
+    CarIndestructible,
+    Stats,
+    Stamina,
+    Focus,
+    Ammo,
+    Fuel,
+    Tyres,
+    Nitro,
+    Breath,
+    NoRagdoll,
+    Invisible,
+    PeopleFlee,
+}
+
+const KEEPS: [Keep; 13] = [
+    Keep::Invincible,
+    Keep::CarIndestructible,
+    Keep::Stats,
+    Keep::Stamina,
+    Keep::Focus,
+    Keep::Ammo,
+    Keep::Fuel,
+    Keep::Tyres,
+    Keep::Nitro,
+    Keep::Breath,
+    Keep::NoRagdoll,
+    Keep::Invisible,
+    Keep::PeopleFlee,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Ask {
     Heal,
-    ClearWanted,
+    CleanPlayer,
     SetWanted(i32),
+    ClearRed,
+    ClearAll,
     NeverWanted(bool),
-    Vehicle(u32),
+    Keep(Keep, bool),
+    FastRun(u32),
+    CarBoost(u32),
     SetTime(i32, i32),
     ClockPaused(bool),
     Weather(usize),
     WeatherFreeze,
     WeatherFree,
-    SavePosition,
-    TeleportSaved,
+    GameSpeed(i32),
+    Gravity(u32),
+    Traffic(i32),
+    People(i32),
+    ClearArea(i32),
+    PutOutFires(i32),
+    Teleport([f32; 3]),
     TeleportForward(i32),
+    TeleportWaypoint,
+    TeleportUndo,
+    Spawn { hash: u64, inside: bool, unlocked: bool },
+    Preload(u64),
+    RepairVehicle,
+    FlipVehicle,
+    Refuel,
+    WashCar,
+    UnlockCar,
+    RemoveTracker,
+    GiveWeapon(u32, u32),
+    RefillAmmo,
+    AddCash(i64),
+    MaxStats(usize),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -48,12 +105,15 @@ pub struct Status {
     pub clock: Option<(i32, i32)>,
     pub weather: Option<String>,
     pub wanted: Option<i32>,
+    pub red: Option<i32>,
+    pub cash: Option<i64>,
+    pub waypoint: Option<[f32; 3]>,
 }
 
 #[derive(Clone, Copy)]
 pub struct Actions {
     pub ask: fn(Ask),
-    pub last: fn() -> String,
+    pub last: fn() -> (u64, String),
     pub status: fn() -> Status,
 }
 
@@ -74,8 +134,51 @@ pub fn wanted() -> bool {
 enum Flag {
     NeverWanted,
     ClockPaused,
+    WeatherKept,
+    SpawnInside,
+    SpawnUnlocked,
+    On(Keep),
     Fps,
     Detailed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+enum Pick {
+    Run,
+    Boost,
+    Speed,
+    Gravity,
+    Cars,
+    People,
+}
+
+const TIMES: &[(&str, i32)] = &[("Off", 0), ("x2", 2), ("x3", 3), ("x5", 5)];
+const AMOUNT: &[(&str, i32)] = &[("None", 0), ("Fewer", 50), ("Normal", -1), ("More", 200)];
+const USUAL: [usize; 6] = [0, 0, 1, 0, 2, 2];
+const PICKS: [Pick; 6] = [Pick::Run, Pick::Boost, Pick::Speed, Pick::Gravity, Pick::Cars, Pick::People];
+
+impl Pick {
+    fn choices(self) -> &'static [(&'static str, i32)] {
+        match self {
+            Pick::Run | Pick::Boost => TIMES,
+            Pick::Speed => &[("0.5x", 50), ("1x", 100), ("1.3x", 130), ("1.5x", 150), ("2x", 200)],
+            Pick::Gravity => &[("Normal", 0), ("Low", 1), ("Very low", 2), ("None", 3)],
+            Pick::Cars | Pick::People => AMOUNT,
+        }
+    }
+
+    fn ask(self, at: usize) -> Ask {
+        let value = self.choices()[at].1;
+        match self {
+            Pick::Run => Ask::FastRun(value as u32),
+            Pick::Boost => Ask::CarBoost(value as u32),
+            Pick::Speed => Ask::GameSpeed(value),
+            Pick::Gravity => Ask::Gravity(value as u32),
+            Pick::Cars => Ask::Traffic(value),
+            Pick::People => Ask::People(value),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -83,6 +186,7 @@ enum Slider {
     Wanted,
     Hour,
     Weather,
+    Of(Pick),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -91,81 +195,195 @@ enum Readout {
     Clock,
     Weather,
     Wanted,
+    Red,
+    Cash,
     Fps,
 }
 
 #[derive(Clone, Copy)]
-enum Line {
-    Page(&'static str, usize),
-    Do(&'static str, Ask),
-    Toggle(&'static str, Flag),
-    Slider(&'static str, Slider),
-    Show(&'static str, Readout),
+enum Act {
+    Page(usize),
+    List(browse::What),
+    Do(Ask),
+    SaveSpot(bool),
+    AllOff,
+    Toggle(Flag),
+    Slider(Slider),
+    Show(Readout),
 }
 
-impl Line {
-    #[cfg(test)]
-    fn label(&self) -> &'static str {
-        match *self {
-            Line::Page(l, _) | Line::Do(l, _) | Line::Toggle(l, _) | Line::Slider(l, _) | Line::Show(l, _) => l,
-        }
-    }
+#[derive(Clone, Copy)]
+struct Line {
+    icon: char,
+    label: &'static str,
+    help: &'static str,
+    act: Act,
+}
+
+const fn line(icon: char, label: &'static str, help: &'static str, act: Act) -> Line {
+    Line { icon, label, help, act }
 }
 
 const PLAYER: usize = 1;
 const WORLD: usize = 2;
+const INFO: usize = 3;
+const FPS: usize = 4;
 const MUSIC: usize = 5;
+const TELEPORT: usize = 6;
+const VEHICLES: usize = 7;
+const WEAPONS: usize = 8;
+const MONEY: usize = 9;
 const ROWS: usize = 8;
 const SHIFTED: u16 = 0x100;
 const PAD_EVENT: u16 = 0x200;
+const HEAL: char = '\0';
+const STARS: char = '\u{5}';
 
 const PAGES: &[(&str, &[Line])] = &[
     (
         "Leila",
         &[
-            Line::Page("Player", PLAYER),
-            Line::Page("World", WORLD),
-            Line::Page("Info", 3),
-            Line::Page("Music", MUSIC),
-            Line::Page("FPS counter", 4),
+            line('\u{e77b}', "Player", "", Act::Page(PLAYER)),
+            line('\u{e707}', "Teleport", "", Act::Page(TELEPORT)),
+            line('\u{e804}', "Vehicles", "", Act::Page(VEHICLES)),
+            line('\u{e81d}', "Weapons", "", Act::Page(WEAPONS)),
+            line('\u{e774}', "World", "", Act::Page(WORLD)),
+            line('\u{e946}', "Info", "", Act::Page(INFO)),
+            line('\u{e8d6}', "Music", "", Act::Page(MUSIC)),
+            line('\u{e9d9}', "FPS counter", "", Act::Page(FPS)),
         ],
     ),
     (
         "Player",
         &[
-            Line::Do("Heal and armour", Ask::Heal),
-            Line::Slider("Wanted level", Slider::Wanted),
-            Line::Do("Clear wanted level", Ask::ClearWanted),
-            Line::Toggle("Never wanted", Flag::NeverWanted),
+            line(HEAL, "Heal and armour", "Restore health and armour together.", Act::Do(Ask::Heal)),
+            line('\u{e735}', "Wanted level", "Use ← → to change your wanted level.", Act::Slider(Slider::Wanted)),
+            line('\u{e75c}', "Clear all stars", "Remove both the white and the red stars.", Act::Do(Ask::ClearAll)),
+            line('\u{ea18}', "Never wanted", "No new stars until switched off.", Act::Toggle(Flag::NeverWanted)),
+            line('\u{eb51}', "Invincible", "Health and armour refill constantly.", Act::Toggle(Flag::On(Keep::Invincible))),
+            line('\u{e8c7}', "Money and stats", "Add cash, max out your stats.", Act::Page(MONEY)),
+            line('\u{e945}', "Unlimited stamina", "Stamina is refilled all the time.", Act::Toggle(Flag::On(Keep::Stamina))),
+            line('\u{e7b3}', "No Focus drain", "Using Focus doesn't empty it.", Act::Toggle(Flag::On(Keep::Focus))),
+            line('\u{e9ca}', "Infinite breath", "Stay underwater as long as you like.", Act::Toggle(Flag::On(Keep::Breath))),
+            line('\u{e805}', "Fast run", "Use ← → to choose how fast you run.", Act::Slider(Slider::Of(Pick::Run))),
+            line('\u{e7ad}', "No ragdoll", "You don't fall over when hit or bumped.", Act::Toggle(Flag::On(Keep::NoRagdoll))),
+            line('\u{ed1a}', "Invisible", "Your character can't be seen.", Act::Toggle(Flag::On(Keep::Invisible))),
+            line('\u{e75c}', "Clear red stars", "Remove only the red stars.", Act::Do(Ask::ClearRed)),
+            line('\u{ea99}', "Clean up", "Remove blood, dirt and water from you.", Act::Do(Ask::CleanPlayer)),
         ],
     ),
     (
         "World",
         &[
-            Line::Slider("Hour", Slider::Hour),
-            Line::Do("Sunrise", Ask::SetTime(6, 0)),
-            Line::Do("Noon", Ask::SetTime(12, 0)),
-            Line::Do("Sunset", Ask::SetTime(19, 0)),
-            Line::Do("Midnight", Ask::SetTime(0, 0)),
-            Line::Toggle("Freeze time", Flag::ClockPaused),
-            Line::Slider("Weather", Slider::Weather),
-            Line::Do("Freeze weather", Ask::WeatherFreeze),
-            Line::Do("Normal weather", Ask::WeatherFree),
+            line('\u{e823}', "Hour", "Use ← → to adjust the hour.", Act::Slider(Slider::Hour)),
+            line('\u{e823}', "Sunrise", "Set the time to 06:00.", Act::Do(Ask::SetTime(6, 0))),
+            line('\u{e823}', "Noon", "Set the time to 12:00.", Act::Do(Ask::SetTime(12, 0))),
+            line('\u{e823}', "Sunset", "Set the time to 19:00.", Act::Do(Ask::SetTime(19, 0))),
+            line('\u{e823}', "Midnight", "Set the time to 00:00.", Act::Do(Ask::SetTime(0, 0))),
+            line('\u{e769}', "Freeze time", "Hold the clock at the current time.", Act::Toggle(Flag::ClockPaused)),
+            line('\u{e9ca}', "Weather", "Use ← → to change the weather.", Act::Slider(Slider::Weather)),
+            line('\u{e769}', "Freeze weather", "Keep the current weather until switched off.", Act::Toggle(Flag::WeatherKept)),
+            line('\u{ec4a}', "Game speed", "Use ← → : 0.5x is slow motion, 2x is double speed.", Act::Slider(Slider::Of(Pick::Speed))),
+            line('\u{e74b}', "Gravity", "Use ← → to change the gravity.", Act::Slider(Slider::Of(Pick::Gravity))),
+            line('\u{e804}', "Traffic", "Use ← → to choose how many cars there are.", Act::Slider(Slider::Of(Pick::Cars))),
+            line('\u{e716}', "People", "Use ← → to choose how many people there are.", Act::Slider(Slider::Of(Pick::People))),
+            line('\u{e805}', "People run away", "Everyone around you runs from you.", Act::Toggle(Flag::On(Keep::PeopleFlee))),
+            line('\u{ea99}', "Clear the area", "Remove cars, people and mess within 100 m.", Act::Do(Ask::ClearArea(100))),
+            line('\u{ecad}', "Put out fires", "Put out every fire within 100 m.", Act::Do(Ask::PutOutFires(100))),
         ],
     ),
     (
         "Info",
         &[
-            Line::Show("Position", Readout::Position),
-            Line::Show("Time", Readout::Clock),
-            Line::Show("Weather", Readout::Weather),
-            Line::Show("Wanted level", Readout::Wanted),
-            Line::Show("Frame rate", Readout::Fps),
+            line('\u{e707}', "Position", "", Act::Show(Readout::Position)),
+            line('\u{e823}', "Time", "", Act::Show(Readout::Clock)),
+            line('\u{e9ca}', "Weather", "", Act::Show(Readout::Weather)),
+            line('\u{e735}', "Wanted level", "", Act::Show(Readout::Wanted)),
+            line('\u{e735}', "Red stars", "", Act::Show(Readout::Red)),
+            line('\u{e8c7}', "Money", "", Act::Show(Readout::Cash)),
+            line('\u{e9d9}', "Frame rate", "", Act::Show(Readout::Fps)),
+            line('\u{e7e8}', "Turn everything off", "Switch off everything this menu has turned on.", Act::AllOff),
         ],
     ),
-    ("FPS counter", &[Line::Toggle("FPS counter", Flag::Fps), Line::Toggle("Layout", Flag::Detailed)]),
+    (
+        "FPS counter",
+        &[
+            line('\u{e9d9}', "FPS counter", "Enable the counter to choose a layout.", Act::Toggle(Flag::Fps)),
+            line('\u{e9d9}', "Layout", "Use ← → to switch between Normal and Detailed.", Act::Toggle(Flag::Detailed)),
+        ],
+    ),
     ("Music", &[]),
+    (
+        "Teleport",
+        &[
+            line('\u{e707}', "Go to the waypoint", "Set a waypoint on the map first.", Act::Do(Ask::TeleportWaypoint)),
+            line('\u{e72a}', "10 m ahead", "Jump ahead, on foot or in a vehicle.", Act::Do(Ask::TeleportForward(10))),
+            line('\u{e72a}', "50 m ahead", "Jump ahead, on foot or in a vehicle.", Act::Do(Ask::TeleportForward(50))),
+            line('\u{e72a}', "200 m ahead", "Jump ahead, on foot or in a vehicle.", Act::Do(Ask::TeleportForward(200))),
+            line('\u{e7a7}', "Undo last teleport", "Go back to where you were.", Act::Do(Ask::TeleportUndo)),
+            line('\u{e728}', "Saved spots", "Go to a place you saved.", Act::List(browse::What::Spots)),
+            line('\u{e74e}', "Save where I am", "Keep this place in Saved spots.", Act::SaveSpot(false)),
+            line('\u{e74e}', "Save the waypoint", "Keep the map waypoint in Saved spots.", Act::SaveSpot(true)),
+        ],
+    ),
+    (
+        "Vehicles",
+        &[
+            line('\u{e804}', "Spawn a vehicle", "Every vehicle in the game, by kind or by name.", Act::List(browse::What::Kinds)),
+            line('\u{e77b}', "Get in when it spawns", "Puts you in the driver's seat.", Act::Toggle(Flag::SpawnInside)),
+            line('\u{e785}', "Spawn it unlocked", "No locked doors and no hotwiring.", Act::Toggle(Flag::SpawnUnlocked)),
+            line('\u{e90f}', "Repair", "Repair the vehicle you are in.", Act::Do(Ask::RepairVehicle)),
+            line('\u{e7ad}', "Flip upright", "Put your vehicle back on its wheels.", Act::Do(Ask::FlipVehicle)),
+            line('\u{eb51}', "Indestructible", "Repairs the vehicle you are in, constantly.", Act::Toggle(Flag::On(Keep::CarIndestructible))),
+            line('\u{ec4a}', "Speed boost", "Use ← → to choose how much faster it goes.", Act::Slider(Slider::Of(Pick::Boost))),
+            line('\u{e945}', "Nitro", "Fits a nitro kit and keeps it full.", Act::Toggle(Flag::On(Keep::Nitro))),
+            line('\u{ea18}', "Bulletproof tyres", "The tyres can't burst.", Act::Toggle(Flag::On(Keep::Tyres))),
+            line('\u{e9ca}', "Infinite fuel", "The tank stays full.", Act::Toggle(Flag::On(Keep::Fuel))),
+            line('\u{e9ca}', "Fill the tank", "Fill the tank once.", Act::Do(Ask::Refuel)),
+            line('\u{ea99}', "Wash", "Clean the vehicle you are in.", Act::Do(Ask::WashCar)),
+            line('\u{e785}', "Unlock", "Unlock the vehicle you are in.", Act::Do(Ask::UnlockCar)),
+            line('\u{e81d}', "Remove tracker", "Take the tracker out of your vehicle.", Act::Do(Ask::RemoveTracker)),
+        ],
+    ),
+    (
+        "Weapons",
+        &[
+            line('\u{e81d}', "Get a weapon", "Every weapon in the game, with full ammo.", Act::List(browse::What::Weapons)),
+            line('\u{e72c}', "Refill ammo", "Fill up all your weapons.", Act::Do(Ask::RefillAmmo)),
+            line('\u{e945}', "Infinite ammo", "Your ammo never runs out.", Act::Toggle(Flag::On(Keep::Ammo))),
+        ],
+    ),
+    (
+        "Money and stats",
+        &[
+            line('\u{e8c7}', "Money", "", Act::Show(Readout::Cash)),
+            line('\u{e710}', "Add $1,000", "Added as a reward; it can take a moment.", Act::Do(Ask::AddCash(1_000))),
+            line('\u{e710}', "Add $10,000", "Added as a reward; it can take a moment.", Act::Do(Ask::AddCash(10_000))),
+            line('\u{e710}', "Add $100,000", "Added as a reward; it can take a moment.", Act::Do(Ask::AddCash(100_000))),
+            line('\u{e710}', "Add $1,000,000", "Added as a reward; it can take a moment.", Act::Do(Ask::AddCash(1_000_000))),
+            line('\u{e74a}', "Max Lucia's stats", "Saved with your game.", Act::Do(Ask::MaxStats(0))),
+            line('\u{e74a}', "Max Jason's stats", "Saved with your game.", Act::Do(Ask::MaxStats(1))),
+            line('\u{e72c}', "Auto training", "Keeps both characters' stats at the top.", Act::Toggle(Flag::On(Keep::Stats))),
+        ],
+    ),
 ];
+
+fn window(at: usize, len: usize, rows: usize) -> std::ops::Range<usize> {
+    let top = at.saturating_sub(rows / 2).min(len.saturating_sub(rows));
+    top..(top + rows).min(len)
+}
+
+fn grouped(n: i64) -> String {
+    let digits = n.to_string();
+    let mut out = String::from("$");
+    for (i, d) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(d);
+    }
+    out
+}
 
 fn watched_keys() -> Vec<u16> {
     let mut watched = vec![VK_F4, 0x01, 0x02, 0xBF, VK_TAB, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_BACK, VK_DELETE, VK_PRIOR, VK_NEXT, VK_SPACE, VK_OEM_MINUS];
@@ -259,14 +477,62 @@ mod tests {
         menu.press(VK_TAB, true);
         menu.press(VK_DOWN, true);
         menu.press(VK_DOWN, true);
-        assert_eq!((menu.page, menu.at), (WORLD, 2));
+        assert_eq!((menu.page, menu.at), (TELEPORT, 2));
         menu.press(0x51, true);
         assert_eq!((menu.page, menu.at), (PLAYER, 1));
         menu.press(VK_TAB | SHIFTED, true);
-        assert_eq!(menu.page, 4);
+        assert_eq!(menu.page, FPS);
         menu.press(0x45, true);
         assert_eq!(menu.page, PLAYER);
         assert!(matches!(menu.press(VK_ESCAPE, true), Shown::Closed));
+    }
+
+    #[test]
+    fn long_pages_scroll_and_inner_pages_go_back() {
+        let mut menu = Leila::new();
+        menu.press(VK_F4, false);
+        assert_eq!(menu.view().lines.len(), ROWS);
+        menu.press(VK_UP, true);
+        assert_eq!(menu.at, PAGES[PLAYER].1.len() - 1);
+        let view = menu.view();
+        assert!(matches!(&view.lines[ROWS - 1], aurora::Line::Item { picked: true, text, .. } if text == "Clean up"));
+        menu.at = 5;
+        menu.press(VK_RETURN, true);
+        assert_eq!((menu.page, menu.at), (MONEY, 1), "the balance itself is not a choice");
+        menu.press(VK_UP, true);
+        assert_eq!(menu.at, 7);
+        assert!(matches!(menu.press(VK_ESCAPE, true), Shown::Same));
+        assert_eq!((menu.page, menu.at), (PLAYER, 5));
+        menu.press(VK_TAB, true);
+        assert_eq!(menu.page, TELEPORT);
+    }
+
+    #[test]
+    fn everything_turned_on_is_turned_off_again() {
+        let mut menu = Leila::new();
+        menu.enter(PLAYER);
+        for page in [PLAYER, WORLD, VEHICLES, WEAPONS, MONEY] {
+            menu.enter(page);
+            for at in 0..PAGES[page].1.len() {
+                menu.at = at;
+                if matches!(PAGES[page].1[at].act, Act::Toggle(_) | Act::Slider(_)) {
+                    menu.press(VK_RIGHT, true);
+                }
+            }
+        }
+        assert!(!menu.weather_kept, "picking a weather keeps it, the switch lets it go");
+        menu.flip(Flag::WeatherKept);
+        assert_eq!(menu.count_on(), KEEPS.len() + 3 + PICKS.len());
+        menu.enter(INFO);
+        assert_eq!(menu.at, 7);
+        menu.press(VK_RETURN, true);
+        assert_eq!(menu.count_on(), 0);
+        assert_eq!(menu.picks, USUAL);
+    }
+
+    #[test]
+    fn money_reads_in_thousands() {
+        assert_eq!([0, 999, 1000, 1_234_567].map(grouped), ["$0", "$999", "$1,000", "$1,234,567"]);
     }
 
     #[test]
@@ -333,13 +599,21 @@ pub(crate) struct Leila {
     page: usize,
     at: usize,
     back: Vec<(usize, usize)>,
-    focus: [usize; 6],
+    focus: [usize; PAGES.len()],
     never_wanted: bool,
     clock_paused: bool,
+    weather_kept: bool,
+    spawn_inside: bool,
+    spawn_unlocked: bool,
+    on: [bool; KEEPS.len()],
+    picks: [usize; PICKS.len()],
+    browse: Option<browse::Browse>,
+    preloaded: bool,
+    told: Option<(String, Instant)>,
     wanted: i32,
     hour: i32,
     weather: usize,
-    said: (String, Option<Instant>),
+    said: (u64, String, Option<Instant>),
     group: usize,
     open_group: Option<usize>,
     song: usize,
@@ -384,13 +658,21 @@ impl Leila {
             page: 0,
             at: 0,
             back: Vec::new(),
-            focus: [0; 6],
+            focus: [0; PAGES.len()],
             never_wanted: false,
             clock_paused: false,
+            weather_kept: false,
+            spawn_inside: true,
+            spawn_unlocked: true,
+            on: [false; KEEPS.len()],
+            picks: USUAL,
+            browse: None,
+            preloaded: false,
+            told: None,
             wanted: 0,
             hour: 12,
             weather: 0,
-            said: (String::new(), None),
+            said: (0, String::new(), None),
             group: 0,
             open_group: None,
             song: 0,
@@ -424,6 +706,10 @@ impl Leila {
         match flag {
             Flag::NeverWanted => self.never_wanted,
             Flag::ClockPaused => self.clock_paused,
+            Flag::WeatherKept => self.weather_kept,
+            Flag::SpawnInside => self.spawn_inside,
+            Flag::SpawnUnlocked => self.spawn_unlocked,
+            Flag::On(keep) => self.on[keep as usize],
             Flag::Detailed => crate::overlay::perf::size() == crate::overlay::perf::Size::Medium,
             Flag::Fps => crate::overlay::perf::size() != crate::overlay::perf::Size::Off,
         }
@@ -434,6 +720,7 @@ impl Leila {
             Slider::Wanted => format!("{}", self.wanted),
             Slider::Hour => format!("{:02}:00", self.hour),
             Slider::Weather => WEATHERS[self.weather].to_owned(),
+            Slider::Of(pick) => pick.choices()[self.picks[pick as usize]].0.to_owned(),
         }
     }
 
@@ -444,6 +731,8 @@ impl Leila {
             Readout::Clock => status.clock.map_or_else(dash, |(h, m)| format!("{h:02}:{m:02}")),
             Readout::Weather => status.weather.clone().unwrap_or_else(dash),
             Readout::Wanted => status.wanted.map_or_else(dash, |w| w.to_string()),
+            Readout::Red => status.red.map_or_else(dash, |w| w.to_string()),
+            Readout::Cash => status.cash.map_or_else(dash, grouped),
             Readout::Fps => {
                 let fps = f64::from(FPS_TENTHS.load(Ordering::Relaxed)) / 10.0;
                 if fps > 0.0 { format!("{fps:.1}") } else { dash() }
@@ -461,6 +750,17 @@ impl Leila {
                 self.clock_paused = !self.clock_paused;
                 Self::ask(Ask::ClockPaused(self.clock_paused));
             }
+            Flag::WeatherKept => {
+                self.weather_kept = !self.weather_kept;
+                Self::ask(if self.weather_kept { Ask::WeatherFreeze } else { Ask::WeatherFree });
+            }
+            Flag::SpawnInside => self.spawn_inside = !self.spawn_inside,
+            Flag::SpawnUnlocked => self.spawn_unlocked = !self.spawn_unlocked,
+            Flag::On(keep) => {
+                let on = &mut self.on[keep as usize];
+                *on = !*on;
+                Self::ask(Ask::Keep(keep, *on));
+            }
             Flag::Fps => {
                 use crate::overlay::perf;
                 let enable = !self.flag(flag);
@@ -476,85 +776,119 @@ impl Leila {
         }
     }
 
+    fn count_on(&self) -> usize {
+        let single = [self.never_wanted, self.clock_paused, self.weather_kept];
+        let picked = self.picks.iter().zip(USUAL).filter(|(now, usual)| **now != *usual).count();
+        single.iter().chain(&self.on).filter(|on| **on).count() + picked
+    }
+
+    fn all_off(&mut self) {
+        for flag in [Flag::NeverWanted, Flag::ClockPaused, Flag::WeatherKept].into_iter().chain(KEEPS.map(Flag::On)) {
+            if self.flag(flag) {
+                self.flip(flag);
+            }
+        }
+        for pick in PICKS {
+            let usual = USUAL[pick as usize];
+            if self.picks[pick as usize] != usual {
+                self.picks[pick as usize] = usual;
+                Self::ask(pick.ask(usual));
+            }
+        }
+    }
+
     fn said(&mut self) -> Option<String> {
+        if let Some((text, when)) = &self.told {
+            if when.elapsed() < SAID_FOR {
+                return Some(text.clone());
+            }
+            self.told = None;
+        }
         if let Some(a) = ACTIONS.get() {
-            let last = (a.last)();
-            if last != self.said.0 {
-                self.said = (last, Some(Instant::now()));
+            let (number, text) = (a.last)();
+            if number != self.said.0 {
+                self.said = (number, text, Some(Instant::now()));
             }
         }
         match self.said {
-            (ref text, Some(when)) if !text.is_empty() && when.elapsed() < SAID_FOR => Some(text.clone()),
+            (_, ref text, Some(when)) if !text.is_empty() && when.elapsed() < SAID_FOR => Some(text.clone()),
             _ => None,
         }
     }
 
     fn visible_lines(&mut self) -> &'static [Line] {
         let lines = PAGES[self.page].1;
-        if self.page == 4 && !self.flag(Flag::Fps) {
-            self.at = 0;
-            return &lines[..1];
-        }
+        let lines = if self.page == FPS && !self.flag(Flag::Fps) { &lines[..1] } else { lines };
+        self.at = self.at.min(lines.len().saturating_sub(1));
         lines
+    }
+
+    fn step(&mut self, by: usize) {
+        let lines = self.visible_lines();
+        for _ in 0..lines.len() {
+            self.at = (self.at + by) % lines.len();
+            if !matches!(lines[self.at].act, Act::Show(_)) {
+                break;
+            }
+        }
     }
 
     fn view(&mut self) -> View {
         if self.page == MUSIC {
             return self.music_view();
         }
-        let page = PAGES[self.page].0;
+        if self.browse.is_some() {
+            return self.browse_view();
+        }
         let lines = self.visible_lines();
-        let main = self.page == 0;
-        let status = if lines.iter().any(|l| matches!(l, Line::Show(..))) { Self::status() } else { Status::default() };
-        let items = lines
-            .iter()
-            .enumerate()
-            .map(|(n, line)| {
-                let picked = n == self.at && self.page != 3;
-                let (text, detail, state) = match *line {
-                    Line::Page(label, _) => (label, "\u{4}".to_owned(), None),
-                    Line::Do(label, _) => (label, String::new(), None),
-                    Line::Toggle(label, Flag::Detailed) => {
+        let status = if lines.iter().any(|l| matches!(l.act, Act::Show(..))) { Self::status() } else { Status::default() };
+        let shown = window(self.at, lines.len(), ROWS);
+        let scroll = (lines.len() > ROWS).then_some((shown.start, lines.len()));
+        let items = shown
+            .map(|n| {
+                let Line { icon, label, act, .. } = lines[n];
+                let picked = n == self.at;
+                let (detail, state) = match act {
+                    Act::Page(_) | Act::List(_) => ("\u{4}".to_owned(), None),
+                    Act::Do(_) | Act::SaveSpot(_) => (String::new(), None),
+                    Act::AllOff => (format!("{} on", self.count_on()), None),
+                    Act::Toggle(Flag::Detailed) => {
                         let size = ["Off", "Normal", "Detailed"][crate::overlay::perf::size() as usize];
-                        (label, if picked { format!("\u{3} {size} \u{4}") } else { size.to_owned() }, None)
+                        (if picked { format!("\u{3} {size} \u{4}") } else { size.to_owned() }, None)
                     }
-                    Line::Toggle(label, f) => (label, String::new(), Some(self.flag(f))),
-                    Line::Slider(label, s) => (label, if picked { format!("\u{3} {} \u{4}", self.slider(s)) } else { self.slider(s) }, None),
-                    Line::Show(label, r) => (label, plain(&Self::readout(&status, r)), None),
+                    Act::Toggle(f) => (String::new(), Some(self.flag(f))),
+                    Act::Slider(Slider::Wanted) => (format!("{STARS}{}", self.wanted), None),
+                    Act::Slider(s) => (if picked { format!("\u{3} {} \u{4}", self.slider(s)) } else { self.slider(s) }, None),
+                    Act::Show(r) => (plain(&Self::readout(&status, r)), None),
                 };
-                aurora::Line::Item { text: text.to_owned(), detail, state, picked }
+                aurora::Line::Item { text: label.to_owned(), detail, state, picked, icon }
             })
             .collect();
-        let contextual;
-        let keys: &[(&str, &str)] = match (self.page, self.at) {
-            (0, _) => &[("← →", "Page"), ("Enter", "Open"), ("F4", "Close")],
-            (4, _) if lines.len() == 1 => &[("Enter", "Enable"), ("Esc", "Back"), ("F4", "Close")],
-            (4, 1) => &[("← →", "Layout"), ("↑", "Switch"), ("Esc", "Back"), ("F4", "Close")],
-            (3, _) => &[("← →", "Page"), ("Esc", "Back"), ("F4", "Close")],
-            (_, _) => {
-                let action = match lines[self.at] {
-                    Line::Slider(_, Slider::Hour) => ("← →", "Hour"),
-                    Line::Slider(_, Slider::Weather) => ("← →", "Weather"),
-                    Line::Slider(..) | Line::Toggle(_, Flag::Detailed) => ("← →", "Adjust"),
-                    Line::Toggle(..) => ("Enter", "Toggle"),
-                    _ => ("Enter", "Apply"),
-                };
-                contextual = [("↑ ↓", "Move"), action, ("Esc", "Back"), ("F4", "Close")];
-                &contextual
-            }
+        let action = match lines[self.at].act {
+            Act::Slider(_) | Act::Toggle(Flag::Detailed) => ("← →", "Adjust"),
+            Act::Toggle(_) => ("Enter", "Toggle"),
+            Act::Page(_) | Act::List(_) => ("Enter", "Open"),
+            _ => ("Enter", "Apply"),
         };
         View {
             page: self.page,
-            playback: None,
             name: "Leila".to_owned(),
-            title: String::new(),
             cap: "F4".to_owned(),
-            subtitle: if main { "Pick a page".to_owned() } else { format!("Leila / {page}") },
+            subtitle: lines[self.at].help.to_owned(),
             lines: items,
             note: self.said().map(|s| plain(&s)).unwrap_or_default(),
-            keys: keys.iter().map(|&(key, name)| (key.to_owned(), name.to_owned())).collect(),
+            keys: [("↑ ↓", "Move"), action, ("Esc", if self.inner() { "Back" } else { "Close" })]
+                .map(|(key, name)| (key.to_owned(), name.to_owned()))
+                .into(),
+            scroll,
+            ..View::default()
         }
     }
+
+    fn inner(&self) -> bool {
+        self.browse.is_some() || self.page == MONEY
+    }
+
     fn slide(&mut self, slider: Slider, by: i32) {
         match slider {
             Slider::Wanted => {
@@ -565,8 +899,17 @@ impl Leila {
                 self.hour = (self.hour + by).rem_euclid(24);
                 Self::ask(Ask::SetTime(self.hour, 0));
             }
+            Slider::Of(pick) => {
+                let (at, last) = (&mut self.picks[pick as usize], pick.choices().len() - 1);
+                let to = at.saturating_add_signed(by as isize).min(last);
+                if to != *at {
+                    *at = to;
+                    Self::ask(pick.ask(to));
+                }
+            }
             Slider::Weather => {
                 self.weather = (self.weather as i32 + by).rem_euclid(WEATHERS.len() as i32) as usize;
+                self.weather_kept = true;
                 Self::ask(Ask::Weather(self.weather));
             }
         }
@@ -589,15 +932,32 @@ impl Leila {
             }
             _ => {}
         }
+        self.naming = None;
+        self.close_list();
         self.focus[self.page] = self.at;
+        if page == MONEY {
+            self.back.push((self.page, self.at));
+            (self.page, self.at) = (page, self.focus[page]);
+            return self.settle();
+        }
         self.back.clear();
-        let index = PAGES[0].1.iter().position(|l| matches!(l, Line::Page(_, p) if *p == page)).unwrap_or(0);
+        let index = PAGES[0].1.iter().position(|l| matches!(l.act, Act::Page(p) if p == page)).unwrap_or(0);
         self.back.push((0, index));
         (self.page, self.at) = (page, self.focus[page]);
+        self.settle();
+    }
+
+    fn settle(&mut self) {
+        if self.visible_lines().get(self.at).is_some_and(|l| matches!(l.act, Act::Show(_))) {
+            self.step(1);
+        }
     }
 
     fn click(&mut self) -> Shown {
         let hit = plum::hit(self.page);
+        if self.browse.is_some() {
+            return self.browse_click(hit);
+        }
         if self.naming.is_some() {
             return match hit {
                 Some(plum::Hit::Key(VK_ESCAPE)) => self.music_press(VK_ESCAPE),
@@ -624,16 +984,18 @@ impl Leila {
                     return self.music_press(if x > 555.0 { VK_RIGHT } else { VK_RETURN });
                 }
             }
-            Some(plum::Hit::Row(i,x)) if self.page != 3 => {
-                let Some(&line) = self.visible_lines().get(i) else { return Shown::Same };
+            Some(plum::Hit::Row(i, x)) => {
+                let lines = self.visible_lines();
+                let i = window(self.at, lines.len(), ROWS).start + i;
+                let Some(line) = lines.get(i).filter(|l| !matches!(l.act, Act::Show(_))) else { return Shown::Same };
                 self.at = i;
-                if matches!(line, Line::Slider(_,Slider::Wanted)) && (395.0..570.0).contains(&x) {
-                    self.wanted = 1 + ((x-395.0)/35.0) as i32;
+                if matches!(line.act, Act::Slider(Slider::Wanted)) && (395.0..570.0).contains(&x) {
+                    self.wanted = 1 + ((x - 395.0) / 35.0) as i32;
                     Self::ask(Ask::SetWanted(self.wanted));
-                } else if matches!(line, Line::Slider(..)) {
-                    return self.press(if x < 490.0 { VK_LEFT } else { VK_RIGHT },true);
+                } else if matches!(line.act, Act::Slider(..)) {
+                    return self.press(if x < 490.0 { VK_LEFT } else { VK_RIGHT }, true);
                 } else {
-                    return self.press(VK_RETURN,true);
+                    return self.press(VK_RETURN, true);
                 }
             }
             _ => {}
@@ -644,7 +1006,7 @@ impl Leila {
     fn press(&mut self, vk: u16, open: bool) -> Shown {
         if vk == VK_F4 {
             if !open && self.page == 0 {
-                if let Line::Page(_, page) = PAGES[0].1[self.at] {
+                if let Act::Page(page) = PAGES[0].1[self.at].act {
                     self.enter(page);
                 }
             }
@@ -657,7 +1019,7 @@ impl Leila {
             return self.click();
         }
         let vk = if vk == 2 { VK_ESCAPE } else { vk };
-        let editing = self.naming.is_some() || self.page == MUSIC && (self.search_mode || !self.search.is_empty());
+        let editing = self.naming.is_some() || self.search_mode || !self.search.is_empty();
         if !editing && matches!(vk, 0x51 | 0x45) {
             return self.press(if vk == 0x51 { VK_TAB | SHIFTED } else { VK_TAB }, true);
         }
@@ -665,33 +1027,33 @@ impl Leila {
             self.search_mode = true;
             return Shown::Same;
         }
-        if vk == VK_ESCAPE && !editing && !(self.page == MUSIC && self.open_group.is_some()) {
+        if vk == VK_ESCAPE && !editing && !self.inner() && !(self.page == MUSIC && self.open_group.is_some()) {
             return Shown::Closed;
         }
-        if self.naming.is_none() && (vk & !SHIFTED == VK_TAB || self.page == 3 && matches!(vk, VK_LEFT | VK_RIGHT)) {
+        if self.naming.is_none() && (vk & !SHIFTED == VK_TAB || self.page == INFO && matches!(vk, VK_LEFT | VK_RIGHT)) {
             let pages = PAGES[0].1;
-            let index = self.back.last().map_or(self.at, |&(_, at)| at);
+            let index = self.back.first().map_or(self.at, |&(_, at)| at);
             let step = if vk == VK_LEFT || vk & SHIFTED != 0 { pages.len() - 1 } else { 1 };
-            if let Line::Page(_, to) = pages[(index + step) % pages.len()] {
+            if let Act::Page(to) = pages[(index + step) % pages.len()].act {
                 self.enter(to);
             }
             return Shown::Same;
+        }
+        if self.browse.is_some() {
+            return self.browse_press(vk);
         }
         if self.page == MUSIC {
             return self.music_press(vk);
         }
         let lines = self.visible_lines();
-        let line = lines[self.at];
+        let act = lines[self.at].act;
         match vk {
-            VK_LEFT | VK_RIGHT if self.page == 0 => {
-                let step = if vk == VK_LEFT { lines.len() - 1 } else { 1 };
-                self.at = (self.at + step) % lines.len();
-            }
-            VK_UP => self.at = (self.at + lines.len() - 1) % lines.len(),
-            VK_DOWN => self.at = (self.at + 1) % lines.len(),
-            VK_LEFT | VK_RIGHT => match line {
-                Line::Slider(_, s) => self.slide(s, if vk == VK_LEFT { -1 } else { 1 }),
-                Line::Toggle(_, f) => self.flip(f),
+            VK_LEFT | VK_RIGHT if self.page == 0 => self.step(if vk == VK_LEFT { lines.len() - 1 } else { 1 }),
+            VK_UP => self.step(lines.len() - 1),
+            VK_DOWN => self.step(1),
+            VK_LEFT | VK_RIGHT => match act {
+                Act::Slider(s) => self.slide(s, if vk == VK_LEFT { -1 } else { 1 }),
+                Act::Toggle(f) => self.flip(f),
                 _ => {}
             },
             VK_ESCAPE | VK_BACK => match self.back.pop() {
@@ -701,17 +1063,23 @@ impl Leila {
                 }
                 None => return Shown::Closed,
             },
-            VK_RETURN => match line {
-                Line::Page(_, to) => self.enter(to),
-                Line::Do(_, ask) => {
+            VK_RETURN => match act {
+                Act::Page(to) => self.enter(to),
+                Act::List(what) => self.open_list(what),
+                Act::Do(ask) => {
                     if let Ask::SetTime(hour, _) = ask {
                         self.hour = hour;
                     }
+                    if ask == Ask::ClearAll {
+                        self.wanted = 0;
+                    }
                     Self::ask(ask);
                 }
-                Line::Slider(_, s) => self.slide(s, 1),
-                Line::Toggle(_, f) => self.flip(f),
-                Line::Show(..) => {}
+                Act::SaveSpot(waypoint) => self.save_spot(waypoint),
+                Act::AllOff => self.all_off(),
+                Act::Slider(s) => self.slide(s, 1),
+                Act::Toggle(f) => self.flip(f),
+                Act::Show(..) => {}
             },
             _ => {}
         }
@@ -745,12 +1113,12 @@ impl Leila {
 
     fn music_view(&mut self) -> View {
         let now = music::now();
-        let item = |text: String, detail: String, picked: bool| aurora::Line::Item { text, detail, state: None, picked };
-        let rows = ROWS - 1;
-        let window = |at: usize, len: usize| {
-            let top = at.saturating_sub(rows / 2).min(len.saturating_sub(rows));
-            top..(top + rows).min(len)
+        let item = |text: String, detail: String, picked: bool| {
+            let icon = if text.starts_with("/ ") || text.starts_with("Search") { '\u{e721}' } else { '\u{e8d6}' };
+            aurora::Line::Item { text, detail, state: None, picked, icon }
         };
+        let rows = ROWS - 1;
+        let window = |at: usize, len: usize| window(at, len, rows);
         let song_line = |group: &music::Group, s: &music::Song, i: usize, picked: bool, naming: &Option<String>| {
             let text = match naming {
                 Some(typed) if picked => format!("{typed}_"),
@@ -852,6 +1220,7 @@ impl Leila {
             name: "Leila".to_owned(),
             title: String::new(),
             cap: "F4".to_owned(),
+            scroll: None,
             subtitle,
             lines,
             note,
@@ -961,8 +1330,8 @@ impl Leila {
             return;
         }
         let pressed = std::mem::take(&mut *keys().lock().unwrap_or_else(|e| e.into_inner()));
-        if SETTINGS_OPEN.load(Ordering::Relaxed) {
-            OPEN.store(false, Ordering::Relaxed);
+        if SETTINGS_OPEN.load(Ordering::Relaxed) && OPEN.swap(false, Ordering::Relaxed) {
+            self.hidden();
         }
         for vk in pressed {
             self.pad_active = vk & PAD_EVENT != 0;
@@ -972,7 +1341,11 @@ impl Leila {
                     SETTINGS_OPEN.store(false, Ordering::Relaxed);
                     OPEN.store(true, Ordering::Relaxed);
                 }
-                Shown::Closed => { OPEN.store(false, Ordering::Relaxed); pad(0); }
+                Shown::Closed => {
+                    OPEN.store(false, Ordering::Relaxed);
+                    pad(0);
+                    self.hidden();
+                }
             }
         }
     }

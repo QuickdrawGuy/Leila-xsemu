@@ -148,7 +148,6 @@ export function Play({
         </div>
       </motion.div>
 
-      {!running && !preparing && view.presets.movedTo && <MovedSettings name={view.presets.movedTo} flush={flush} onDone={onPresetApplied} options={o} />}
       {!running && !preparing && <BeforePlay warnings={view.warnings} dismissed={view.config.dismissed} vendor={report?.specs.gpu?.vendor} />}
       <CommonIssues view={view} gpu={report?.specs.gpu} onGo={onGo} onAll={onFixes} />
       <motion.div className="home-strip" {...rise(0.2)}>
@@ -217,30 +216,6 @@ function BeforePlay({ warnings, dismissed, vendor }: { warnings: Warning[]; dism
     <section className="check-list before-play" aria-label="Before you play">
       <span className="kicker">BEFORE YOU PLAY</span>
       {rows}
-    </section>
-  );
-}
-
-function MovedSettings({ name, options, flush, onDone }: { name: string; options: Options; flush: () => Promise<void>; onDone: (o: Options) => void }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const act = async (run: () => Promise<Options>) => {
-    setBusy(true);
-    setError("");
-    try {
-      await flush();
-      onDone(await run());
-    } catch (e) {
-      setError(String(e));
-      setBusy(false);
-    }
-  };
-  return (
-    <section className="check-list before-play" role="status">
-      <Note ok title={`Your settings moved to ${name}`} text={error || "This version of Leila suggests it for your PC. Undo brings back what you had."}>
-        <button className="secondary-button" disabled={busy} onClick={() => void act(api.presetsUndo)}>Undo</button>
-        <button className="secondary-button" disabled={busy} onClick={() => void act(async () => { await api.presetsKeep(); return options; })}><Check size={14} /> Keep</button>
-      </Note>
     </section>
   );
 }

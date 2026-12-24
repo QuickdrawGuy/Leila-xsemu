@@ -1,16 +1,17 @@
 import { ModeLine } from "../components/LaunchMode";
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowLeftRight, Cpu, Gauge, Info, MemoryStick, Monitor, Mountain, RefreshCw, Sparkles, Gamepad2, Volume2, Layers, Wrench } from "lucide-react";
+import { ArrowLeftRight, ChevronDown, Cpu, Gauge, Info, MemoryStick, Monitor, Mountain, RefreshCw, Sparkles, Gamepad2, Volume2, Layers, Wrench } from "lucide-react";
 import { createContext, useContext, useEffect, useId, useState } from "react";
 import logo from "../assets/logo.png";
 import { SharePanel } from "../components/SharePanel";
-import { PresetPicker } from "../components/PresetPicker";
+import { PresetPicker, usePresets } from "../components/PresetPicker";
 import { Enhancements } from "./Enhancements";
 import { enhancements } from "../i18n/en";
 import type { EnhancementChange } from "../lib/api";
 import { FocusChoice } from "../components/PcPicker";
 import { api, Focus, Graphics, Options, Report, View } from "../lib/api";
-import { nearest, onOff, pick, recommended } from "../lib/options";
+import { PICTURE_GROUPS, pictureValue, setPicture } from "../lib/graphics";
+import { onOff, pick, useRecommended } from "../lib/options";
 import { versionName } from "../lib/version";
 
 const TABS = [
@@ -66,6 +67,7 @@ const UPSCALERS = (rtx: boolean) => [
   { value: "auto", label: "Auto" },
   { value: "dlss", label: "DLSS", disabled: !rtx },
   { value: "fsr", label: "FSR" },
+  { value: "xess", label: "XeSS" },
   { value: "off", label: "Game's own" },
 ];
 const DLSS_MODELS = [{ value: "newest", label: "Auto" }, ...["J", "K", "L", "M"].map((value) => ({ value, label: value })), { value: "classic", label: "Classic" }];
@@ -74,14 +76,8 @@ const CAPS = [0, 20, 30, 45, 60, 90, 120].map((value) => ({ value, label: value 
 const PROMPTS = [{ value: "auto", label: "Auto" }, { value: "keys", label: "Keys" }, { value: "xbox", label: "Xbox" }, { value: "playstation", label: "PlayStation" }];
 const AUTOMATIC = [{ value: "auto", label: "Auto" }, { value: "1", label: "On" }, { value: "0", label: "Off" }];
 const TOUCHPAD = [{ value: "auto", label: "Auto" }, { value: "map", label: "Map only" }, { value: "split", label: "Split" }, { value: "off", label: "Off" }];
-const DECORATIONS = [{ value: 0, label: "Full" }, { value: 1, label: "Half" }, { value: 2, label: "Quarter" }, { value: 3, label: "Eighth" }];
 const SHARPNESS = [{ value: 1, label: "Soft" }, { value: 0, label: "Normal" }, { value: -0.5, label: "Sharp" }, { value: -1, label: "Sharper" }, { value: -1.5, label: "Max" }];
 const TEXTURES = [{ value: 0, label: "Full" }, { value: 1, label: "One step lower" }, { value: 2, label: "Two steps lower" }];
-const DISTANCE = [{ value: 0.3, label: "Quarter" }, { value: 0.5, label: "Half" }, { value: 0.75, label: "Three quarters" }, { value: 1, label: "Full" }];
-const GRASS = [{ value: 0.25, label: "Little" }, { value: 0.5, label: "Console" }, { value: 0.75, label: "More" }, { value: 1, label: "Most" }];
-const SMALL = [{ value: 0.5, label: "Show more" }, { value: 1, label: "Console" }, { value: 2, label: "Show fewer" }];
-const WATER = [{ value: "low", label: "Low" }, { value: "medium", label: "Medium" }, { value: "high", label: "High" }];
-const SAMPLES = [1, 2, 4].map((n) => ({ value: n, label: String(n) }));
 const BUDGETS = [0, 2000, 2500, 3000, 4000, 5000, 6000];
 const KEPT = [0, 128, 256, 512].map((value) => ({ value, label: value ? `${value} MB` : "Auto" }));
 const PLACEMENT = [{ value: "fast", label: "Fast" }, { value: "together", label: "Together" }];
@@ -150,6 +146,12 @@ function Toggle({ title, hint, rec, checked, onChange, disabled }: { title: stri
 }
 
 function Choice<T extends string | number>({ value, options, onChange, disabled }: { value: T; options: { value: T; label: string; disabled?: boolean }[]; onChange: (v: T) => void; disabled?: boolean }) {
+  const name = useContext(SettingName);
+  if (options.length > 5) return (
+    <select className="pc-select" aria-label={name} value={String(value)} disabled={disabled} onChange={(e) => onChange(options.find((o) => String(o.value) === e.target.value)!.value)}>
+      {options.map((o) => <option key={String(o.value)} value={String(o.value)} disabled={o.disabled}>{o.label}</option>)}
+    </select>
+  );
   return (
     <div className="segment-control">
       {options.map((o) => (
@@ -178,7 +180,7 @@ export function Settings({
   onPresetApplied,
   onPickPc,
   onResetPc,
-  onRecommended,
+  onReset,
   flush,
   locked,
   onCopy,
@@ -195,7 +197,7 @@ export function Settings({
   onPresetApplied: (o: Options) => void;
   onPickPc: () => void;
   onResetPc: (focus?: Focus) => void;
-  onRecommended: (tier?: string) => void;
+  onReset: () => void;
   flush: () => Promise<void>;
   locked: boolean;
   onCopy: () => void;
@@ -214,7 +216,9 @@ export function Settings({
   }, [tab, sectionId]);
   const o = view.config.options;
   const g = o.graphics;
-  const r = recommended(o);
+  const r = useRecommended(o);
+  const { status: presetStatus, find } = usePresets(o, view.presets);
+  const chosen = find(presetStatus?.chosen)?.levels;
   const rg = r.graphics;
   const gpu = report?.specs.gpu;
   const nvidia = gpu?.vendor === "NVIDIA";
@@ -222,10 +226,29 @@ export function Settings({
   const rtx40 = Boolean(gpu && /RTX\s*(40|50)\d\d/i.test(gpu.name));
   const rtx30 = Boolean(gpu && /RTX\s*30\d\d/i.test(gpu.name));
   const set = (patch: Partial<Options>) => onChange({ ...o, ...patch });
-  const up = ["auto", "dlss", "fsr", "off"].includes(o.upscaler) ? (o.upscaler === "dlss" && !rtx ? "fsr" : o.upscaler) : "auto";
+  const up = ["auto", "dlss", "fsr", "xess", "off"].includes(o.upscaler) ? (o.upscaler === "dlss" && !rtx ? "fsr" : o.upscaler) : "auto";
   const usesDlss = rtx && (up === "auto" || up === "dlss");
   const quality = QUALITY.some((q) => q.value === o.dlss) ? o.dlss : "console";
   const setG = (patch: Partial<Graphics>) => onChange({ ...o, preset: "custom", graphics: { ...g, ...patch } });
+  const rows = (name: string, more = false) =>
+    PICTURE_GROUPS.filter((group) => group.name === name).flatMap((group) =>
+      group.rows.filter((row) => Boolean(row.more) === more).map((row) => {
+        const value = pictureValue(row, o);
+        const change = (v: string) => setG(setPicture(row, o, v, chosen));
+        const choices = row.choices.filter((c) => !c.rare || c.value === value);
+        return (
+          <Row key={row.title} title={row.title} hint={row.hint} rec={pick(row.choices, pictureValue(row, r))}>
+            {choices.length > 5 ? (
+              <select className="pc-select" aria-label={row.title} value={value} onChange={(e) => change(e.target.value)}>
+                {choices.map((c) => <option key={c.value} value={c.value}>{c.label}</option>)}
+              </select>
+            ) : (
+              <Choice value={value} onChange={change} options={choices} />
+            )}
+          </Row>
+        );
+      }),
+    );
   const qualities = QUALITY.map((q) => ({ value: q.value, label: q.label }));
 
   return (
@@ -247,7 +270,7 @@ export function Settings({
             <motion.div key={tab} initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -5 }} transition={{ duration: 0.18 }}>
 
               {!view.settingsFound && tab === "graphics" && (
-                <p className="inline-notice">Some graphics options appear after the game has started once.</p>
+                <p className="inline-notice">Some of these options only work after the game has started once.</p>
               )}
 
               {tab === "enhancements" && (
@@ -280,7 +303,7 @@ export function Settings({
               {tab === "display" && (
                 <>
                   <Card title="Display">
-                    <Row title="Console profile" hint="Which console the game runs as: Series S is lighter and Series X is sharper." rec={pick(CONSOLES, r.console)}>
+                    <Row title="Console profile" hint="Which console the game runs as: Series S is lighter, and Series X shows more detail and needs a stronger PC." rec={pick(CONSOLES, r.console)}>
                       <Choice value={o.console} onChange={(v) => set({ console: v })} options={CONSOLES} />
                     </Row>
                     <Row title="Output resolution" hint="The size of the picture. My screen picks the best fit for your monitor, ultrawide included. A bigger size makes the game slower." rec={pick(RESOLUTIONS, r.resolution)}>
@@ -316,7 +339,7 @@ export function Settings({
                     <Row title="Upscaler" hint={rtx ? "Draws a smaller picture and sharpens it to your screen, and Auto uses DLSS on this card." : "Draws a smaller picture and sharpens it to your screen, and Auto uses FSR on this card."} rec={pick(UPSCALERS(rtx), r.upscaler)}>
                       <Choice
                         value={up}
-                        onChange={(v) => set({ upscaler: v, frameGen: v === "off" ? "off" : v === "fsr" && o.frameGen === "dlss" ? "fsr" : o.frameGen })}
+                        onChange={(v) => set({ upscaler: v, frameGen: v === "off" ? "off" : (v === "fsr" || v === "xess") && o.frameGen === "dlss" ? "fsr" : o.frameGen })}
                         options={UPSCALERS(rtx)}
                       />
                     </Row>
@@ -339,7 +362,7 @@ export function Settings({
                   <Card title="Frames">
                     <Row
                       title="Frame generation"
-                      hint={`Adds in-between frames for smoother motion while controls react at the normal speed${rtx40 ? "." : rtx30 ? ". DLSS on this card uses a community mod Leila sets up for you, and it is experimental." : ", and this card uses FSR."}`}
+                      hint={`Adds in-between frames for smoother motion while controls react at the normal speed${rtx40 ? "." : rtx30 ? ". DLSS on this card uses a community mod Leila sets up for you, and it is experimental." : ", and this card uses FSR."} On a new setup it starts on with Quality Light and off with Quality. 6 GB Cards and 4 GB Cards turn it off, and other presets keep your choice.`}
                       rec={pick([{ value: "off", label: "Off" }, { value: "dlss", label: "DLSS" }, { value: "fsr", label: "FSR" }], r.frameGen)}
                     >
                       <Choice
@@ -380,7 +403,7 @@ export function Settings({
                   <Row title="FPS counter" hint="Shows your frame rate on screen while you play." rec={pick(OVERLAYS, r.overlay)}>
                     <Choice value={o.overlay} onChange={(overlay) => set({ overlay })} options={OVERLAYS} />
                   </Row>
-                  <Row title="Frame rate limit" hint="Caps the frame rate, which can make uneven motion steadier." rec={pick(CAPS, r.fpsCap)}>
+                  <Row title="Frame rate limit" hint="Caps the frame rate, which can make uneven motion steadier. The presets Older Processor and Cinematic set it to 30, and other presets give your own choice back. Frame generation adds its frames on top." rec={pick(CAPS, r.fpsCap)}>
                     <Choice value={o.fpsCap} onChange={(fpsCap) => set({ fpsCap })} options={CAPS} />
                   </Row>
                   <Row title="Effect wait" hint="The longest a frame waits for a new effect, which can cut hitches but may show effects a moment late." rec={r.pipelineWait ? `${r.pipelineWait} ms` : "Off"}>
@@ -395,7 +418,7 @@ export function Settings({
                       {BUDGETS.map((n) => <option value={n} key={n}>{n ? n + " MB" : "Auto"}</option>)}
                     </select>
                   </Row>
-                  <Row title="Recent texture memory" hint="The most graphics memory used to keep textures you just passed, and Auto fits your card." rec={pick(KEPT, r.keptMipsMb ?? 0)}>
+                  <Row title="Recent texture memory" hint="The most video memory used to keep textures you just passed, and Auto fits your card." rec={pick(KEPT, r.keptMipsMb ?? 0)}>
                     <Choice value={o.keptMipsMb ?? 0} onChange={(v) => set({ keptMipsMb: v || null })} options={KEPT} />
                   </Row>
                   <Row title="NVIDIA Reflex" hint={nvidia ? "Makes controls react sooner, and Boost also keeps the graphics card at full speed." : "Makes controls react sooner, but only on NVIDIA cards."} rec={pick(REFLEX, r.reflex)}>
@@ -447,54 +470,19 @@ export function Settings({
 
               {tab === "graphics" && (
                 <>
-                <Card title="World detail">
-                  <Row title="Detail distance" hint="How far away buildings, cars and props keep full detail." rec={pick(DISTANCE, rg.detailDistance)}>
-                    <Choice value={nearest(DISTANCE, g.detailDistance)} onChange={(v) => setG({ detailDistance: v })} options={DISTANCE} />
-                  </Row>
-                  <Row title="Grass" hint="How much grass and ground plants are drawn, mostly outside the city." rec={pick(GRASS, rg.grass)}>
-                    <Choice value={nearest(GRASS, g.grass)} onChange={(v) => setG({ grass: v })} options={GRASS} />
-                  </Row>
-                  <Row title="Small things far away" hint="How many small things are drawn in the distance, where fewer is faster." rec={pick(SMALL, rg.smallObjects)}>
-                    <Choice value={nearest(SMALL, g.smallObjects)} onChange={(v) => setG({ smallObjects: v })} options={SMALL} />
-                  </Row>
-                  <Row title="Decorations" hint="How sharp painted details like road markings and posters are." rec={pick(DECORATIONS, rg.decorations)}>
-                    <Choice value={g.decorations} onChange={(v) => setG({ decorations: v })} options={DECORATIONS} />
-                  </Row>
-                  <Row title="Texture sharpness" hint="How crisp surfaces stay when seen at an angle or far away." rec={pick(SHARPNESS, rg.textureSharpness)}>
-                    <Choice value={g.textureSharpness} onChange={(v) => setG({ textureSharpness: v })} options={SHARPNESS} />
-                  </Row>
-                  <Row title="Texture detail" hint="How detailed surfaces are, so lower it only if your graphics card runs out of memory." rec={pick(TEXTURES, r.textureDetail)}>
+                <Card title="World detail" description="Changes take effect the next time the game starts.">{rows("World detail")}</Card>
+                <Card title="Textures">
+                  <Row title="Texture detail" hint="How detailed surfaces are. Lower uses less video memory, so lower it only if your graphics card runs out." rec={pick(TEXTURES, r.textureDetail)}>
                     <Choice value={o.textureDetail} onChange={(v) => set({ textureDetail: v })} options={TEXTURES} />
                   </Row>
-                  <Toggle title="Rounder trees" hint="Makes trees rounder and more detailed up close." rec={rg.treeTessellation} checked={g.treeTessellation} onChange={(v) => setG({ treeTessellation: v })} />
-                  <Toggle title="Damage" hint="Shows dents, broken glass and torn parts on cars and objects." rec={rg.damageModels} checked={g.damageModels} onChange={(v) => setG({ damageModels: v })} />
+                  <Row title="Texture sharpness" hint="How crisp surfaces look farther away. For roads and walls seen at an angle, use Anisotropic filtering below." rec={pick(SHARPNESS, rg.textureSharpness)}>
+                    <Choice value={g.textureSharpness} onChange={(v) => setG({ textureSharpness: v })} options={SHARPNESS} />
+                  </Row>
+                  {rows("Textures")}
                 </Card>
-
-                  <Card title="Light">
-                    <Toggle
-                      title="Ray-traced moving shadows"
-                      hint="Exact shadows from moving things, while off is faster."
-                      rec={r.rtShadows}
-                      checked={o.rtShadows}
-                      onChange={(v) => set({ rtShadows: v })}
-                    />
-                    <Toggle title="Sharp fog and light rays" hint="Draws fog and light rays at full sharpness, which costs a lot of speed." rec={rg.fullVolumetrics} checked={g.fullVolumetrics} onChange={(fullVolumetrics) => setG({ fullVolumetrics })} />
-                    <Row title="Contact shadows" hint="Soft shadows in corners and under objects, where more is smoother and slower." rec={String(rg.ambientOcclusion)}>
-                      <Choice value={nearest(SAMPLES, g.ambientOcclusion)} onChange={(v) => setG({ ambientOcclusion: v })} options={SAMPLES} />
-                    </Row>
-                  </Card>
-                  <Card title="Shadows">
-                    <Toggle title="Long shadows" hint="Shadows reach farther, most of all at sunrise and sunset." rec={rg.longShadows} checked={g.longShadows} onChange={(v) => setG({ longShadows: v })} />
-                    <Toggle title="Smoke and fire shadows" hint="Smoke, dust and fire cast shadows." rec={rg.particleShadows} checked={g.particleShadows} onChange={(v) => setG({ particleShadows: v })} />
-                    <Toggle title="Coloured shadows" hint="Shadows through coloured glass take on its colour." rec={rg.tintedShadows} checked={g.tintedShadows} onChange={(v) => setG({ tintedShadows: v })} />
-                  </Card>
-                  <Card title="Reflections">
-                    <Row title="Water reflections" hint="How much of the world shows in water, where higher is clearer and slower." rec={pick(WATER, rg.waterReflections)}>
-                      <Choice value={g.waterReflections === "lowest" ? "low" : g.waterReflections} onChange={(v) => setG({ waterReflections: v })} options={WATER} />
-                    </Row>
-                    <Toggle title="Water reflects the screen" hint="Water also reflects the cars, people and lights you can see." rec={rg.screenReflections} checked={g.screenReflections} onChange={(v) => setG({ screenReflections: v })} />
-                  </Card>
-
+                {PICTURE_GROUPS.filter((group) => !["World detail", "Textures", "Finishing"].includes(group.name)).map((group) => (
+                  <Card key={group.name} title={group.name}>{rows(group.name)}</Card>
+                ))}
                 <Card title="Finishing">
                   <Toggle title="Motion blur" hint="Blurs fast movement, while off gives a crisper picture." rec={rg.motionBlur} checked={g.motionBlur} onChange={(v) => setG({ motionBlur: v })} />
                   {g.motionBlur && (
@@ -509,6 +497,13 @@ export function Settings({
                     </Row>
                   )}
                 </Card>
+                <section className="settings-card glass-card more-graphics">
+                  <details>
+                    <summary>More graphics options<ChevronDown size={16} /></summary>
+                    <p className="card-description">Rarely needed. Some of these can show small faults, and their text says so.</p>
+                    {PICTURE_GROUPS.map((group) => rows(group.name, true))}
+                  </details>
+                </section>
                 </>
               )}
 
@@ -541,9 +536,9 @@ export function Settings({
                       </div>
                     </Row>
                   </Card>
-                  <Card title="Reset launcher options" description="Puts every option back to the default for this PC, but keeps your theme, folders, saves and in-game settings.">
+                  <Card title="Reset launcher options" description={`Puts every option and fix back to the default for this PC and picks the suggested preset. Frame generation goes back to ${onOff(r.frameGen !== "off").toLowerCase()}, the default here. Your theme, folders and saves stay, and Undo under Preset brings the old options back.`}>
                     <button className="secondary-button" onClick={() => {
-                      if (confirmReset) { onRecommended("reset"); setConfirmReset(false); }
+                      if (confirmReset) { onReset(); setConfirmReset(false); }
                       else setConfirmReset(true);
                     }}>{confirmReset ? "Confirm reset" : "Reset to defaults"}</button>
                   </Card>

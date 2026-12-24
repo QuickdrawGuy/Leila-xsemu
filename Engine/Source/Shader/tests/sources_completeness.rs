@@ -23,27 +23,23 @@ fn exempt(relative: &str) -> bool {
         || (relative.starts_with("emit/by_hash/") && relative.ends_with(".rs"))
 }
 
-fn source_contents() -> Vec<(String, Vec<u8>)> {
+fn source_files() -> Vec<String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut paths = Vec::new();
     walk(&root, &root, &mut paths);
-    let mut files: Vec<(String, Vec<u8>)> = paths
+    let mut files: Vec<String> = paths
         .into_iter()
         .map(|path| relative(&path))
         .filter(|path| !exempt(path))
-        .map(|path| {
-            let bytes = std::fs::read(root.join(&path)).unwrap();
-            (path, bytes)
-        })
         .collect();
     files.sort();
     files
 }
 
-fn check(files: &[(String, Vec<u8>)], registered: &[&str]) -> Result<(), String> {
+fn check(files: &[String], registered: &[&str]) -> Result<(), String> {
     let mut remaining: Vec<&str> = registered.to_vec();
-    for (path, content) in files {
-        let Some(index) = remaining.iter().position(|entry| entry.as_bytes() == content) else {
+    for path in files {
+        let Some(index) = remaining.iter().position(|entry| entry == path) else {
             return Err(format!("{path}: not registered in sources()"));
         };
         remaining.remove(index);
@@ -66,7 +62,7 @@ fn registered() -> Vec<&'static str> {
 
 #[test]
 fn sources_lists_every_source_file() {
-    let files = source_contents();
+    let files = source_files();
     let registered = registered();
     check(&files, &registered).unwrap();
     assert_eq!(files.len(), registered.len());
@@ -74,11 +70,8 @@ fn sources_lists_every_source_file() {
 
 #[test]
 fn sources_check_catches_an_unregistered_file() {
-    let mut files = source_contents();
-    files.push((
-        "emit/added_later.rs".to_string(),
-        b"// a source added later\n".to_vec(),
-    ));
+    let mut files = source_files();
+    files.push("emit/added_later.rs".to_string());
     let error =
         check(&files, &registered()).expect_err("an unregistered source file must fail");
     eprintln!("simulated unregistered file: {error}");

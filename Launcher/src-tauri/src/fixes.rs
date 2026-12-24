@@ -13,11 +13,14 @@ pub struct Fix {
     cards: String,
     note: Option<String>,
     vendor: Option<String>,
+    not_vendor: Option<String>,
     #[serde(default)]
     experimental: bool,
     #[serde(default)]
     manual_only: bool,
     default: bool,
+    #[serde(default)]
+    always: bool,
     on: String,
     off: Option<String>,
 }
@@ -36,6 +39,7 @@ fn parse(data: &str) -> Option<Vec<Fix>> {
             || [ "_DIR", "_PATH", "_DLL", "_FILE", "_EXE", "_HOME", "_NAME" ].iter().any(|s| key.contains(s))
             || [&fix.title, &fix.description, &fix.cost, &fix.cards].iter().any(|s| s.trim().is_empty())
             || fix.off.as_ref() == Some(&fix.on)
+            || fix.always && !fix.recommended()
         {
             return None;
         }
@@ -70,7 +74,8 @@ impl Fix {
     }
 
     fn applies(&self, specs: &Specs) -> bool {
-        self.vendor.as_ref().is_none_or(|v| specs.gpu.as_ref().is_some_and(|g| g.vendor == *v))
+        let is = |v: &String| specs.gpu.as_ref().is_some_and(|g| g.vendor == *v);
+        self.vendor.as_ref().is_none_or(is) && !self.not_vendor.as_ref().is_some_and(is)
     }
 
     fn recommended(&self) -> bool {
@@ -91,6 +96,7 @@ impl Fix {
         }
         match (self.enabled(o), self.default) {
             (true, false) => Some(&self.on),
+            (true, true) if self.always => Some(&self.on),
             (false, true) => self.off.as_deref(),
             _ => None,
         }
@@ -131,17 +137,24 @@ mod tests {
     }
 
     #[test]
-    fn the_flicker_fix_does_both_parts() {
-        let mut cfg = Config::default();
-        let plain = launch::environment(&cfg, &pc());
-        assert!(!plain.iter().any(|(k, _)| k == "LEILA_DOF"));
-        cfg.options.fixes.insert("LEILA_DOF".into(), true);
-        let mut fixed = launch::environment(&cfg, &pc());
-        let gone: Vec<_> = plain.iter().filter(|e| !fixed.contains(e)).map(|(k, _)| k.as_str()).collect();
-        assert_eq!(gone.len(), crate::switches::FLICKER_FIX_OFF.len());
-        assert!(gone.iter().all(|k| crate::switches::FLICKER_FIX_OFF.contains(k)));
-        fixed.retain(|e| !plain.contains(e));
-        assert_eq!(fixed, [("LEILA_DOF".to_string(), "0".to_string())]);
+    fn the_flicker_fix_only_turns_off_depth_of_field() {
+        for (vendor, name) in [
+            ("NVIDIA", "NVIDIA GeForce RTX 3070"),
+            ("AMD", "AMD Radeon RX 9070 XT"),
+            ("AMD", "AMD Radeon RX 6600"),
+            ("Intel", "Intel(R) Arc(TM) A770 Graphics"),
+        ] {
+            let mut card = pc();
+            card.gpu = Some(Gpu { name: name.into(), vendor: vendor.into(), ..pc().gpu.unwrap() });
+            let mut cfg = Config::default();
+            let plain = launch::environment(&cfg, &card);
+            assert!(!plain.iter().any(|(k, _)| k == "LEILA_DOF"), "{name}");
+            cfg.options.fixes.insert("LEILA_DOF".into(), true);
+            let mut fixed = launch::environment(&cfg, &card);
+            assert!(plain.iter().all(|e| fixed.contains(e)), "{name}");
+            fixed.retain(|e| !plain.contains(e));
+            assert_eq!(fixed, [("LEILA_DOF".to_string(), "0".to_string())], "{name}");
+        }
     }
 
     #[test]
@@ -164,14 +177,21 @@ mod tests {
             assert_eq!(amd[*key], "1", "{key}");
         }
         assert_eq!(env(&pc())["LEILA_SHADER_REPLACE"], "0");
+        let mut all = cfg.clone();
+        for (id, _) in crate::picture::EXTRAS {
+            all.options.graphics.extras.insert(id.to_string());
+        }
+        all.options.fixes.insert("LEILA_WATER_CLEAR".into(), false);
+        for card in [pc(), radeon.clone()] {
+            let kept = launch::environment(&all, &card);
+            assert!(!kept.iter().any(|(k, _)| crate::switches::SAFE_PICTURE_LEFT_OUT.contains(&k.as_str())));
+            for key in crate::switches::WATER_FIX {
+                assert_eq!(kept.iter().filter(|(k, v)| k == key && v == "1").count(), 1, "{key}");
+            }
+        }
         cfg.options.fixes.remove("LEILA_SAFE_PICTURE");
         let plain = launch::environment(&cfg, &radeon);
-        assert!(!plain.iter().any(|(k, _)| k == "LEILA_SHADER_REPLACE" || k == "LEILA_WATER_CLEAR"));
-        cfg.options.fixes.insert("LEILA_WATER_UNWRITTEN".into(), true);
-        let water = launch::environment(&cfg, &pc());
-        for key in crate::switches::WATER_FIX {
-            assert_eq!(water.iter().filter(|(k, v)| k == key && v == "1").count(), 1, "{key}");
-        }
+        assert!(!plain.iter().any(|(k, _)| k == "LEILA_SHADER_REPLACE"));
     }
 
     fn sent(cfg: &Config, pc: &Specs) -> HashMap<String, String> {
@@ -179,10 +199,30 @@ mod tests {
     }
 
     #[test]
+    fn the_free_picture_fixes_are_on_and_each_can_be_turned_off() {
+        let free = ["LEILA_SSR_WAVEWIDE", "LEILA_WATER_CLEAR", "LEILA_WATER_UNWRITTEN"];
+        assert_eq!(catalog().iter().filter(|f| f.always).count(), free.len());
+        for vendor in ["NVIDIA", "AMD", "Intel"] {
+            let mut card = pc();
+            card.gpu.as_mut().unwrap().vendor = vendor.into();
+            let env = |cfg: &Config| launch::environment(cfg, &card).into_iter().collect::<HashMap<_, _>>();
+            for key in free {
+                let here = vendor != "AMD" || key != "LEILA_SSR_WAVEWIDE";
+                let mut cfg = Config::default();
+                assert_eq!(env(&cfg).get(key).map(String::as_str), here.then_some("1"), "{vendor} {key}");
+                cfg.options.fixes.insert(key.into(), false);
+                let off = env(&cfg);
+                assert!(!off.contains_key(key), "{vendor} {key}");
+                assert_eq!(off.len() + usize::from(here), env(&Config::default()).len());
+            }
+        }
+    }
+
+    #[test]
     fn untouched_fixes_send_nothing() {
         let e = sent(&Config::default(), &pc());
         for fix in catalog() {
-            assert!(!e.contains_key(fix.switch()), "{}", fix.switch());
+            assert_eq!(e.contains_key(fix.switch()), fix.always, "{}", fix.switch());
             assert!(!crate::switches::fixed(fix.switch()));
         }
     }

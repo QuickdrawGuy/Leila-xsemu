@@ -1,9 +1,21 @@
 #[path = "Submission/submitzones.rs"]
 mod submitzones;
+#[path = "Descriptors/cardtable.rs"]
+mod cardtable;
 #[path = "Submission/submitahead.rs"]
 mod submitahead;
 #[path = "Submission/feed.rs"]
 mod feed;
+#[path = "Profiling/gapcount.rs"]
+mod gapcount;
+#[path = "Submission/waits.rs"]
+mod waits;
+#[path = "Device/clear.rs"]
+pub mod clear;
+#[path = "Profiling/flip.rs"]
+pub mod flip;
+#[path = "Profiling/ablate/ablate.rs"]
+mod ablate;
 #[path = "Pacing/hitch.rs"]
 pub mod hitch;
 #[path = "Pacing/framewaits.rs"]
@@ -182,6 +194,8 @@ mod host;
 pub mod nvapi;
 #[path = "Draw/indirect.rs"]
 mod indirect;
+#[path = "Profiling/lab.rs"]
+mod lab;
 #[path = "Submission/list/list.rs"]
 pub mod list;
 #[cfg(feature = "diagnostics")]
@@ -264,6 +278,10 @@ mod pickwatch;
 mod texlevels;
 #[path = "Device/tdr.rs"]
 mod tdr;
+#[path = "Profiling/traffic.rs"]
+mod traffic;
+#[path = "Memory/ownmem.rs"]
+mod ownmem;
 #[path = "Textures/texture.rs"]
 mod texture;
 #[path = "Memory/titleviews.rs"]
@@ -290,8 +308,8 @@ mod writers;
 
 pub use host::{
     WindowMessageHandler, alt_enter, dispatch_presenter_message, draws_per_frame, high_performance_adapter_vram_mb, on_alt_enter,
-    on_every_report, on_failure, on_frame_thread, on_recording_thread, on_presenter_message, on_report,
-    set_borderless, variable_refresh,
+    on_every_report, on_failure, on_frame_thread, on_placement_line, on_recording_thread, on_presenter_message, on_report,
+    set_borderless, title_window_made, variable_refresh,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use rt::{allow_no_ray_tracing, host_inline_rt, inline_rt_switched_off, turn_off_inline_rt};
@@ -336,7 +354,7 @@ pub fn mapping_change(origin: MappingOrigin, map: bool, pages: u64) {
     let _ = (origin, map, pages);
 }
 pub use watch::{
-    ViewShort, kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped,
+    ViewShort, kernel_write_begins, kernel_writes_later, kernel_wrote, title_memory_reading, title_memory_remapped,
     title_memory_remapping,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };

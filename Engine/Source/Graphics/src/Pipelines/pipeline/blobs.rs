@@ -732,6 +732,9 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    if crate::lab::building() {
+        return super::compiler_guard::guarded(|| create(None));
+    }
     pipeline_in(store(), name, kind, |blob| super::compiler_guard::guarded(|| create(blob)), cached_blob)
 }
 

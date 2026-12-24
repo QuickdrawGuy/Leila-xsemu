@@ -1,0 +1,11 @@
+ if !leila_shader::RULE_SWITCHES.contains(&name) {
+                assert!(build_hashes_switch(name), "{name} must stay in the build key");
+            }
+        }
+        assert!(!build_hashes_switch("LEILA_SSR_WAVEWIDE"));
+        assert!(build_hashes_switch("LEILA_WHOLE_QUAD_READS"));
+    }
+}
+fn keyless_stripped(source: &str) -> String {
+    source.split_inclusive('\n').filter(|l| !l.trim_end().ends_with("// LEILA_KEYLESS")).collect()
+}

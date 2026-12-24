@@ -126,6 +126,7 @@ html:not([data-theme=winter]) .cosmos-shade { display: none }
 .home-banner-hint { font-size:13px; line-height:1.5; max-width:32ch }
 .home-stat span:not(.home-stat-icon) { font-size:13px; color:var(--fg) }
 .home-stat { border-color:var(--border) }
+.home-stat small { white-space:normal; line-height:1.4 }
 .home-stat-go,.home-stat-icon { color:var(--accent) }
 .home-build:disabled, .launch-card:disabled { opacity:1 }
 .home-build:disabled { color:var(--success) }
@@ -134,6 +135,7 @@ html:not([data-theme=winter]) .cosmos-shade { display: none }
 .launch-card-edge { background:var(--accent) }
 .quick-panel { width:clamp(252px,25vw,306px); box-shadow:0 12px 30px #0004; background:var(--line) }
 .quick-panel.open { width:372px }
+.quick-panel.open::after { content:""; position:absolute; top:100%; width:1px; height:24px }
 .quick-chips span, .quick-panel:not(.open):hover .quick-chips span { color:var(--fg); background:var(--elevated); padding:6px; gap:4px }
 .quick-picks button { padding:4px 6px; font-size:11px }
 .quick-panel:not(.open):hover { box-shadow:0 10px 25px #0004 }
@@ -156,7 +158,7 @@ html:not([data-theme=winter]) .cosmos-shade { display: none }
 .mode-line strong { display:flex; align-items:center; gap:9px; font-size:15px; font-weight:600 }
 .mode-line strong { color:var(--accent) }
 .mode-line p { color:var(--muted); font-size:12px; line-height:1.55; margin-top:5px }
-.mode-line { margin-top:16px; padding:12px 0 0; border-top:1px solid var(--border) }
+.mode-line { margin-top:16px; padding:12px 0; border-top:1px solid var(--border) }
 .before-play { padding:12px 18px 2px }
 .before-play .build-row { padding:10px 0 }
 .before-play .build-row small { white-space:normal }
@@ -237,6 +239,8 @@ html:not([data-theme=winter]) .cosmos-shade { display: none }
 .questions details { border-bottom:1px solid var(--border) }
 .questions summary { display:flex; align-items:center; justify-content:space-between; list-style:none; padding:16px 0; font-size:15px; cursor:pointer }
 .questions summary:hover,.questions details[open] summary { color:var(--accent) }
+[data-theme=winter] :is(.fix-group>header,.controls-page .save-location,.settings-content .about-fineprint) { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:9px 14px }
+[data-theme=winter] .fix-group>header { margin-inline:0 }
 .questions details[open] svg { transform:rotate(180deg) }
 .questions p { color:var(--muted); font-size:14px; line-height:1.6; margin-bottom:20px; max-width:84ch; user-select:text }
 
@@ -319,7 +323,7 @@ html:not([data-theme=winter]) .cosmos-shade { display: none }
 .pc-columns { display:grid; grid-template-columns:1fr 1.12fr; gap:26px; padding:20px 24px }
 .pc-picker>.inline-notice { margin:12px 24px }
 .pc-fields { min-width:0; display:flex; flex-direction:column; gap:15px; font-size:13px }
-.pc-fields>label:not(.pc-power) { display:grid; gap:6px; font-weight:600 }
+.pc-fields>label:not(.pc-power) { display:grid; grid-template-columns:128px minmax(0,1fr); align-items:center; gap:10px; font-weight:600 }
 .pc-fields p { font-size:13px }
 .pc-select { font-weight:500; line-height:1.5 }
 .pc-fields select { width:100%; min-height:40px }
@@ -328,6 +332,7 @@ html:not([data-theme=winter]) .cosmos-shade { display: none }
 .pc-choice button:hover { border-color:var(--accent); color:var(--accent) }
 .pc-choice button[aria-pressed=true] { color:var(--on-accent); background:var(--accent); border-color:var(--accent); font-weight:650 }
 .pc-ram { margin-top:6px }
+.pc-ram+.pc-power { margin-top:12px }
 .pc-ram button { padding:8px 4px }
 .pc-detect { color:var(--accent); margin-right:auto; cursor:pointer; padding:4px 0 }
 .pc-detect:hover { text-decoration:underline }
@@ -342,7 +347,6 @@ html:not([data-theme=winter]) .cosmos-shade { display: none }
 .pc-numbers small { display:block }
 .pc-preview dl>div { display:flex; justify-content:space-between; gap:10px; margin:6px 0 }
 .pc-preview dd { text-align:right }
-.pc-preview .pc-scaling { text-transform:capitalize }
 .pc-preview .pc-advice { margin-top:10px; color:var(--warning) }
 .pc-picker footer { border-top:1px solid var(--border); padding:16px 24px; position:sticky; bottom:0; background:var(--card) }
 .pc-picker footer p { margin-right:auto; max-width:365px }
@@ -364,6 +368,11 @@ html:not([data-theme=winter]) .cosmos-shade { display: none }
   align-items:center; gap:14px; padding-top:12px; border-top:1px solid var(--border)
 }
 .pc-entry>.focus-choice p { margin:0 }
+@media(max-width:1080px) {
+  .pc-entry>div:first-child { flex-basis:100% }
+  .pc-entry>.focus-choice { grid-template-columns:auto minmax(0,1fr) }
+  .pc-entry>.focus-choice p { grid-column:1/-1 }
+}
 .pc-fields { gap:11px }
 .pc-fields .focus-choice p { font-size:12px; line-height:1.35 }
 @media(max-height:700px) {
@@ -391,6 +400,7 @@ html:not([data-theme=winter]) .cosmos-shade { display: none }
 .performance-report p.error { color:var(--error) }
 
 .controls-page .fix-search { width:275px }
+.controls-page .fix-list { padding:0 24px }
 .controls-page .inline-notice { overflow-wrap:anywhere }
 .controls-page .save-location { margin:12px 0 }
 .controller-options { margin-bottom:16px; padding:16px 24px }

@@ -427,6 +427,25 @@ fn runs_in(v: &Views, at: usize, len: usize, out: &mut Vec<(usize, u64, usize, u
     true
 }
 
+pub(crate) fn pieces(at: usize, len: usize, out: &mut Vec<(usize, usize)>) -> bool {
+    pieces_in(&views_read(), at, len, out)
+}
+
+fn pieces_in(v: &Views, at: usize, len: usize, out: &mut Vec<(usize, usize)>) -> bool {
+    out.clear();
+    let end = at.saturating_add(len);
+    let first = v.views.range(..=at).next_back().map_or(at, |(&base, _)| base);
+    let mut shown = 0;
+    for (&base, view) in v.views.range(first..end.max(first)) {
+        let (a, b) = (base.max(at), base.saturating_add(view.0).min(end));
+        if a < b {
+            out.push((a, b));
+            shown += b - a;
+        }
+    }
+    shown == end - at
+}
+
 pub(crate) fn shown(at: usize, len: usize) -> bool {
     let Some(end) = at.checked_add(len.max(1)) else {
         return false;
@@ -516,6 +535,21 @@ mod tests {
         assert_eq!(out, vec![(1, 0, 0x1000, 0x4000)]);
         assert!(!runs_in(&v, 0x5000, 0x2000, &mut out));
         assert!(!runs_in(&v, 0x6000, 0x2000, &mut out));
+    }
+
+    #[test]
+    fn pieces_end_where_views_do_and_a_hole_is_told() {
+        let mut v = Views::new();
+        v.views.insert(0x1000, (0x2000, 1, 0));
+        v.views.insert(0x3000, (0x2000, 1, 0x2000));
+        v.views.insert(0x6000, (0x1000, 2, 0));
+        let mut out = Vec::new();
+        assert!(pieces_in(&v, 0x1800, 0x2800, &mut out));
+        assert_eq!(out, [(0x1800, 0x3000), (0x3000, 0x4000)]);
+        assert!(!pieces_in(&v, 0x4000, 0x3000, &mut out));
+        assert_eq!(out, [(0x4000, 0x5000), (0x6000, 0x7000)]);
+        assert!(!pieces_in(&v, 0x8000, 0x1000, &mut out) && out.is_empty());
+        assert!(pieces_in(&v, 0x1000, 0, &mut out) && out.is_empty());
     }
 
     #[test]

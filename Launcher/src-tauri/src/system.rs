@@ -2,7 +2,10 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::SystemInformation::{
+    GetLogicalProcessorInformationEx, GlobalMemoryStatusEx, RelationProcessorCore, MEMORYSTATUSEX,
+    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+};
 use winreg::enums::HKEY_LOCAL_MACHINE;
 use winreg::RegKey;
 
@@ -253,11 +256,12 @@ pub struct Platform {
     pub upload_heaps: bool,
     pub enhanced_barriers: bool,
     pub raytracing_tier: u32,
+    pub slow_cores: bool,
 }
 
 impl Default for Platform {
     fn default() -> Self {
-        Platform { probed: false, windows10: false, upload_heaps: false, enhanced_barriers: true, raytracing_tier: 11 }
+        Platform { probed: false, windows10: false, upload_heaps: false, enhanced_barriers: true, raytracing_tier: 11, slow_cores: false }
     }
 }
 
@@ -387,6 +391,37 @@ fn avx2_half_rate(vendor: &str, family: u32, model: u32, name: &str) -> bool {
         return true;
     }
     zen1_name(name)
+}
+
+fn core_classes() -> Vec<u8> {
+    let mut len = 0;
+    let _ = unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, None, &mut len) };
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut buffer = vec![0u64; (len as usize).div_ceil(8)];
+    let first = buffer.as_mut_ptr().cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>();
+    if unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, Some(first), &mut len) }.is_err() {
+        return Vec::new();
+    }
+    let bytes: Vec<u8> = buffer.iter().flat_map(|w| w.to_le_bytes()).take(len as usize).collect();
+    classes_in(&bytes)
+}
+
+fn classes_in(bytes: &[u8]) -> Vec<u8> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(size) = bytes.get(at + 4..at + 8) {
+        let size = u32::from_le_bytes([size[0], size[1], size[2], size[3]]) as usize;
+        let Some(class) = bytes.get(at + 9).filter(|_| size >= 10) else { break };
+        found.push(*class);
+        at += size;
+    }
+    found
+}
+
+fn slow_cores(classes: &[u8]) -> bool {
+    classes.iter().min() != classes.iter().max()
 }
 
 fn cpu_features(threads: usize, name: &str) -> (usize, bool, bool, bool) {
@@ -650,6 +685,7 @@ pub fn specs() -> Specs {
             .enhanced_barriers
             .unwrap_or_else(|| !gpu.as_ref().is_some_and(lacks_enhanced_barriers)),
         raytracing_tier: features.raytracing_tier.unwrap_or(0),
+        slow_cores: slow_cores(&core_classes()),
     };
     Specs {
         cpu,
@@ -850,6 +886,24 @@ mod tests {
     }
 
     #[test]
+    fn slower_cores_are_found_from_what_windows_says() {
+        let core = |class: u8| {
+            let mut entry = vec![0u8; 48];
+            entry[4] = 48;
+            entry[9] = class;
+            entry
+        };
+        let list = |classes: &[u8]| classes.iter().flat_map(|&c| core(c)).collect::<Vec<u8>>();
+        assert_eq!(classes_in(&list(&[1, 1, 0])), [1, 1, 0]);
+        assert!(slow_cores(&classes_in(&list(&[1, 1, 1, 1, 1, 1, 0, 0, 0, 0]))));
+        assert!(!slow_cores(&classes_in(&list(&[0; 8]))));
+        assert!(!slow_cores(&[]) && classes_in(&[0; 12]).is_empty());
+        let here = core_classes();
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        assert!(!here.is_empty() && here.len() <= threads, "{here:?}");
+    }
+
+    #[test]
     fn power_and_device_ids_identify_mobile_rtx_chips() {
         assert_eq!(power_from_status(0, 0), (false, false));
         assert_eq!(power_from_status(1, 0), (true, false));
@@ -917,5 +971,4 @@ mod tests {
         assert!(!is_integrated_gpu("AMD", "AMD Radeon RX 5600 XT", 0, 6144));
         assert!(!is_integrated_gpu("AMD", "AMD Radeon RX 5700 XT", 0, 8192));
     }
-
 }

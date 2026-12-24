@@ -1,7 +1,7 @@
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
@@ -23,16 +23,27 @@ pub(crate) fn times() -> bool {
 
 #[inline(always)]
 fn on() -> bool {
+    kinds() || crate::lab::on()
+}
+
+#[inline(always)]
+fn kinds() -> bool {
     leila_tracy::ON || times()
 }
 
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
-    times()
+    times() || crate::lab::on()
 }
 
 fn limit() -> usize {
-    if times() { 4095 } else { 255 }
+    if times() {
+        4095
+    } else if crate::lab::on() {
+        4094
+    } else {
+        255
+    }
 }
 
 static FULL: AtomicU64 = AtomicU64::new(0);
@@ -44,6 +55,7 @@ pub(crate) fn frame() {
     if times() {
         FRAMES.fetch_add(1, Ordering::Relaxed);
     }
+    crate::lab::frame();
 }
 
 thread_local! {
@@ -64,6 +76,7 @@ pub(crate) struct Stamps {
 struct Mark {
     scope: Option<&'static str>,
     name: Cow<'static, str>,
+    lab: Option<crate::lab::Tags>,
 }
 
 #[derive(Default)]
@@ -73,6 +86,7 @@ struct Marks {
     on: bool,
     closed: usize,
     probed: bool,
+    cut: bool,
 }
 
 unsafe impl Send for Marks {}
@@ -80,6 +94,8 @@ unsafe impl Send for Marks {}
 #[derive(Default)]
 pub(crate) struct OnList {
     key: AtomicU64,
+    lab: AtomicU64,
+    lab_block: AtomicU32,
     marks: Mutex<Marks>,
 }
 
@@ -93,9 +109,10 @@ impl OnList {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
+        self.lab.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
-        (m.on, m.closed, m.probed) = (false, 0, false);
+        (m.on, m.closed, m.probed, m.cut) = (false, 0, false, false);
     }
 }
 
@@ -162,6 +179,15 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     if !on() {
         return;
     }
+    if crate::lab::on() {
+        let open = list.zones.lab.load(Ordering::Relaxed);
+        if open != 0 && open != what | 1 {
+            lab_end(list);
+        }
+    }
+    if !kinds() {
+        return;
+    }
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
@@ -174,6 +200,32 @@ pub(crate) fn own(list: &HostList, name: &'static str) {
     mark(list, name.as_ptr() as u64, || Cow::Borrowed(name));
 }
 
+const LAB_END: &str = "behind a shader lab stretch";
+
+pub(crate) fn lab(list: &HostList, p: &crate::pipeline::host::HostPipeline, tags: Option<crate::lab::Tags>) {
+    let zones = &list.zones;
+    let open = zones.lab.load(Ordering::Relaxed);
+    let Some(tags) = tags else {
+        if open != 0 {
+            lab_end(list);
+        }
+        return;
+    };
+    let pipeline = p.pso.as_raw() as u64 | 1;
+    if open == pipeline && zones.lab_block.load(Ordering::Relaxed) == tags.block() {
+        return;
+    }
+    zones.lab.store(pipeline, Ordering::Relaxed);
+    zones.lab_block.store(tags.block(), Ordering::Relaxed);
+    let name = if kinds() { self::pipeline(p) } else { Cow::Borrowed("shader lab") };
+    marked_for(&list.list, zones, zones.key.load(Ordering::Relaxed), SCOPE.get(), name, Some(tags));
+}
+
+fn lab_end(list: &HostList) {
+    list.zones.lab.store(0, Ordering::Relaxed);
+    marked_for(&list.list, &list.zones, 0, SCOPE.get(), Cow::Borrowed(LAB_END), None);
+}
+
 fn marked(
     list: &ID3D12GraphicsCommandList,
     zones: &OnList,
@@ -181,27 +233,45 @@ fn marked(
     scope: Option<&'static str>,
     name: Cow<'static, str>,
 ) {
+    marked_for(list, zones, key, scope, name, None);
+}
+
+fn marked_for(
+    list: &ID3D12GraphicsCommandList,
+    zones: &OnList,
+    key: u64,
+    scope: Option<&'static str>,
+    name: Cow<'static, str>,
+    lab: Option<crate::lab::Tags>,
+) {
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = times() || leila_tracy::connected();
+        m.on = times() || crate::lab::on() || leila_tracy::connected();
         if m.on && m.stamps.is_none() {
             m.stamps = stamps(limit() as u32 + 2);
             m.on = m.stamps.is_some();
         }
     }
     if !m.on {
+        if let Some(lab) = &lab {
+            lab.lost();
+        }
         return;
     }
     if m.marks.len() == limit() {
         FULL.fetch_add(1, Ordering::Relaxed);
+        m.cut = true;
+        if let Some(lab) = &lab {
+            lab.lost();
+        }
         return;
     }
     let at = m.marks.len() as u32;
     if let Some(stamps) = &m.stamps {
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
-    m.marks.push(Mark { scope, name });
+    m.marks.push(Mark { scope, name, lab });
 }
 
 pub(crate) fn close(list: &HostList) {
@@ -299,7 +369,7 @@ fn key(name: &'static str) -> u64 {
     name.as_ptr() as u64 | 1
 }
 
-const OWNER_LANDED_MARKS: usize = 2;
+const OWNER_LANDED_MARKS: usize = 3;
 
 #[derive(Default)]
 pub(crate) struct OwnerLanded {
@@ -513,6 +583,16 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
         return;
     };
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
+    if crate::lab::on() {
+        for (k, mark) in m.marks.iter().enumerate() {
+            let Some(tags) = &mark.lab else { continue };
+            if m.cut && k + 1 == m.marks.len() {
+                tags.lost();
+            } else {
+                tags.landed(queue, t[k + 1].saturating_sub(t[k]));
+            }
+        }
+    }
     if times() {
         sum(queue, &m.marks, t);
         let mut end = t[m.closed - 1];

@@ -44,6 +44,7 @@ const SCOPED: &[&str] = &[
     "emit/rayquery.rs",
     "emit/lower/promote/wide_views.rs",
     "emit/sites/plan.rs",
+    "emit/tuned.rs",
     "emit/uniform_joins.rs",
 ];
 const AUX: &[&str] = &[
@@ -56,6 +57,7 @@ const AUX: &[&str] = &[
     "emit/partial_wave_tests.rs",
     "emit/rect.rs",
     "emit/validator.rs",
+    "identity.rs",
     "ir/tests.rs",
 ];
 
@@ -71,15 +73,14 @@ fn sources_holds_every_source_but_the_data_entries_once() {
     let mut code = 0;
     let mut missing = Vec::new();
     for path in &files {
-        let text = std::fs::read_to_string(path).unwrap();
         let name = path
             .strip_prefix(&src)
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        let in_core = core.iter().any(|s| *s == text);
-        let in_scoped = scoped.iter().any(|s| *s == text);
-        let in_aux = aux.iter().any(|s| *s == text);
+        let in_core = core.contains(&name.as_str());
+        let in_scoped = scoped.contains(&name.as_str());
+        let in_aux = aux.contains(&name.as_str());
         if data_entries(&name) {
             assert!(
                 !in_core && !in_scoped && !in_aux,
@@ -287,8 +288,7 @@ fn only_modules_declared_for_tests_are_left_out() {
         assert!(!test_only(&src, name), "{name}");
     }
     let sources = leila_shader::sources();
-    let tests = std::fs::read_to_string(src.join("emit/buffer_tests.rs")).unwrap();
-    assert!(!sources.iter().any(|s| *s == tests), "buffer tests in the translator's key");
+    assert!(!sources.contains(&"emit/buffer_tests.rs"), "buffer tests in the translator's sources");
 }
 
 const UNHASHED_SWITCHES: &[(&str, &str)] = &[
@@ -298,6 +298,7 @@ const UNHASHED_SWITCHES: &[(&str, &str)] = &[
     ("LEILA_CUBE_ARRAYS", "keyed per program by emit::cube_array::keyed through rules_for"),
     ("LEILA_WIDE_VIEWS", "keyed per program by emit::promote::wide_views::keyed through rules_for"),
     ("LEILA_UNIFORM_JOINS", "keyed per program by emit::uniform_joins::keyed through rules_for"),
+    ("LEILA_TUNED", "keyed per program by emit::tuned::keyed through rules_for"),
     ("LEILA_BRANCH_GRADIENTS", "keyed per program by emit::branch_gradients::keyed through rules_for"),
     ("LEILA_D3D12_DEBUG", "host test runner"),
     ("LEILA_TEST_GBV", "host test runner"),
@@ -359,4 +360,3 @@ fn switches_lists_every_env_switch_the_translator_reads() {
     }
     assert!(!read.is_empty());
 }
-

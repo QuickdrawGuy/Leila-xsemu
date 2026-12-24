@@ -7,6 +7,10 @@ use ureq::ResponseExt;
 pub const STREAMLINE_TAG: &str = "v2.14.16";
 pub const MFG_UNLOCKER_VERSION: &str = "v1.7.2";
 pub const MFG_UNLOCKER_DLL: &str = "MFGUnlocker.dll";
+pub const XESS_TAG: &str = "v3.0.2";
+pub const XESS_DLL: &str = "libxess.dll";
+const XESS_DLL_SIZE: u64 = 77_795_704;
+const XESS_ZIP_SHA256: &str = "88b8a373f30e33f3558a77a93e634f11b8132fc3047ea1a8edeead32b8471990";
 const MFG_UNLOCKER_ZIP_SHA256: &str = "e002d624e3e7ba5cedab7211043c096fe8f555c30ff43500235a0686c7893f22";
 const MFG_UNLOCKER_DLL_SHA256: &str = "a9b1c01727fa72763bef8f604e44ec165ce1c98272de00719572b766a11cf28f";
 const STREAMLINE_FILES: [(&str, u64); 8] = [
@@ -394,6 +398,56 @@ pub fn mfg_unlocker(dir: &Path, report: &mut dyn FnMut(u64, u64) -> bool) -> Res
     checked
 }
 
+pub fn xess_ready(dir: &Path) -> bool {
+    std::fs::metadata(dir.join(XESS_DLL)).is_ok_and(|m| m.len() == XESS_DLL_SIZE)
+}
+
+fn xess_wanted(name: &str) -> Option<&'static str> {
+    let lower = name.to_lowercase().replace('\\', "/");
+    if lower == "bin/libxess.dll" || lower.ends_with("/bin/libxess.dll") {
+        return Some(XESS_DLL);
+    }
+    (lower.rsplit('/').next() == Some("license.txt") && lower.matches('/').count() <= 1).then_some("xess.license.txt")
+}
+
+pub fn xess(dir: &Path, report: &mut dyn FnMut(u64, u64) -> bool) -> Result<(), String> {
+    if xess_ready(dir) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let zip_path = dir.join("xess-sdk.zip");
+    let number = XESS_TAG.trim_start_matches('v');
+    file(&format!("https://github.com/intel/xess/releases/download/{XESS_TAG}/XeSS_SDK_{number}.zip"), &zip_path, report)?;
+    let checked = (|| {
+        if sha256(&zip_path)? != XESS_ZIP_SHA256 {
+            return Err("the XeSS download is not Intel's own file".to_string());
+        }
+        let archive = std::fs::File::open(&zip_path).map_err(|e| e.to_string())?;
+        let mut archive = zip::ZipArchive::new(archive).map_err(|e| e.to_string())?;
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+            let Some(name) = xess_wanted(entry.name()) else { continue };
+            let part = dir.join(format!("{name}.part"));
+            let mut out = std::fs::File::create(&part).map_err(|e| e.to_string())?;
+            std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            out.flush().map_err(|e| e.to_string())?;
+            drop(out);
+            let to = dir.join(name);
+            let _ = std::fs::remove_file(&to);
+            std::fs::rename(&part, &to).map_err(|e| e.to_string())?;
+        }
+        if xess_ready(dir) { Ok(()) } else { Err(format!("{XESS_DLL} is not in the release")) }
+    })();
+    let _ = std::fs::remove_file(&zip_path);
+    checked
+}
+
+#[cfg(test)]
+pub fn fake_xess(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::File::create(dir.join(XESS_DLL)).unwrap().set_len(XESS_DLL_SIZE).unwrap();
+}
+
 pub fn file(url: &str, to: &Path, report: &mut dyn FnMut(u64, u64) -> bool) -> Result<(), String> {
     let mut response = agent().get(url).call().map_err(unreachable)?;
     let total = response
@@ -441,6 +495,15 @@ mod tests {
         assert_eq!(wanted("bin/x64/nvngx_dlss.license.txt").as_deref(), Some("nvngx_dlss.license.txt"));
         assert_eq!(wanted("streamline-sdk/bin/x64/nvngx_dlssd.dll").as_deref(), Some("nvngx_dlssd.dll"));
         assert_eq!(wanted("bin/x64/development/nvngx_dlssd.dll"), None);
+    }
+
+    #[test]
+    fn picks_the_xess_files() {
+        assert_eq!(xess_wanted("XeSS_SDK_3.0.2/bin/libxess.dll"), Some(XESS_DLL));
+        assert_eq!(xess_wanted("bin\\libxess.dll"), Some(XESS_DLL));
+        assert_eq!(xess_wanted("LICENSE.txt"), Some("xess.license.txt"));
+        assert_eq!(xess_wanted("bin/libxess_dx11.dll"), None);
+        assert_eq!(xess_wanted("samples/third/LICENSE.txt"), None);
     }
 
     #[test]

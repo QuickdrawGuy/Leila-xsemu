@@ -435,7 +435,7 @@ pub(crate) fn log(frames: f64) {
     );
     #[cfg(not(feature = "diagnostics"))]
     let untouched = "";
-    tracing::debug!(
+    let said = || format!(
         "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \
          {} alive, {free} of them reset and free; host lists not sent as they held nothing {:.1}{untouched}",
         used as f64 / frames,
@@ -445,4 +445,9 @@ pub(crate) fn log(frames: f64) {
         COUNTS[ALIVE].load(Relaxed),
         skipped as f64 / frames,
     );
+    if crate::feed::clock_log() {
+        tracing::info!("{}", said());
+    } else {
+        tracing::debug!("{}", said());
+    }
 }

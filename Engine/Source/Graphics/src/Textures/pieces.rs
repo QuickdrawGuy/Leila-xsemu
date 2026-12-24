@@ -428,7 +428,10 @@ impl State {
 
     fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
         let made = match made {
-            Some(Made::Own(buffer, data)) => return Ok(((buffer, 0, data), None)),
+            Some(Made::Own(buffer, data)) => {
+                crate::traffic::add(crate::traffic::PIECES, len);
+                return Ok(((buffer, 0, data), None));
+            }
             made => made,
         };
         if len > OWN_UPLOAD {
@@ -446,6 +449,7 @@ impl State {
         let a = self.upload.as_mut().ok_or(Want::Upload)?;
         let at = a.used;
         a.used += len16;
+        crate::traffic::add(crate::traffic::PIECES, len16);
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
 }

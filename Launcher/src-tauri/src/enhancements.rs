@@ -156,7 +156,8 @@ impl Panel {
         if !blocked.contains_key(&RayRegen) {
             presets.insert(Preset::Amd, Selection::from([RayRegen]));
         }
-        let current = presets.iter().find_map(|(&p, values)| (*values == enabled).then_some(p));
+        let extras: Selection = enabled.iter().copied().filter(|&f| f != UltraQuality).collect();
+        let current = presets.iter().find_map(|(&p, values)| (*values == extras).then_some(p));
         Self { enabled, blocked, presets, current }
     }
 
@@ -166,6 +167,7 @@ impl Panel {
         match change {
             Change::Preset(p) => {
                 next = self.presets.get(&p).ok_or("Preset unavailable on this PC.")?.clone();
+                next.extend(self.enabled.get(&UltraQuality));
             }
             Change::Toggle(f, on) => {
                 if on && self.blocked.contains_key(&f) {

@@ -11,7 +11,7 @@ export function Credits({ onClose }: { onClose: () => void }) {
     <Dialog title="Credits" onClose={onClose}>
       <div className="dialog-body">
         <div>
-          <span className="kicker">Leila v2.2</span>
+          <span className="kicker">Leila v2.3</span>
           <h3 style={{ fontSize: 26, fontWeight: 650, letterSpacing: -0.8, marginTop: 8 }}>
             tshado<span className="accent">.</span>
           </h3>

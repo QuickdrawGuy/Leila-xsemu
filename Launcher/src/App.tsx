@@ -310,7 +310,7 @@ export default function App() {
       `${versionName(view.appVersion)} · engine ${view.engineBuild || view.engineVersion || "missing"}`,
       spec?.os, spec?.cpu,
       `${spec?.gpu?.name ?? "Unknown GPU"} · ${spec?.gpu?.vramMb ?? "?"} MB VRAM${spec?.gpu?.sharedMb ? ` · ${spec?.gpu?.sharedMb} MB shared` : ""} · ${spec?.ramMb ?? "?"} MB RAM`,
-      `${view.presets?.current ?? o.preset} · ${o.console} · ${o.resolution} · RT moving ${o.rtShadows} · textures -${o.textureDetail}`,
+      `${view.presets?.current ?? o.preset} · ${o.console} · ${o.resolution} · RT moving ${o.graphics.levels?.rt_dynamic_shadows ?? o.rtShadows} · textures -${o.textureDetail}`,
       `${mode.up} ${o.dlss} · FG ${mode.times ? mode.kind + " " + mode.times + "x" : "off"}`,
       status.state === "error" && status.message,
     ];
@@ -359,12 +359,12 @@ export default function App() {
     }
   };
 
-  const applyRecommended = async (tier?: string) => {
+  const resetOptions = async () => {
     try {
       await saving.current;
-      changeOptions(await api.recommended(tier));
+      presetApplied(await api.presetsReset());
       await saving.current;
-      setNotice(tier === "reset" ? "Options reset for this PC" : "Suggested settings applied");
+      setNotice("Options reset for this PC. Undo under Preset brings the old ones back.");
     } catch (e) {
       setProblem(String(e));
     }
@@ -448,7 +448,7 @@ export default function App() {
                         const pc = view.config.myPc;
                         if (pc) void applyComputer({ ...pc, focus: focus ?? pc.focus }).catch(e => setProblem(String(e)));
                       }}
-                      onRecommended={(tier) => void applyRecommended(tier)}
+                      onReset={() => void resetOptions()}
                       flush={flush}
                       locked={status.state === "running" || status.state === "preparing"}
                       onCopy={() => void diagnostics()}

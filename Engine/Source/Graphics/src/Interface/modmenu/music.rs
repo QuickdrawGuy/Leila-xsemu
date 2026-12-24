@@ -1,4 +1,3 @@
-
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -375,7 +374,7 @@ pub fn set_game_dir(dir: &Path, image: usize) {
     IMAGE.store(image, Ordering::Relaxed);
 }
 
-fn store() -> PathBuf {
+pub(super) fn store() -> PathBuf {
     if cfg!(test) {
         return std::env::temp_dir().join(format!("leila-music-test-{}", std::process::id()));
     }
@@ -886,5 +885,3 @@ mod out {
         Err("no sound out here".into())
     }
 }
-
-

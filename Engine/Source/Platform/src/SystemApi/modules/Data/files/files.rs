@@ -656,6 +656,7 @@ pub extern "system" fn ReadFile(
         (done, unsafe { GetLastError() })
     };
     if done == 0 && error == ERROR_IO_PENDING {
+        leila_gpu::kernel_writes_later(buffer as usize, len as usize);
         static PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = PENDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n.is_power_of_two() {

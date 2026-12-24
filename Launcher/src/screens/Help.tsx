@@ -10,9 +10,11 @@ const faq: [title: string, answer: string, id?: string][] = [
   ["How do I update Leila?",
     "The version shows at the bottom of the left rail. A new version keeps its own files and never touches an older one, and your saves come with you. News is under Library → Community."],
   ["Which preset should I pick?",
-    "High is the default and gives the full Series S console picture. If your PC struggles, pick a lighter preset: each one says what it gives up. Leila marks the one it suggests for your PC, but the choice is yours. Undo brings back your previous setup."],
+    "Quality shows the world of the Series S and suits most cards with 8 GB of video memory or more. Quality Light looks close to it and leaves 8 GB cards more room, and there are presets for 6 GB and 4 GB cards. For more speed try Balanced, Performance or Max FPS. Maximum is only for the strongest PCs. Each preset says what it is best for and what it gives up. Leila marks the one it suggests for your PC, but the choice is yours. Undo brings back your previous setup."],
   ["How do I turn on DLSS, FSR or frame generation?",
-    "Open Settings → Upscaling & frame generation. Auto picks DLSS on NVIDIA RTX cards and FSR on others. Frame generation adds in-between frames for smoother motion. Controls still react at the normal speed."],
+    "Open Settings → Upscaling & frame generation. Auto picks DLSS on NVIDIA RTX cards and FSR on others. Frame generation adds in-between frames for smoother motion. Controls still react at the normal speed. On a new setup it starts on with Quality Light and off with Quality."],
+  ["How do I turn on anisotropic filtering (16x)?",
+    "Open Settings → Graphics and find Anisotropic filtering under Textures. 16x keeps roads, pavements and walls sharp farther away and costs a little speed. The Maximum preset already uses it. If you change it, Leila shows your preset as Custom."],
   ["Where are my saves? How do I move my progress?",
     "Settings → Share and back up shows where your saves are. Close the game first. Find saves on this PC lists other installs it can copy from, or you can pick a ZIP or folder. Your saves are backed up before every import and every start."],
   ["How do I use a controller or change keys?",
@@ -48,7 +50,7 @@ export function Help({ topic, onOpen, onCopy, onCheck }: { topic: string; onOpen
         <p className="muted">Copies your hardware, Leila version, settings and the latest error so you can share them. Nothing is sent.</p>
       </section>
       <section className="panel questions">
-        <label><Search size={16} /><input type="search" aria-label="Search help" placeholder="Search setup, presets, saves…" value={query} onChange={e => setQuery(e.target.value)} /><span>{matches.length} topics</span></label>
+        <label><Search size={16} /><input type="search" aria-label="Search help" placeholder="Search setup, presets, saves…" value={query} onChange={e => setQuery(e.target.value)} /><span>{matches.length} {matches.length === 1 ? "topic" : "topics"}</span></label>
         {!matches.length && <p>No matching topics. Try “preset”, “controller” or “saves”.</p>}
         {matches.map(([title, answer, id]) => <details key={title} ref={id && id === topic ? spotted : undefined} open={!!id && id === topic} tabIndex={-1}>
           <summary>{title}<ChevronDown size={16} /></summary>

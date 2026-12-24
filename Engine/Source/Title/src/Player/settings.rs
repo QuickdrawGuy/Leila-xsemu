@@ -37,6 +37,9 @@ pub enum Target {
     NvapiCvv,
     FirstPerson,
     FsrRayRegeneration,
+    DrawScale,
+    CrowdDensity,
+    TrafficDensity,
     Language,
     OutputSize { width_at: usize, height_at: usize },
 }
@@ -72,6 +75,7 @@ impl Target {
             Target::RrPreset => Some("F"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
+            Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
             Target::FsrRayRegeneration => Some("off"),
@@ -80,7 +84,7 @@ impl Target {
 
     pub const fn in_block(self) -> bool {
         match self {
-            Target::Field { .. } | Target::OutputSize { .. } => true,
+            Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => true,
             Target::UpscalerScale
             | Target::Reflex
             | Target::AntiLag2
@@ -107,6 +111,8 @@ impl Target {
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::FsrRayRegeneration
+            | Target::CrowdDensity
+            | Target::TrafficDensity
             | Target::Language => false,
         }
     }
@@ -173,6 +179,10 @@ const UNIT: &[Choice] = &[
     c("0.96", 0.96), c("0.97", 0.97), c("0.98", 0.98), c("0.99", 0.99), c("1.00", 1.00),
 ];
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
+
+const DENSITY: &[Choice] = &[
+    c("0%", 0.0), c("25%", 0.25), c("40%", 0.4), c("50%", 0.5), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.5),
+];
 
 const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
@@ -733,6 +743,36 @@ pub const SETTINGS: &[Setting] = &[
         target: field(0x664, Kind::U32),
         choices: &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
         when: When::Reset,
+        env: None,
+    },
+    Setting {
+        key: "draw_scale",
+        page: Page::Untested,
+        label: "Draw distance",
+        about: "How far away objects and grass are shown in full detail. Lower is lighter on your PC, but things in the distance look simpler, appear later, and the smallest ones are left out.",
+        target: Target::DrawScale,
+        choices: &[c("50%", 0.5), c("60%", 0.6), c("70%", 0.7), c("80%", 0.8), c("90%", 0.9), c("100%", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "crowd_density",
+        page: Page::Untested,
+        label: "People on the streets",
+        about: "How many people walk around. 100% is the game's own number. Lower is lighter on your PC, but the streets look emptier. Missions keep their people.",
+        target: Target::CrowdDensity,
+        choices: DENSITY,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "traffic_density",
+        page: Page::Untested,
+        label: "Cars on the road",
+        about: "How many cars drive around. 100% is the game's own number. Lower is lighter on your PC, but the roads look emptier. Parked cars and cars in missions stay.",
+        target: Target::TrafficDensity,
+        choices: DENSITY,
+        when: When::Now,
         env: None,
     },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),

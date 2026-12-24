@@ -26,7 +26,8 @@ pub(super) fn keyed(digest: [u8; 32], hash: u64) -> [u8; 32] {
 
 fn moved(digest: [u8; 32]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(&digest).update(crate::SCOPED_UNIFORM_JOINS.as_bytes());
+    h.update(&digest);
+    crate::identity::UNIFORM_JOINS.feed(&mut h);
     *h.finalize().as_bytes()
 }
 

@@ -432,6 +432,12 @@ pub fn locked(lock: Lock) {
         crate::copyback::readbacks::locked(&rb, lock.mode == 1);
         return;
     }
+    if crate::shadow::compares_wait()
+        && lock.mode != 1
+        && let Some(object) = lock_object_any(&lock)
+    {
+        crate::shadow::lock_opens(&object);
+    }
     if let Some(object) = lock_object(&lock) {
         if lock.mode == 1 {
             object.leave(crate::bufobj::Leave::ReadLock);

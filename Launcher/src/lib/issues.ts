@@ -24,7 +24,7 @@ const ISSUES: Issue[] = [
   {
     id: "blurry",
     title: "The picture goes blurry for a moment",
-    text: "This switch may help. FPS may drop a little.",
+    text: "This switch may help. It turns off the blur of things that are out of focus.",
     action: "Show fix",
     target: { to: "fix", id: "LEILA_DOF" },
   },
@@ -38,9 +38,9 @@ const ISSUES: Issue[] = [
   {
     id: "water",
     title: "Coloured edges or specks on water",
-    text: "Try this switch first, then the ones below it.",
+    text: "Leila already cleans the water. If you still see this, one of these switches may help.",
     action: "Show fix",
-    target: { to: "fix", id: "LEILA_WATER_UNWRITTEN" },
+    target: { to: "fix", id: "LEILA_FIX_SHORELINE" },
   },
   {
     id: "fps",

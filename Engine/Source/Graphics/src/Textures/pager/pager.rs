@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::{self, Relaxed}};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 mod relief;
@@ -157,6 +157,86 @@ fn elastic_budget(budget: u64, need: u64, available: u64) -> Option<u64> {
     }
     let grant = need.checked_next_multiple_of(0x1_0000)?;
     (grant <= available).then(|| budget.saturating_add(grant))
+}
+
+fn warm_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let configured = *ON.get_or_init(|| {
+        let on = leila_core::switch::on("LEILA_ARENA_WARM");
+        tracing::info!(on, "streamed memory: pages given back kept for their next owner (LEILA_ARENA_WARM)");
+        on
+    });
+    configured != crate::flip::on(crate::flip::ARENA_WARM)
+}
+
+const KEPT_MOST: usize = 1024;
+const DRAINED_AT_ONCE: usize = 64;
+pub(crate) static WARM_HANDED: AtomicBool = AtomicBool::new(false);
+static KEPT: RwLock<BTreeSet<u32>> = RwLock::new(BTreeSet::new());
+static KEPT_NOW: AtomicUsize = AtomicUsize::new(0);
+
+fn change_kept(change: impl FnOnce(&mut BTreeSet<u32>)) {
+    let mut kept = KEPT.write().unwrap_or_else(|e| e.into_inner());
+    change(&mut kept);
+    KEPT_NOW.store(kept.len(), Ordering::Release);
+}
+
+#[inline]
+pub(crate) fn gone(at: usize, len: usize) -> bool {
+    KEPT_NOW.load(Ordering::Acquire) != 0 && len != 0 && gone_slow(at, len)
+}
+
+#[cold]
+fn gone_slow(at: usize, len: usize) -> bool {
+    let size = ARENA[1].load(Ordering::Acquire);
+    let base = ARENA[0].load(Relaxed);
+    let (first, last) = (at.max(base), at.saturating_add(len - 1).min(base.saturating_add(size).saturating_sub(1)));
+    if size == 0 || first > last {
+        return false;
+    }
+    let page = |a: usize| u32::try_from((a - base) / PAGE).unwrap_or(u32::MAX);
+    KEPT.read().unwrap_or_else(|e| e.into_inner()).range(page(first)..=page(last)).next().is_some()
+}
+
+fn runs_by_kept(kept: &BTreeSet<u32>, page: u32, pages: u32) -> Vec<(u32, u32, bool)> {
+    let mut runs: Vec<(u32, u32, bool)> = Vec::new();
+    for p in page..page.saturating_add(pages) {
+        let is = kept.contains(&p);
+        match runs.last_mut() {
+            Some((_, n, was)) if *was == is => *n += 1,
+            _ => runs.push((p, 1, is)),
+        }
+    }
+    runs
+}
+
+fn runs_of(pages: &BTreeSet<u32>) -> Vec<(u32, u32)> {
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for &p in pages {
+        match runs.last_mut() {
+            Some((at, n)) if *at + *n == p => *n += 1,
+            _ => runs.push((p, 1)),
+        }
+    }
+    runs
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum Storage {
+    Read = 0,
+    Copied,
+    Held,
+    Between,
+    Decoded,
+    Zeroed,
+}
+
+pub(crate) const STORAGES: usize = Storage::Zeroed as usize + 1;
+
+#[inline]
+pub fn storage_moved(what: Storage, bytes: usize) {
+    crate::traffic::add(crate::traffic::STORAGE + what as usize, bytes as u64);
 }
 
 static IN_FLIGHT: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
@@ -635,6 +715,7 @@ pub fn open(base: usize, len: usize) {
     ARENA[0].store(base, Relaxed);
     ARENA[1].store(arena_len, Ordering::Release);
     RESERVED.store(len, Ordering::Release);
+    change_kept(BTreeSet::clear);
     *state() = Some(State::new(base, pages));
     lower_budget();
     tracing::debug!(
@@ -1111,8 +1192,9 @@ impl State {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else {
-            self.decommit(page, committed);
+            Self::let_go(self.base, page, committed);
             self.buddy.give(page, order);
+            self.drain();
         }
     }
 
@@ -1123,13 +1205,81 @@ impl State {
             resting,
             |page, order| Self::written_at(base, page, order),
             |page, order, committed| {
-                Self::decommit_at(base, page, committed);
+                Self::let_go(base, page, committed);
                 buddy.give(page, order);
             },
         );
     }
 
     fn commit(&self, page: u32, pages: u32) -> bool {
+        self.drain();
+        if KEPT_NOW.load(Relaxed) == 0 {
+            return self.commit_new(page, pages);
+        }
+        let runs = runs_by_kept(&KEPT.read().unwrap_or_else(|e| e.into_inner()), page, pages);
+        for (at, n, kept) in runs {
+            if kept {
+                self.hand_kept(at, n);
+            } else if !self.commit_new(at, n) {
+                Self::decommit_at(self.base, page, at - page);
+                Self::give_back(self.base, usize::MAX, false);
+                return self.commit_new(page, pages);
+            }
+        }
+        true
+    }
+
+    fn hand_kept(&self, page: u32, pages: u32) {
+        let started = std::time::Instant::now();
+        let len = pages as usize * PAGE;
+        unsafe { std::ptr::write_bytes(self.address(page) as *mut u8, 0, len) };
+        change_kept(|kept| {
+            (page..page + pages).for_each(|p| {
+                kept.remove(&p);
+            })
+        });
+        add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
+        crate::traffic::add(crate::traffic::ARENA_WARM, len as u64);
+        WARM_HANDED.store(true, Relaxed);
+    }
+
+    fn let_go(base: usize, page: u32, pages: u32) {
+        if warm_on() {
+            Self::keep(base, page, pages, KEPT_MOST);
+        } else {
+            Self::decommit_at(base, page, pages);
+        }
+    }
+
+    fn keep(base: usize, page: u32, pages: u32, most: usize) {
+        let fit = pages.min(u32::try_from(most).unwrap_or(u32::MAX));
+        Self::decommit_at(base, page + fit, pages - fit);
+        change_kept(|kept| kept.extend(page..page + fit));
+        Self::give_back(base, KEPT_NOW.load(Relaxed).saturating_sub(most), true);
+    }
+
+    fn give_back(base: usize, n: usize, highest: bool) {
+        if n == 0 {
+            return;
+        }
+        let out: BTreeSet<u32> = {
+            let kept = KEPT.read().unwrap_or_else(|e| e.into_inner());
+            if highest { kept.iter().rev().take(n).copied().collect() } else { kept.iter().take(n).copied().collect() }
+        };
+        for (at, pages) in runs_of(&out) {
+            Self::decommit_at(base, at, pages);
+        }
+        change_kept(|kept| kept.retain(|p| !out.contains(p)));
+    }
+
+    fn drain(&self) {
+        if KEPT_NOW.load(Relaxed) == 0 || warm_on() {
+            return;
+        }
+        Self::give_back(self.base, DRAINED_AT_ONCE, false);
+    }
+
+    fn commit_new(&self, page: u32, pages: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
         let _zone = leila_tracy::zone_fine!("streamed: arena pages committed");
         let started = std::time::Instant::now();
@@ -1152,12 +1302,9 @@ impl State {
         }
         add(COMMITS, 1);
         CHURN[0].fetch_add(len as u64, Relaxed);
+        crate::traffic::add(crate::traffic::ARENA_NEW, len as u64);
         COMMITTED.fetch_add(len as u64, Relaxed);
         true
-    }
-
-    fn decommit(&self, page: u32, pages: u32) {
-        Self::decommit_at(self.base, page, pages);
     }
 
     fn decommit_at(base: usize, page: u32, pages: u32) {
@@ -2820,6 +2967,95 @@ mod tests {
         let waited = waiter.join();
         assert!(waited < Duration::from_secs(1), "notify_freed should wake parked waiter promptly (waited {waited:?})");
         assert_all_waiters_zero();
+    }
+
+    #[test]
+    fn a_range_is_split_where_kept_pages_begin_and_end() {
+        let kept = BTreeSet::from([3, 4, 7]);
+        assert_eq!(runs_by_kept(&kept, 2, 6), [(2, 1, false), (3, 2, true), (5, 2, false), (7, 1, true)]);
+        assert_eq!(runs_by_kept(&kept, 3, 2), [(3, 2, true)]);
+        assert_eq!(runs_by_kept(&BTreeSet::new(), 0, 4), [(0, 4, false)]);
+        assert!(runs_by_kept(&kept, 3, 0).is_empty());
+        assert_eq!(runs_of(&kept), [(3, 2), (7, 1)]);
+        assert!(runs_of(&BTreeSet::new()).is_empty());
+    }
+
+    #[test]
+    fn a_kept_page_is_gone_for_every_reader_and_zero_when_handed_out() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _arena = TestArena::open(8, (8 * PAGE) as u64);
+        let g = state();
+        let s = g.as_ref().unwrap();
+        assert!(s.commit_new(2, 1));
+        let at = s.address(2);
+        unsafe { std::ptr::write_bytes(at as *mut u8, 0x5a, PAGE) };
+        let mut bytes = [1u8; 64];
+        assert!(!gone(at, PAGE) && crate::safecopy::copy_known(at as *const u8, bytes.as_mut_ptr(), 64));
+        assert_eq!(bytes, [0x5a; 64]);
+        change_kept(|kept| kept.extend([2]));
+        assert!(gone(at, 1) && gone(at + PAGE - 1, 1) && gone(at - 1, 2) && gone(0, usize::MAX));
+        assert!(!gone(at, 0) && !gone(at - 1, 1) && !gone(at + PAGE, 1) && !gone(1, 64));
+        assert!(!crate::host::read_title(at as *const u8, &mut bytes));
+        assert!(!crate::safecopy::copy_known(at as *const u8, bytes.as_mut_ptr(), 64));
+        assert!(!crate::texture::committed(at as *const u8, 64));
+        let new = [7u8; 64];
+        assert!(!crate::host::write_mapped(at as *mut u8, new.as_ptr(), 64));
+        for (first, n, kept) in runs_by_kept(&BTreeSet::from([2]), 1, 3) {
+            if kept { s.hand_kept(first, n) } else { assert!(s.commit_new(first, n)) }
+        }
+        assert!(!gone(at, PAGE));
+        assert!(unsafe { std::slice::from_raw_parts(s.address(1) as *const u8, 3 * PAGE) }.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn of_more_pages_than_may_be_kept_the_highest_go_back() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _arena = TestArena::open(16, (16 * PAGE) as u64);
+        let g = state();
+        let s = g.as_ref().unwrap();
+        let there = |p: u32| {
+            let mut byte = 0u8;
+            let mut done = 0;
+            unsafe {
+                windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+                    windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                    s.address(p) as *const _,
+                    (&raw mut byte).cast(),
+                    1,
+                    &mut done,
+                ) != 0
+            }
+        };
+        let kept = || KEPT.read().unwrap_or_else(|e| e.into_inner()).iter().copied().collect::<Vec<_>>();
+        assert!(s.commit_new(0, 12));
+        State::keep(s.base, 8, 2, 3);
+        State::keep(s.base, 1, 2, 3);
+        assert_eq!(kept(), [1, 2, 8]);
+        assert!(there(8) && !there(9));
+        State::keep(s.base, 3, 5, 3);
+        assert_eq!(kept(), [1, 2, 3]);
+        assert!(there(3) && (4..10).all(|p| !there(p)) && there(10));
+        State::give_back(s.base, usize::MAX, false);
+        assert!(kept().is_empty() && (1..4).all(|p| !there(p)) && there(0));
+    }
+
+    #[test]
+    fn with_the_switch_off_nothing_is_kept_and_what_was_goes_back() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _arena = TestArena::open(8, (8 * PAGE) as u64);
+        if warm_on() {
+            return;
+        }
+        let g = state();
+        let s = g.as_ref().unwrap();
+        assert!(s.commit(1, 3));
+        change_kept(|kept| kept.extend([1, 2, 3]));
+        s.drain();
+        assert!(!gone(s.address(1), 3 * PAGE) && !crate::texture::committed(s.address(1) as *const u8, 1));
+        assert!(s.commit(1, 3));
+        State::let_go(s.base, 1, 3);
+        assert!(!crate::texture::committed(s.address(1) as *const u8, 1));
+        assert_eq!(KEPT_NOW.load(Relaxed), 0);
     }
 
     #[test]

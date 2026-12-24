@@ -6,6 +6,10 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::core::Interface;
 
 use crate::host::HostList;
+use crate::waits::{By, Fewer};
+
+mod fewer;
+pub(crate) use fewer::Reads;
 
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
@@ -478,7 +482,10 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
         return;
     }
     match list.cast::<ID3D12GraphicsCommandList7>() {
-        Ok(list7) => record(&list7, &[], barriers),
+        Ok(list7) => {
+            crate::waits::noted(None, By::Passes);
+            record(&list7, &[], barriers);
+        }
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
     }
 }
@@ -1089,6 +1096,14 @@ impl Wait {
         }
     }
 
+    fn by(self) -> By {
+        match self {
+            Wait::ClampAfter => By::Clamp,
+            Wait::CopyBefore | Wait::CopyBetween | Wait::CopyAfter => By::Copy,
+            _ => By::Other,
+        }
+    }
+
     #[cfg(feature = "diagnostics")]
     fn name(self) -> &'static str {
         match self {
@@ -1191,6 +1206,12 @@ pub(crate) fn wait_buffers(
     }
     list.flush_pending_barriers();
     list.noted_barrier();
+    if crate::feed::clock_log_all() {
+        let list7 = list.list7.as_raw() as usize;
+        crate::gapcount::barrier(list7, &[g], 0);
+        crate::gapcount::own(list7);
+    }
+    crate::waits::noted(Some(list), wait.by());
     let group = D3D12_BARRIER_GROUP {
         Type: windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_TYPE_BUFFER,
         NumBarriers: count as u32,
@@ -1216,7 +1237,11 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
+    crate::waits::noted(Some(list), wait.by());
     record(&list.list7, &[wait.global()], &[]);
+    if crate::feed::clock_log_all() {
+        crate::gapcount::own(list.list7.as_raw() as usize);
+    }
 }
 
 pub(crate) const EXPOSURE_SUMS: &str = "214cae4f6e1ef745";
@@ -1260,6 +1285,7 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
         }
         #[cfg(not(feature = "diagnostics"))]
         list.note_program(|| "layer: wait before an exposure dispatch (LEILA_INTEL_EXPOSURE_WAIT)".to_owned());
+        crate::waits::noted(Some(list), By::Other);
         record(&list.list7, &[EXPOSURE_FLUSH], &[]);
     }
     if exposure_waits(asked, crate::host::is_intel_vendor(), hash) {
@@ -1269,6 +1295,7 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
             list.note_op(|| format!("wait (ours, before the exposure histograms' sums): global {}", EXPOSURE_WAIT.text()));
             other_barrier(list);
         }
+        crate::waits::noted(Some(list), By::Other);
         record(&list.list7, &[EXPOSURE_WAIT], &[]);
     }
 }
@@ -1465,26 +1492,28 @@ fn compact_ranges(textures: &mut Vec<Texture>) {
     textures.dedup_by(|next, previous| extend_range(previous, next));
 }
 
-fn lean() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| leila_core::switch::on("LEILA_BARRIER_LEAN"))
-}
-
 static RANGES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 pub(crate) fn report_ranges(frames: f64) {
     let [before, after, reads, resolves] = RANGES.each_ref().map(|n| {
         n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames
     });
-    tracing::info!(lean = lean(), "texture barriers recorded per frame (LEILA_CARD_TIMES): \
+    tracing::info!(lean = Fewer::Ranges.on(), "texture barriers recorded per frame (LEILA_CARD_TIMES): \
         {before:.1} ranges before compaction, {after:.1} sent, including {reads:.1} target to read and {resolves:.1} entering resolve");
 }
 
 fn record_final(list7: &ID3D12GraphicsCommandList7, globals: &[Global], mut textures: std::borrow::Cow<'_, [Texture]>) {
     let before = textures.len();
-    if before > 1 && lean() {
-        compact_ranges(textures.to_mut());
+    if before > 1 && Fewer::Ranges.on() {
+        fewer::merge_ranges(textures.to_mut());
+        Fewer::Ranges.saved(before - textures.len());
     }
+    if !globals.is_empty() && !textures.is_empty() && Fewer::Covered.on() {
+        let there = textures.len();
+        fewer::uncovered(globals, textures.to_mut());
+        Fewer::Covered.saved(there - textures.len());
+    }
+    crate::waits::sent(globals, &textures);
     if before != 0 && crate::cardzones::times() {
         let mut counts = [before, textures.len(), 0, 0];
         for b in textures.iter() {
@@ -1505,6 +1534,9 @@ fn record_final(list7: &ID3D12GraphicsCommandList7, globals: &[Global], mut text
 }
 
 fn record_as_is(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    if crate::feed::clock_log_all() {
+        crate::gapcount::barrier(list7.as_raw() as usize, globals, textures.len());
+    }
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -1544,6 +1576,7 @@ fn subresources_overlap(a: [u32; 6], b: [u32; 6]) -> bool {
 pub(crate) struct Batch {
     globals: Vec<Global>,
     textures: Vec<Texture>,
+    owed: bool,
 }
 
 unsafe impl Send for Batch {}
@@ -1554,6 +1587,7 @@ impl Batch {
     }
 
     pub(crate) fn clear(&mut self) {
+        self.owed = false;
         self.globals.clear();
         self.textures.clear();
     }
@@ -1599,7 +1633,38 @@ impl Batch {
         true
     }
 
+    pub(crate) fn owe(&mut self, list7: &ID3D12GraphicsCommandList7) -> Option<u64> {
+        let dropped = self.drop_waits()?;
+        if !self.textures.is_empty() {
+            record(list7, &[], &self.textures);
+            self.textures.clear();
+        }
+        Some(dropped)
+    }
+
+    fn drop_waits(&mut self) -> Option<u64> {
+        let argument = |access: [u32; 2]| access[1] & ACCESS_INDIRECT_ARGUMENT != 0;
+        if self.globals.iter().any(|g| argument(g.access)) || self.textures.iter().any(|t| argument(t.access)) {
+            return None;
+        }
+        let held = self.globals.len() + self.textures.len();
+        self.globals.clear();
+        self.textures.retain(|t| t.layout[0] != t.layout[1] || t.flags != 0);
+        let dropped = held - self.textures.len();
+        self.owed |= dropped != 0;
+        Some(dropped as u64)
+    }
+
+    pub(crate) fn pay(&mut self, list7: &ID3D12GraphicsCommandList7) {
+        self.owed = true;
+        self.record(list7);
+        self.clear();
+    }
+
     pub(crate) fn record(&self, list7: &ID3D12GraphicsCommandList7) {
+        if self.owed {
+            record(list7, &[FULL], &[]);
+        }
         if !self.is_empty() {
             record(list7, &self.globals, &self.textures);
         }
@@ -1647,6 +1712,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> Re
         if read.textures.iter().any(|t| t.flags & 1 != 0 || t.layout.contains(&LAYOUT_UNDEFINED)) {
             list.note_gpu_work();
         }
+        fewer::title(list, read);
         let has_twins = !read.twins.is_empty();
         if has_twins {
             list.flush_pending_barriers();
@@ -1667,6 +1733,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> Re
             list.noted_barrier();
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
+            crate::waits::noted(Some(list), By::Own);
             unsafe { list.list.ResourceBarrier(&barriers) };
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
@@ -1675,9 +1742,15 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> Re
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            if crate::perf_flags::coalesce_list_barriers() && !has_twins {
+            let hold = crate::perf_flags::coalesce_list_barriers()
+                || crate::flip::on(crate::flip::DROP_UAV_WAITS)
+                    && list.in_plain_run()
+                    && !read.textures.iter().any(|t| t.sync.iter().any(|s| s & SYNC_SPLIT != 0));
+            if hold && !has_twins {
                 list.queue_barriers(&read.kept, &read.textures);
             } else {
+                crate::waits::noted(Some(list), By::Title);
+                list.flush_pending_barriers();
                 record(&list.list7, &read.kept, &read.textures);
             }
             #[cfg(feature = "diagnostics")]
@@ -1745,6 +1818,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
+    crate::waits::noted(Some(list), By::TitleSync);
     record(&list.list7, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
@@ -2720,6 +2794,32 @@ mod tests {
         assert!(reverse.try_merge(&[FULL], &[]));
         assert!(reverse.try_merge(&[narrow], &[]));
         assert_eq!(reverse.globals, vec![FULL]);
+    }
+
+    #[test]
+    fn dropped_waits_leave_changes_of_layout_and_are_owed() {
+        let wait = Global { sync: [SYNC_COMPUTE_SHADING; 2], access: [ACCESS_UNORDERED_ACCESS; 2] };
+        let texture = |layout: [u32; 2]| Texture {
+            sync: [SYNC_COMPUTE_SHADING; 2],
+            access: [ACCESS_UNORDERED_ACCESS; 2],
+            layout,
+            resource: std::ptr::null_mut(),
+            sub: WHOLE,
+            flags: 0,
+        };
+        let mut batch = Batch { globals: vec![wait], textures: vec![texture([3, 3]), texture([3, 5])], owed: false };
+        assert_eq!(batch.drop_waits(), Some(2));
+        assert!(batch.owed && batch.globals.is_empty());
+        assert_eq!(batch.textures.len(), 1);
+        assert_eq!(batch.textures[0].layout, [3, 5]);
+        assert_eq!(batch.drop_waits(), Some(0));
+        assert!(batch.owed);
+        batch.clear();
+        assert!(!batch.owed);
+        let argument = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT], access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT] };
+        let mut batch = Batch { globals: vec![wait, argument], ..Batch::default() };
+        assert_eq!(batch.drop_waits(), None);
+        assert!(!batch.owed && batch.globals.len() == 2);
     }
 
     #[test]

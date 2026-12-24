@@ -12,9 +12,13 @@ fn switch(name: &str) -> bool {
     })
 }
 
+pub(crate) fn memo_answered() -> bool {
+    MEMO_COUNTS[0].load(Ordering::Relaxed) != 0
+}
+
 fn pre_builder_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
+    crate::flip::on(crate::flip::RT_LEAN) || *ON.get_or_init(|| {
         let on = switch("LEILA_RT_PREBUILD_MEMO");
         tracing::info!(on, "ray tracing: prebuild shape memo (LEILA_RT_PREBUILD_MEMO)");
         on
@@ -23,7 +27,7 @@ fn pre_builder_on() -> bool {
 
 fn one_read_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
+    crate::flip::on(crate::flip::RT_LEAN) || *ON.get_or_init(|| {
         let on = switch("LEILA_RT_ONE_READ");
         tracing::info!(on, "ray tracing: single contiguous header/geometry reads (LEILA_RT_ONE_READ)");
         on

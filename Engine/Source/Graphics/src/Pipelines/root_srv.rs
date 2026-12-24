@@ -11,37 +11,6 @@ pub(crate) fn track_views() -> bool {
     *TRACK.get_or_init(|| enabled() || emit::promote::cbv_enabled())
 }
 
-pub(crate) fn hash_original(hash: &mut blake3::Hasher, source: &str) -> bool {
-    if enabled()
-        || !(source.contains("LEILA_ROOT_SRV")
-            || source.starts_with("//! Optional fixed-offset reads"))
-    {
-        return false;
-    }
-    let id = blake3::hash(source.as_bytes()).to_hex();
-    match id.as_str() {
-        "ba6a026350d0dd68c76026133b9ecea8069fa0dbf28a071c5e00d4d03ddf885f" => return true,
-        "5a4cf6c8827f37dc19bdf44f7bfa48476b8c11021fdd7e236f5a29dbd61981cb"
-        | "ac58164dc7610971efa1b62518a9567c88e636e94d6fbf9c2076f063a7465db4"
-        | "6d6fa1402e89b8a7a87c5bb39b0f8751afed010369cb2e98d6a4dfd771fb1e79"
-        | "fd2a064af442dddc04daa2497432b2717b6c59eecc3cc530d6cc080af5ec3080" => {}
-        _ => return false,
-    }
-    let mut skip = false;
-    let mut original = String::with_capacity(source.len());
-    for line in source.split_inclusive('\n') {
-        match line.trim() {
-            "// LEILA_ROOT_SRV begin" => skip = true,
-            "// LEILA_ROOT_SRV end" => skip = false,
-            s if skip || s.ends_with("// LEILA_ROOT_SRV") => {}
-            _ => original.push_str(line),
-        }
-    }
-    hash.update(&(original.len() as u64).to_le_bytes());
-    hash.update(original.as_bytes());
-    true
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Raw {
     pub(crate) gpu: u64,

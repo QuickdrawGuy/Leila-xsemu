@@ -1,7 +1,8 @@
 use std::cell::{Cell, RefCell};
 
 use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM};
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM};
 
 use super::{Fallback, GraphicsState, with_rect_fallback};
 
@@ -387,6 +388,50 @@ fn dynamic_depth_bias_value_bounds_match_the_list_api() {
     g.rasterizer.DepthBiasClamp = 0.0;
     g.rasterizer.SlopeScaledDepthBias = f32::INFINITY;
     assert_eq!(g.host_raster(true).1, None);
+}
+
+#[test]
+fn conservative_rasterization_is_for_opaque_sun_casters() {
+    assert!(super::OPAQUE_SUN_CASTERS.is_sorted());
+    let caster = super::OPAQUE_SUN_CASTERS[3];
+    let sun = || GraphicsState { depth_format: DXGI_FORMAT_D16_UNORM, ..Default::default() };
+    let g = sun();
+    let own = g.rasterizer;
+    let wide = g.covering_raster(caster, own).expect("a caster");
+    assert_eq!(wide.ConservativeRaster, D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON);
+    assert_eq!(D3D12_RASTERIZER_DESC { ConservativeRaster: own.ConservativeRaster, ..wide }, own);
+    assert_ne!(g.describe_raster(wide), g.describe_raster(own));
+    assert_eq!(g.describe_raster(own), g.describe());
+
+    assert!(g.covering_raster("922e1d0ee1e19a85", own).is_none());
+    let wire = D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_WIREFRAME, ..own };
+    assert!(g.covering_raster(caster, wire).is_none());
+    let mut other = sun();
+    other.targets.NumRenderTargets = 1;
+    assert!(other.covering_raster(caster, own).is_none());
+    let mut other = sun();
+    other.depth_format = DXGI_FORMAT_D32_FLOAT;
+    assert!(other.covering_raster(caster, own).is_none());
+    let mut other = sun();
+    other.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    assert!(other.covering_raster(caster, own).is_none());
+}
+
+#[test]
+fn a_widened_caster_keeps_its_dynamic_depth_bias() {
+    let mut g = GraphicsState { depth_format: DXGI_FORMAT_D16_UNORM, ..Default::default() };
+    g.rasterizer.DepthBias = -16;
+    let (raster, bias) = g.host_raster(true);
+    let wide = g.covering_raster(super::OPAQUE_SUN_CASTERS[0], raster).expect("a caster");
+    assert_eq!((wide.DepthBias, bias), (0, Some([-16.0, 0.0, 0.0])));
+}
+
+#[test]
+fn conservative_rasterization_needs_tier_2() {
+    assert!(!super::covers_exactly(D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED));
+    assert!(!super::covers_exactly(D3D12_CONSERVATIVE_RASTERIZATION_TIER_1));
+    assert!(super::covers_exactly(D3D12_CONSERVATIVE_RASTERIZATION_TIER_2));
+    assert!(super::covers_exactly(D3D12_CONSERVATIVE_RASTERIZATION_TIER_3));
 }
 
 #[test]

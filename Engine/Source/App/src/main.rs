@@ -12,12 +12,16 @@ mod discord;
 mod effects;
 #[path = "Tweaks/hair.rs"]
 mod hair;
+#[path = "Tweaks/rain.rs"]
+mod rain;
 #[path = "Launch/record_room.rs"]
 mod record_room;
 #[path = "Tweaks/weather.rs"]
 mod weather;
 #[path = "Tweaks/weather_chapters.rs"]
 mod weather_chapters;
+#[path = "Tweaks/weather_seasons.rs"]
+mod weather_seasons;
 #[path = "Launch/header.rs"]
 mod header;
 #[path = "Hooks/heap_events.rs"]

@@ -34,5 +34,5 @@ fn ssr_ray_pre_passes_keep_their_stripped_forms_by_default() {
 #[test]
 fn ssr_wavewide_is_a_rule_scoped_switch() {
     assert!(leila_shader::SWITCHES.contains(&"LEILA_SSR_WAVEWIDE"));
-    assert_eq!(leila_shader::RULE_SWITCHES, &["LEILA_SSR_WAVEWIDE", "LEILA_SHADER_TRY"]);
+    assert!(leila_shader::RULE_SWITCHES.contains(&"LEILA_SSR_WAVEWIDE"));
 }

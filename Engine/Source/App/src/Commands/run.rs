@@ -245,7 +245,8 @@ pub fn run(
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hair::install(image.base(), image.info().size_of_image as usize);
     crate::record_room::install(&hash, image.base());
-    crate::weather::install(image.base(), image.info().size_of_image as usize);
+    crate::weather::install(&hash, image.base(), image.info().size_of_image as usize);
+    crate::rain::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::streamed_final(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
@@ -265,12 +266,14 @@ pub fn run(
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
+    leila_hle::population::install(&hash, image.base());
     leila_hle::rr_raw::install(&hash, image.base());
     if build.is_some_and(|b| b.blake3 == leila_game::SERIES_MASTER_HASH) {
         leila_hle::rtultra::install(&hash, image.base());
     }
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
+    crate::hooks::gi_cycle(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     unsafe { leila_hle::mapmouse::install(image.base()) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -1114,28 +1117,82 @@ fn leila_menu(image: &leila_loader::LoadedImage, exe: &Path) {
 #[cfg(windows)]
 fn leila_ask(ask: leila_hle::modmenu::Ask) {
     use leila_hle::modmenu::Ask as A;
-    use leila_loader::leila_actions::{Action, ask as queue};
+    use leila_loader::leila_actions::{Action, Feature as F, ask as queue};
     queue(match ask {
         A::Heal => Action::Heal,
-        A::ClearWanted => Action::ClearWanted,
         A::SetWanted(level) => Action::SetWanted(level),
         A::NeverWanted(on) => Action::NeverWanted(on),
-        A::Vehicle(n) => Action::Vehicle(n),
         A::SetTime(hour, minute) => Action::SetTime(hour, minute),
         A::ClockPaused(on) => Action::ClockPaused(on),
         A::Weather(i) => Action::Weather(i),
         A::WeatherFreeze => Action::WeatherFreeze,
         A::WeatherFree => Action::WeatherFree,
-        A::SavePosition => Action::SavePosition,
-        A::TeleportSaved => Action::TeleportSaved,
-        A::TeleportForward(m) => Action::TeleportForward(m),
+        A::ClearRed => Action::Feature(F::ClearRed),
+        A::ClearAll => Action::Feature(F::ClearAll),
+        A::CleanPlayer => Action::Feature(F::CleanPlayer),
+        A::Keep(keep, on) => Action::Feature(leila_keep(keep, on)),
+        A::FastRun(times) => Action::Feature(F::FastRun(times)),
+        A::CarBoost(times) => Action::Feature(F::CarBoost(times)),
+        A::GameSpeed(percent) => Action::Feature(F::GameSpeed(percent)),
+        A::Gravity(level) => Action::Feature(F::Gravity(level)),
+        A::Traffic(percent) => Action::Feature(F::Density(0, percent)),
+        A::People(percent) => Action::Feature(F::Density(1, percent)),
+        A::ClearArea(m) => Action::Feature(F::ClearArea(m)),
+        A::PutOutFires(m) => Action::Feature(F::PutOutFires(m)),
+        A::Teleport(to) => Action::Feature(F::Teleport(to)),
+        A::TeleportForward(m) => Action::Feature(F::TeleportForward(m)),
+        A::TeleportWaypoint => Action::Feature(F::TeleportWaypoint),
+        A::TeleportUndo => Action::Feature(F::TeleportUndo),
+        A::Spawn { hash, inside, unlocked } => Action::Feature(F::Spawn { hash, inside, unlocked }),
+        A::Preload(hash) => Action::Feature(F::Preload(hash)),
+        A::RepairVehicle => Action::Feature(F::RepairVehicle),
+        A::FlipVehicle => Action::Feature(F::FlipVehicle),
+        A::Refuel => Action::Feature(F::Refuel),
+        A::WashCar => Action::Feature(F::WashCar),
+        A::UnlockCar => Action::Feature(F::UnlockCar),
+        A::RemoveTracker => Action::Feature(F::RemoveTracker),
+        A::GiveWeapon(weapon, ammo) => Action::Feature(F::GiveWeapon(weapon, ammo)),
+        A::RefillAmmo => Action::Feature(F::RefillAmmo),
+        A::AddCash(dollars) => Action::Feature(F::AddCash(dollars)),
+        A::MaxStats(who) => Action::Feature(F::MaxStats(who)),
     });
 }
 
 #[cfg(windows)]
+fn leila_keep(keep: leila_hle::modmenu::Keep, on: bool) -> leila_loader::leila_actions::Feature {
+    use leila_hle::modmenu::Keep as K;
+    use leila_loader::leila_actions::{Feature as F, Switch as S};
+    let switch = match keep {
+        K::Invincible => return F::Invincible(on),
+        K::CarIndestructible => return F::CarIndestructible(on),
+        K::Stats => S::KeepStats,
+        K::Stamina => S::Stamina,
+        K::Focus => S::Focus,
+        K::Ammo => S::Ammo,
+        K::Fuel => S::Fuel,
+        K::Tyres => S::Tyres,
+        K::Nitro => S::Nitro,
+        K::Breath => S::Breath,
+        K::NoRagdoll => S::NoRagdoll,
+        K::Invisible => S::Invisible,
+        K::PeopleFlee => S::PeopleFlee,
+    };
+    F::Switch(switch, on)
+}
+
+#[cfg(windows)]
 fn leila_status() -> leila_hle::modmenu::Status {
+    leila_loader::leila_actions::watch();
     let i = leila_loader::leila_actions::info();
-    leila_hle::modmenu::Status { position: i.position, clock: i.clock, weather: i.weather, wanted: i.wanted }
+    leila_hle::modmenu::Status {
+        position: i.position,
+        clock: i.clock,
+        weather: i.weather,
+        wanted: i.wanted,
+        red: i.red,
+        cash: i.cash,
+        waypoint: i.waypoint,
+    }
 }
 
 #[cfg(test)]

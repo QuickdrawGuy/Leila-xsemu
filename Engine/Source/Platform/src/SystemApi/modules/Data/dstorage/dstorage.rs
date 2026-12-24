@@ -10,6 +10,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use leila_formats::bcpack::{self, Tables};
 use leila_gpu::mips::Destination;
+use leila_gpu::pager::{Storage, storage_moved};
 
 mod destinations;
 mod inflate_cache;
@@ -1404,7 +1405,10 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         } else { None };
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
-                if let Some(data) = &bytes { out.copy_from_slice(&data[..]); }
+                if let Some(data) = &bytes {
+                    out.copy_from_slice(&data[..]);
+                    storage_moved(Storage::Copied, data.len());
+                }
                 else { read_into(request, out)?; }
                 Ok(size)
             })
@@ -1415,6 +1419,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     if let Some(entry) = inflate_cache::serve(request) {
         let entry = entry?;
         stats::timed(Phase::Write, || into_destination(request, into, size, |out| entry.fill(request, out)))?;
+        storage_moved(Storage::Held, size);
         return Ok(Served::Decoded);
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
@@ -1433,6 +1438,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 out[..n].copy_from_slice(&bytes[..n]);
+                storage_moved(Storage::Held, n);
                 Ok(n)
             })
         })?;
@@ -1443,6 +1449,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
             let n = unpack(request, bc, tables, &source, out)?;
+            storage_moved(Storage::Decoded, n);
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
             }
@@ -1556,6 +1563,7 @@ impl ScratchBuf {
             };
         }
         if len > SCRATCH_RETAIN_CAP {
+            storage_moved(Storage::Zeroed, len);
             return Self {
                 buf: vec![0; len],
                 len,
@@ -1576,6 +1584,7 @@ impl ScratchBuf {
                 let target = len.next_power_of_two().min(SCRATCH_RETAIN_CAP);
                 buf = Vec::with_capacity(target);
             }
+            storage_moved(Storage::Zeroed, len - buf.len());
             buf.resize(len, 0);
         }
         Self { buf, len, slot }
@@ -1649,6 +1658,7 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes, HRESULT> {
             ScratchBuf::take(ScratchSlot::Intermediate, request.intermediate_size as usize);
         let n = inflate(&source, packed.as_mut_slice()).map_err(|hr| fail(request, hr, "zlib"))?;
         packed.truncate(n);
+        storage_moved(Storage::Between, n);
         return Ok(SourceBytes::Scratch(packed));
     }
     Ok(source)
@@ -1879,6 +1889,9 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     );
     if let Some(reader) = reader {
         state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
+    }
+    if read.is_ok() {
+        storage_moved(Storage::Read, out.len());
     }
     read
 }

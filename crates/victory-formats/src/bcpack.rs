@@ -31,14 +31,6 @@ const ROUND_BYTES: usize = 8;
 
 const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
 
-pub const IDENTITY: [&[u8]; 5] = [
-    include_bytes!("bcpack.rs"),
-    include_bytes!("bcpack/avx2.rs"),
-    include_bytes!("bcpack/avx512.rs"),
-    include_bytes!("bcpack/bc7_fast.rs"),
-    BUILTIN,
-];
-
 pub const TABLES_SIZE: usize = MODELS * BUCKETS * 2
     + 256
     + 64
