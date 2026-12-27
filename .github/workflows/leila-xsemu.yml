@@ -1,49 +1,13 @@
 name: Leila XSEmu Windows validation
 
 on:
-  push:
-    branches: [update-leila-v2.4.0]
-    paths: ['.xsemu-source.patch.gz', '.github/workflows/leila-xsemu.yml']
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  prepare:
-    if: github.repository == 'QuickdrawGuy/Leila-xsemu' && github.actor == 'QuickdrawGuy'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    outputs:
-      sha: ${{ steps.apply.outputs.sha }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Apply reviewed v2.4.0 source and adapter update
-        id: apply
-        shell: bash
-        run: |
-          set -euo pipefail
-          git merge-base --is-ancestor cd7ec37210274d4260f711fa7261481389d2fac8 HEAD
-          python - <<'PYCODE'
-          import gzip,hashlib,pathlib
-          data=pathlib.Path('.xsemu-source.patch.gz').read_bytes()
-          assert hashlib.sha256(data).hexdigest() == 'c3eb6c9d153726dbcd8ba8d193f6bc9894c46fbc75efc4a7f7b6f50cf6cb5f89'
-          pathlib.Path('/tmp/leila-v240.patch').write_bytes(gzip.decompress(data))
-          PYCODE
-          git apply --index --whitespace=nowarn /tmp/leila-v240.patch
-          git rm .xsemu-source.patch.gz
-          git fetch --depth=1 https://github.com/tshadofr/Leila.git fd1431f22e28f821fef36afa1e81a84f0c5023e8
-          python apps/victory/ci/verify-upstream.py "$(git write-tree)"
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git commit -m 'Update unchanged Leila release to v2.4.0 for XSEmu'
-          git push origin HEAD:update-leila-v2.4.0
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
   windows:
-    needs: prepare
     runs-on: windows-latest
     timeout-minutes: 75
     env:
@@ -54,8 +18,6 @@ jobs:
         shell: pwsh
         run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.prepare.outputs.sha }}
       - name: Verify original release source and locked dependencies
         shell: pwsh
         run: |
