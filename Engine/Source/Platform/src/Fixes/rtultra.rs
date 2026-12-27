@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::OnceLock;
 
 use leila_loader::callhook::{Regs, hook_entry};
@@ -27,6 +27,12 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static UPSCALE_OK: AtomicBool = AtomicBool::new(false);
 static LIVE_FIXES: AtomicU32 = AtomicU32::new(0);
 static DOUBLE_FREES: AtomicU32 = AtomicU32::new(0);
+static OWN: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
+
+fn keeps_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leila_core::switch::on("LEILA_REFLECTION_TILES"))
+}
 
 fn enabled_of(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
@@ -35,6 +41,10 @@ fn enabled_of(value: Option<&str>) -> bool {
 fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| enabled_of(std::env::var("LEILA_RT_FULLRES_REFLECTIONS").ok().as_deref()))
+}
+
+fn guarding(fullres: bool, raw: bool) -> bool {
+    fullres || raw
 }
 
 fn at<T: Copy>(base: usize, rva: usize) -> *mut T {
@@ -57,12 +67,39 @@ fn degenerate(v: [f32; 4]) -> bool {
     (v[1] - v[0]).abs() < 1e-4 && v[0] > 0.5
 }
 
-fn upscale_for_tier(tier: i32) -> u8 {
-    u8::from(tier != 3)
+fn upscale_for_tier(tier: i32, raw: bool) -> u8 {
+    u8::from(tier != 3 && !raw)
 }
 
 fn alias_to_clear(a: u64, b: u64) -> bool {
     a != 0 && a == b
+}
+
+fn own_slots(a: &mut [u64; 3], b: [u64; 3], own: &mut [u64; 3]) -> usize {
+    let mut shared = 0;
+    for k in 0..3 {
+        if alias_to_clear(a[k], b[k]) {
+            a[k] = own[k];
+            shared += 1;
+        }
+        own[k] = a[k];
+    }
+    shared
+}
+
+unsafe fn put_back(base: usize) -> usize {
+    let mut shared = 0;
+    for ((a, b), kept) in [(TILE_BUF_A, TILE_BUF_B), (TILE_VIEW_A, TILE_VIEW_B)].into_iter().zip(&OWN) {
+        unsafe {
+            let (mut slots, mut own) = (read(base, a), kept.each_ref().map(|v| v.load(Relaxed)));
+            shared += own_slots(&mut slots, read(base, b), &mut own);
+            write(base, a, slots);
+            for (kept, own) in kept.iter().zip(own) {
+                kept.store(own, Relaxed);
+            }
+        }
+    }
+    shared
 }
 
 unsafe fn guard_q3(base: usize) -> u32 {
@@ -89,7 +126,7 @@ unsafe fn sync_upscale(base: usize) {
     if UPSCALE_OK.load(Relaxed) {
         unsafe {
             let tier: i32 = read(base, GI_TIER);
-            write(base, SR_UPSCALE, upscale_for_tier(tier));
+            write(base, SR_UPSCALE, upscale_for_tier(tier, crate::rr_boot::armed()));
         }
     }
 }
@@ -98,8 +135,16 @@ unsafe extern "C" fn on_sr_reset(_regs: *mut Regs) {
     let base = BASE.load(Relaxed);
     if base != 0 {
         unsafe {
-            guard_q3(base);
-            sync_upscale(base);
+            if guarding(enabled(), crate::rr_boot::armed()) {
+                guard_q3(base);
+                sync_upscale(base);
+            }
+            if keeps_lists() {
+                let shared = put_back(base);
+                if shared > 0 {
+                    tracing::info!(shared, "reflections: the first list of tiles has its own buffers again");
+                }
+            }
         }
     }
 }
@@ -109,18 +154,9 @@ unsafe extern "C" fn on_sr_destroy(_regs: *mut Regs) {
     if base == 0 {
         return;
     }
-    let mut cleared = 0;
-    unsafe {
-        for (a, b) in [(TILE_BUF_A, TILE_BUF_B), (TILE_VIEW_A, TILE_VIEW_B)] {
-            for k in 0..3 {
-                let x: u64 = read(base, a + k * 8);
-                let y: u64 = read(base, b + k * 8);
-                if alias_to_clear(x, y) {
-                    at::<u64>(base, a + k * 8).write_volatile(0);
-                    cleared += 1;
-                }
-            }
-        }
+    let cleared = unsafe { put_back(base) };
+    for own in OWN.iter().flatten() {
+        own.store(0, Relaxed);
     }
     if cleared > 0 && DOUBLE_FREES.fetch_add(1, Relaxed) < 4 {
         tracing::info!(
@@ -131,7 +167,8 @@ unsafe extern "C" fn on_sr_destroy(_regs: *mut Regs) {
 }
 
 pub fn install(blake3_hex: &str, base: usize) {
-    if !enabled() {
+    let guards = guarding(enabled(), crate::rr_boot::armed());
+    if !guards && !keeps_lists() {
         return;
     }
     if !blake3_hex.eq_ignore_ascii_case(leila_game::SERIES_MASTER_HASH) {
@@ -139,6 +176,15 @@ pub fn install(blake3_hex: &str, base: usize) {
         return;
     }
     BASE.store(base, Relaxed);
+    if !guards {
+        let placed = unsafe {
+            [hook_entry(base + SR_RESET, &SR_RESET_ENTRY, on_sr_reset), hook_entry(base + SR_DESTROY, &SR_DESTROY_ENTRY, on_sr_destroy)]
+        };
+        if placed.iter().any(Result::is_err) {
+            tracing::warn!("reflections: other code at their reset or teardown; the lists of tiles are left as the title has them");
+        }
+        return;
+    }
     let guarded = unsafe { guard_q3(base) };
     let upscale = unsafe { read::<u8>(base, SR_UPSCALE) };
     UPSCALE_OK.store(upscale == 1, Relaxed);
@@ -172,7 +218,7 @@ pub fn install(blake3_hex: &str, base: usize) {
 }
 
 pub fn frame() {
-    if !enabled() {
+    if !guarding(enabled(), crate::rr_boot::armed()) {
         return;
     }
     let base = BASE.load(Relaxed);
@@ -206,10 +252,62 @@ mod tests {
 
     #[test]
     fn upscale_is_off_only_at_the_ultra_tier() {
-        assert_eq!(upscale_for_tier(3), 0);
+        assert_eq!(upscale_for_tier(3, false), 0);
         for tier in [0, 1, 2, 4, -1] {
-            assert_eq!(upscale_for_tier(tier), 1, "tier {tier}");
+            assert_eq!(upscale_for_tier(tier, false), 1, "tier {tier}");
         }
+    }
+
+    #[test]
+    fn upscale_is_off_at_every_tier_with_raw_reflections() {
+        for tier in [0, 1, 2, 3, 4, -1] {
+            assert_eq!(upscale_for_tier(tier, true), 0, "tier {tier}");
+        }
+    }
+
+    #[test]
+    fn guards_run_for_either_way_to_full_size() {
+        assert!(!guarding(false, false));
+        assert!(guarding(true, false));
+        assert!(guarding(false, true));
+        assert!(guarding(true, true));
+    }
+
+    fn reset(a: &mut [u64; 3], b: &mut [u64; 3], ultra: bool, next: &mut u64) {
+        for k in 0..3 {
+            for slot in [&mut b[k], &mut a[k]] {
+                if *slot == 0 {
+                    *next += 1;
+                    *slot = *next;
+                }
+            }
+        }
+        if ultra {
+            *a = *b;
+        }
+    }
+
+    #[test]
+    fn a_list_gets_its_own_buffers_back_when_the_tier_falls() {
+        let (mut a, mut b, mut own, mut next) = ([0; 3], [0; 3], [0; 3], 0);
+        let mut run = |a: &mut [u64; 3], b: &mut [u64; 3], own: &mut [u64; 3], ultra| {
+            let shared = own_slots(a, *b, own);
+            reset(a, b, ultra, &mut next);
+            shared
+        };
+        assert_eq!(run(&mut a, &mut b, &mut own, false), 0);
+        let was = (a, b);
+        assert!(a.iter().all(|x| !b.contains(x)));
+        for _ in 0..3 {
+            assert_eq!(run(&mut a, &mut b, &mut own, true), 0);
+            assert_eq!((a, b), (was.1, was.1));
+            assert_eq!(run(&mut a, &mut b, &mut own, true), 3);
+            assert_eq!(run(&mut a, &mut b, &mut own, false), 3);
+            assert_eq!((a, b), was);
+        }
+        let (mut a, b, mut own) = ([7, 8, 9], [7, 8, 9], [0; 3]);
+        assert_eq!(own_slots(&mut a, b, &mut own), 3);
+        assert_eq!((a, own), ([0; 3], [0; 3]));
     }
 
     #[test]

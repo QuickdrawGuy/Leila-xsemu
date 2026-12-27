@@ -288,10 +288,7 @@ fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
     unsafe {
         let mut listed = Vec::new();
         if let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) {
-            while let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
-                listed.len() as u32,
-                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-            ) {
+            for adapter in crate::cardpick::cards(&factory) {
                 listed.push(adapter.GetDesc1().ok());
             }
         }
@@ -723,7 +720,7 @@ fn picture_in(bars: Option<D3D12_VIEWPORT>, size: [u32; 2]) -> abi::Extent {
     bars.map_or(abi::Extent::sized(size), |v| picture_extent(&v))
 }
 
-fn picture_extent(v: &D3D12_VIEWPORT) -> abi::Extent {
+pub(crate) fn picture_extent(v: &D3D12_VIEWPORT) -> abi::Extent {
     let edge = |x: f32| (x - 0.5).ceil().max(0.0) as u32;
     let (left, top) = (edge(v.TopLeftX), edge(v.TopLeftY));
     abi::Extent {
@@ -977,6 +974,11 @@ pub(crate) fn resizing() {
         FG_PER.store(1, Relaxed);
         crate::reflex::set_shown_per_frame(1);
     }
+}
+
+pub(crate) fn most() -> Option<u32> {
+    let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.as_ref().map(|s| s.most).filter(|most| *most != 0)
 }
 
 pub fn shown_per_frame() -> u32 {

@@ -1,3 +1,4 @@
+use crate::best::{self, recommend, Wish};
 use crate::config::{Config, Graphics, Options};
 use crate::enhancements::{self, Feature};
 use crate::launch::Shared;
@@ -31,7 +32,7 @@ pub struct Preset {
     pub card_gb: u32,
 }
 
-pub static PRESETS: [Preset; 12] = [
+pub static PRESETS: [Preset; 13] = [
     Preset {
         id: "max-fps",
         name: "Max FPS",
@@ -52,7 +53,7 @@ pub static PRESETS: [Preset; 12] = [
     },
     Preset {
         id: "performance",
-        name: "Performance",
+        name: "High FPS",
         group: "speed",
         description: "More speed, with full textures and the light and shadows of Quality.",
         gives_up: "some sharpness, some draw distance, and half of the people and traffic.",
@@ -70,7 +71,7 @@ pub static PRESETS: [Preset; 12] = [
     },
     Preset {
         id: "balanced",
-        name: "Balanced",
+        name: "More FPS",
         group: "speed",
         description: "As sharp as Quality, with a slightly shorter draw distance and fewer people and cars.",
         gives_up: "a little draw distance, and a quarter of the people and traffic.",
@@ -195,6 +196,24 @@ pub static PRESETS: [Preset; 12] = [
         card_gb: ROOMY_GB,
     },
     Preset {
+        id: "ps5-pro",
+        name: "PS5 Pro",
+        group: "console",
+        description: "A sharper picture with finer shadows, mirrors, water light and hair, 16x texture filtering, calmer light and cleaner glass. The world stays the size of Quality and textures are one step lighter. Made for cards with 8 GB or more.",
+        gives_up: "speed, and some texture detail.",
+        for_whom: "Strong PCs with 8 GB of video memory or more. It is Leila's own mix in the style of that console, and it changes only the picture.",
+        detail: "ps5-pro",
+        console: "series-s",
+        upscaling: "quality",
+        texture_detail: 1,
+        rt_shadows: false,
+        frame_gen: None,
+        fps_cap: None,
+        draw: None,
+        streets: None,
+        card_gb: 8,
+    },
+    Preset {
         id: "sharp",
         name: "Extra Sharp",
         group: "picture",
@@ -257,6 +276,10 @@ pub struct Facts {
     pub video_memory_gb: Option<u32>,
     pub rtx_series: Option<u32>,
     pub slow_processor: bool,
+    pub power: u32,
+    pub arc: bool,
+    pub no_start: bool,
+    pub screen: (u32, u32),
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -319,12 +342,9 @@ pub struct Status {
     pub chosen: String,
     pub recommended: String,
     pub reason: String,
+    pub best: Option<Wish>,
     pub can_undo: bool,
     pub too_small: BTreeMap<&'static str, String>,
-}
-
-fn standard() -> &'static Preset {
-    PRESETS.iter().find(|p| p.id == "console").unwrap_or(&PRESETS[0])
 }
 
 pub fn graphics(p: &Preset) -> Graphics {
@@ -365,7 +385,7 @@ fn same_detail(a: &Graphics, b: &Graphics) -> bool {
         && a.tree_tessellation == b.tree_tessellation
         && a.damage_models == b.damage_models
         && a.levels == b.levels
-        && a.extras == b.extras
+        && crate::picture::preset_extras(a).eq(crate::picture::preset_extras(b))
 }
 
 pub fn matches(p: &Preset, o: &Options) -> bool {
@@ -374,6 +394,8 @@ pub fn matches(p: &Preset, o: &Options) -> bool {
         && o.upscaler != "off"
         && o.dlss == p.upscaling
         && o.texture_detail == p.texture_detail
+        && !o.texture_auto
+        && !o.texture_near
         && o.rt_shadows == p.rt_shadows
         && o.kept_mips_mb.is_none()
         && matches!(o.stream_budget_mb, None | Some(0))
@@ -411,6 +433,7 @@ pub fn apply(p: &Preset, o: &mut Options, saved: &mut Saved) {
     let mut next = graphics(p);
     next.gamma = o.graphics.gamma;
     next.fsr_sharpness = o.graphics.fsr_sharpness;
+    next.extras.extend(crate::picture::outside_presets(&o.graphics).cloned());
     o.graphics = next;
     o.preset = p.detail.into();
     o.console = p.console.into();
@@ -419,6 +442,8 @@ pub fn apply(p: &Preset, o: &mut Options, saved: &mut Saved) {
     }
     o.dlss = p.upscaling.into();
     o.texture_detail = p.texture_detail;
+    o.texture_auto = false;
+    o.texture_near = false;
     o.rt_shadows = p.rt_shadows;
     o.sharpening = Options::default().sharpening;
     o.dlss_model = Options::default().dlss_model;
@@ -436,42 +461,34 @@ pub fn reset(cfg: &mut Config, f: &Facts) -> Result<(), String> {
 }
 
 pub fn start(o: &mut Options, saved: &mut Saved, f: &Facts) {
-    let preset = recommend(f).0;
-    apply(preset, o, saved);
-    if preset.id == START {
-        o.frame_gen = "off".into();
+    if f.rtx_series.is_some_and(|s| s >= 4) && o.frame_gen == "fsr" {
+        o.frame_gen = "dlss".into();
+    }
+    best::fit(f, best::Wish::Balanced, o, saved);
+}
+
+fn same_frames(o: &mut Options) {
+    if o.frame_gen == "dlss" && matches!(o.upscaler.as_str(), "fsr" | "xess") {
+        o.frame_gen = "fsr".into();
+        o.frame_gen_x = 2;
     }
 }
 
 pub fn upgrade(cfg: &mut Config) {
-    if cfg.settings_version >= crate::config::SETTINGS_VERSION {
+    if cfg.settings_version >= crate::config::SETTINGS_VERSION && cfg.options.validate().is_ok() {
         return;
     }
     cfg.options = usable(cfg.options.clone(), &Options::default());
-    cfg.settings_version = crate::config::SETTINGS_VERSION;
-}
-
-pub fn recommend(f: &Facts) -> (&'static Preset, String) {
-    let vram = f.video_memory_gb;
-    let (id, because) = if f.shared_memory {
-        ("very-low-memory", "your graphics share the PC's memory instead of having their own".to_string())
-    } else if f.memory_gb < 12 {
-        ("very-low-memory", format!("your PC has only {} GB of memory", f.memory_gb))
-    } else if let Some(gb) = vram.filter(|&gb| gb <= 4) {
-        ("very-low-memory", format!("your graphics card has only {gb} GB of video memory"))
-    } else if let Some(gb) = vram.filter(|&gb| gb < 8) {
-        ("low-memory", format!("your graphics card has {gb} GB of video memory"))
-    } else if f.slow_processor {
-        ("slow-processor", "your processor has few cores for the game's busy streets".to_string())
-    } else if let Some(gb) = vram.filter(|&gb| gb >= ROOMY_GB) {
-        (START, format!("your graphics card has {gb} GB of video memory, enough for full textures"))
-    } else if let Some(gb) = vram {
-        ("console", format!("your graphics card has {gb} GB of video memory and this leaves it some room. Quality fits too"))
-    } else {
-        ("console", "Leila could not see how much video memory your graphics card has".to_string())
-    };
-    let preset = find(id).unwrap_or(standard());
-    (preset, format!("Suggested for your PC: {}, because {because}.", preset.name))
+    if cfg.settings_version < 23 {
+        same_frames(&mut cfg.options);
+        if let Some(undo) = &mut cfg.presets.undo {
+            same_frames(&mut undo.options);
+        }
+    }
+    if cfg.settings_version < 24 {
+        crate::launch::same_screen(&mut cfg.options, crate::system::screen());
+    }
+    cfg.settings_version = cfg.settings_version.max(crate::config::SETTINGS_VERSION);
 }
 
 pub fn needed_gb(o: &Options) -> u32 {
@@ -512,7 +529,7 @@ fn lines(p: &Preset) -> Vec<Line> {
         _ => "Higher",
     };
     let upscaling = match p.upscaling {
-        "console" => "As tested",
+        "console" => "Default",
         "ultraquality" => "Ultra Quality",
         "dlaa" => "Native",
         "balanced" => "Balanced",
@@ -543,7 +560,7 @@ fn lines(p: &Preset) -> Vec<Line> {
         line("World detail", detail, matches!(p.detail, "low" | "max" | "medium")),
         line("Draw distance", distance, p.draw.is_some() || p.detail == "low"),
         line("People and traffic", p.streets.unwrap_or("As in the game"), p.streets.is_some()),
-        line("Upscaling quality", upscaling, matches!(p.upscaling, "balanced" | "performance" | "ultraperformance")),
+        line("Upscaler mode", upscaling, matches!(p.upscaling, "balanced" | "performance" | "ultraperformance")),
         line("Texture detail", textures, p.texture_detail > 0),
         line("Ray-traced moving shadows", shadows, shadows == "Off"),
         line("Frame generation", frames, p.frame_gen.is_some()),
@@ -572,10 +589,12 @@ pub fn list() -> Vec<Info> {
 pub fn status(cfg: &Config, specs: &Specs) -> Status {
     let (o, saved) = (&cfg.options, &cfg.presets);
     let plain = enhancements::look(cfg).is_empty();
-    let facts = crate::hardware::facts_of(specs);
+    let facts = crate::hardware::facts_here(specs);
+    let plans = best::plans(cfg, &facts, "");
+    let best = [Wish::Balanced, Wish::Smoother, Wish::BestPicture, Wish::Lighter, Wish::Lightest].into_iter().find(|w| plans.iter().any(|p| p.on && p.wish == *w));
     let (recommended, reason) = recommend(&facts);
     let too_small = PRESETS.iter().filter_map(|p| Some((p.id, too_small(p, &facts)?))).collect();
-    Status { current: if plain { current(o) } else { CUSTOM }.into(), chosen: saved.chosen.clone(), recommended: recommended.id.into(), reason, can_undo: saved.undo.is_some(), too_small }
+    Status { current: if plain { current(o) } else { CUSTOM }.into(), chosen: saved.chosen.clone(), recommended: recommended.id.into(), reason, best, can_undo: saved.undo.is_some(), too_small }
 }
 
 #[tauri::command]
@@ -599,6 +618,7 @@ pub fn presets_apply(id: String, options: Options, shared: State<Arc<Shared>>) -
     }
     let preset = find(&id).ok_or("That preset does not exist.")?;
     options.validate()?;
+    let options = crate::launch::with_game_choices(options);
     let cfg = Config::try_update(|cfg| {
         let before = Undo::of(&options, &cfg.presets);
         let (mut next, mut saved) = (options, cfg.presets.clone());
@@ -628,7 +648,8 @@ pub fn go_back(cfg: &mut Config) -> Result<(), String> {
     Ok(())
 }
 
-fn usable(old: Options, now: &Options) -> Options {
+fn usable(mut old: Options, now: &Options) -> Options {
+    crate::picture::drop_unknown(&mut old.graphics);
     if old.validate().is_ok() {
         return old;
     }
@@ -651,6 +672,24 @@ pub fn undo(saved: &mut Saved) -> Option<Options> {
     Some(u.options)
 }
 
+fn reset_shared(cfg: &Config) -> Result<(), String> {
+    let data = cfg.data_dir();
+    for (key, value) in crate::engine_ini::get(&data) {
+        let usual = match key.as_str() {
+            "reflex" => continue,
+            "game_language" => "default",
+            _ => "off",
+        };
+        if value.is_some_and(|v| v != usual && v != "default") {
+            crate::engine_ini::set(&data, &key, usual)?;
+        }
+    }
+    if crate::controls::aim_speed(cfg).is_some() {
+        crate::controls::set_aim_speed(cfg, "1")?;
+    }
+    crate::menu_rows::reset(cfg)
+}
+
 #[tauri::command]
 pub fn presets_reset(shared: State<Arc<Shared>>) -> Result<Options, String> {
     let busy = shared.busy.lock().unwrap();
@@ -660,7 +699,9 @@ pub fn presets_reset(shared: State<Arc<Shared>>) -> Result<Options, String> {
     if crate::launch::game_running() {
         return Err("Close the game first, then reset the options.".into());
     }
-    let facts = crate::hardware::facts_of(crate::specs());
+    crate::launch::keep_picture();
+    let facts = crate::hardware::facts_here(crate::specs());
+    reset_shared(&Config::load())?;
     let cfg = Config::try_update(|cfg| reset(cfg, &facts))?;
     let _ = crate::game_settings::apply(&cfg.data_dir(), &cfg.options);
     Ok(cfg.options)
@@ -675,6 +716,7 @@ pub fn presets_undo(shared: State<Arc<Shared>>) -> Result<Options, String> {
     if crate::launch::game_running() {
         return Err("Close the game first, then undo.".into());
     }
+    crate::launch::keep_picture();
     let cfg = Config::try_update(go_back)?;
     let _ = crate::game_settings::apply(&cfg.data_dir(), &cfg.options);
     Ok(cfg.options)
@@ -726,7 +768,7 @@ mod tests {
                 for (key, value) in crate::game_settings::values(&cfg.options) {
                     out.push_str(&format!("{key} = {value}\n"));
                 }
-                for (key, value) in crate::launch::environment(&cfg, &specs) {
+                for (key, value) in crate::one_setting::whole(&cfg, &specs) {
                     if !["_DIR", "_PATH", "_DLL", "_INI"].iter().any(|part| key.contains(part)) {
                         out.push_str(&format!("{key} = {value}\n"));
                     }
@@ -736,6 +778,75 @@ mod tests {
         out
     }
 
+    fn by_pc<'a>(lines: impl IntoIterator<Item = &'a str>) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
+        let mut out: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let mut pc = "";
+        for line in lines {
+            if line.starts_with("# ") {
+                pc = line;
+            }
+            assert!(out.entry(pc).or_default().insert(line), "{pc}: {line}");
+        }
+        out
+    }
+
+    fn changed_by(choices: &[serde_json::Value]) -> String {
+        let usual = Config { install_dir: std::env::temp_dir().join(format!("leila-kept-choices-{}", std::process::id())), settings_version: 22, ..Default::default() };
+        crate::download::fake_streamline(&crate::launch::streamline_dir(&usual));
+        crate::download::fake_xess(&crate::launch::xess_dir(&usual));
+        let pcs = [
+            ("NVIDIA", "GeForce GTX 1660"),
+            ("NVIDIA", "GeForce RTX 2060 SUPER"),
+            ("NVIDIA", "GeForce RTX 3070"),
+            ("NVIDIA", "GeForce RTX 4070"),
+            ("NVIDIA", "GeForce RTX 5080"),
+            ("AMD", "Radeon RX 9070 XT"),
+            ("AMD", "Radeon RX 6600"),
+            ("Intel", "Arc A770"),
+        ]
+        .map(|(vendor, card)| {
+            let mut specs = pc("Intel Core i5", 12, 16_000, &format!("{vendor} {card}"), 8_000);
+            specs.gpu.as_mut().unwrap().vendor = vendor.into();
+            (card, specs)
+        });
+        let lines = |cfg: &Config, specs: &Specs| {
+            let mut all: BTreeSet<String> = crate::game_settings::engine_values(&cfg.options).into_iter().map(|(s, k, v)| format!("{s} {k} = {v}")).collect();
+            all.extend(crate::game_settings::values(&cfg.options).into_iter().map(|(k, v)| format!("{k} = {v}")));
+            all.extend(crate::one_setting::whole(cfg, specs).into_iter().filter(|(k, _)| !["_DIR", "_PATH", "_DLL", "_INI"].iter().any(|p| k.contains(p))).map(|(k, v)| format!("{k} = {v}")));
+            all
+        };
+        let plain = pcs.each_ref().map(|(_, specs)| lines(&usual, specs));
+        let mut out = String::new();
+        for choice in choices {
+            let mut cfg = usual.clone();
+            cfg.options = serde_json::from_value(choice.clone()).unwrap();
+            cfg.options.validate().unwrap();
+            upgrade(&mut cfg);
+            let mut alike: Vec<(Vec<&str>, String)> = Vec::new();
+            for ((card, specs), plain) in pcs.iter().zip(&plain) {
+                let now = lines(&cfg, specs);
+                let new_part = |l: &&String| ["LEILA_FRAME_CAP_PACE = 1", "LEILA_KEYBOARD_MOUSE = 0"].contains(&l.as_str()) || crate::switches::ON_IN_THE_ENGINE.iter().any(|k| **l == format!("{k} = 0"));
+                let changes: String = plain.difference(&now).map(|l| format!("- {l}\n")).chain(now.difference(plain).filter(|l| !new_part(l)).map(|l| format!("+ {l}\n"))).collect();
+                match alike.iter_mut().find(|(_, c)| *c == changes) {
+                    Some((cards, _)) => cards.push(card),
+                    None => alike.push((vec![card], changes)),
+                }
+            }
+            out.push_str(&format!("# {choice}\n"));
+            out.extend(alike.iter().map(|(cards, changes)| format!("@ {}\n{changes}", cards.join(", "))));
+        }
+        let _ = std::fs::remove_dir_all(&usual.install_dir);
+        out
+    }
+
+    #[test]
+    fn a_choice_made_in_2_3_starts_the_game_as_before() {
+        let before = include_str!("../testdata/choices-2.3.txt").replace('\r', "");
+        let choices: Vec<serde_json::Value> = before.lines().filter_map(|l| l.strip_prefix("# ")).map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(choices.len(), 148);
+        assert_eq!(changed_by(&choices).lines().collect::<Vec<_>>(), before.lines().collect::<Vec<_>>());
+    }
+
     #[test]
     fn the_speed_floor_is_unchanged() {
         let newer = |l: &str| crate::switches::PLAIN_SPEED_OFF.iter().any(|k| l.starts_with(&format!("{k} = ")));
@@ -743,10 +854,12 @@ mod tests {
         let now = sent_by(&["default", "very-low-memory", "low-memory", "console", "slow-processor"]);
         let (speed, now): (Vec<&str>, Vec<&str>) = now.lines().partition(|l| newer(l));
         assert_eq!(speed.len(), 5 * 4 * 8);
+        let (held, now): (Vec<&str>, Vec<&str>) = now.into_iter().partition(|l| *l == "LEILA_FRAME_CAP_PACE = 1");
+        assert_eq!(held.len(), 4);
         let (added, same): (Vec<&str>, Vec<&str>) = now.into_iter().partition(|l| free.contains(l));
         assert_eq!(added.len(), 5 * (3 + 2 + 2 + 3));
         let before: Vec<&str> = include_str!("../testdata/speed-floor.txt").lines().collect();
-        assert_eq!(same, before);
+        assert_eq!(by_pc(same), by_pc(before));
     }
 
     #[test]
@@ -754,7 +867,7 @@ mod tests {
         let now = sent_by(&["console-sharp", "maximum"]);
         let before: Vec<&str> = include_str!("../testdata/strong-presets.txt").lines().collect();
         let newer = |l: &&str| crate::switches::PLAIN_SPEED_OFF.iter().any(|k| l.starts_with(&format!("{k} = ")));
-        assert_eq!(now.lines().filter(|l| !newer(l)).collect::<Vec<_>>(), before);
+        assert_eq!(by_pc(now.lines().filter(|l| !newer(l))), by_pc(before));
     }
 
     #[test]
@@ -763,7 +876,7 @@ mod tests {
             for video_memory_gb in [None, Some(4), Some(8), Some(12), Some(16), Some(24), Some(32)] {
                 for rtx_series in [None, Some(3), Some(4), Some(5)] {
                     for slow_processor in [false, true] {
-                        let f = Facts { shared_memory: false, memory_gb, video_memory_gb, rtx_series, slow_processor };
+                        let f = Facts { shared_memory: false, memory_gb, video_memory_gb, rtx_series, slow_processor, power: rtx_series.map_or(0, |s| s + 1), ..Default::default() };
                         assert_ne!(recommend(&f).0.id, "maximum");
                     }
                 }
@@ -846,6 +959,8 @@ mod tests {
             |o| o.graphics.full_volumetrics = true,
             |o| o.dlss_model = "K".into(),
             |o| o.texture_detail = 0,
+            |o| o.texture_auto = true,
+            |o| o.texture_near = true,
             |o| o.dlss = "quality".into(),
         ] {
             let mut o = Options::default();
@@ -947,15 +1062,49 @@ mod tests {
     }
 
     #[test]
-    fn a_new_install_starts_on_quality_when_the_card_has_room() {
-        for (vram, id, frame_gen) in [(6_000, "low-memory", "off"), (8_000, "console", "fsr"), (9_000, "console", "fsr"), (10_000, "quality", "off"), (12_000, "quality", "off"), (16_000, "quality", "off")] {
+    fn a_new_install_starts_on_what_fits_the_card() {
+        for (vram, id, frame_gen) in [(6_000, "low-memory", "off"), (8_000, "console", "dlss"), (9_000, "console", "dlss"), (10_000, "quality", "dlss"), (12_000, "quality", "dlss"), (16_000, "quality", "dlss")] {
             let mut cfg = Config { install_dir: std::env::temp_dir().join("leila-start-none"), ..Default::default() };
             start(&mut cfg.options, &mut cfg.presets, &crate::hardware::facts_of(&card(vram)));
             cfg.options.validate().unwrap();
             let s = status(&cfg, &card(vram));
-            assert_eq!((s.current.as_str(), s.recommended.as_str(), cfg.options.frame_gen.as_str()), (id, id, frame_gen), "{vram}");
+            assert_eq!((s.chosen.as_str(), s.recommended.as_str(), cfg.options.frame_gen.as_str()), (id, id, frame_gen), "{vram}");
             assert!(!s.too_small.contains_key(id), "{vram}");
         }
+    }
+
+    #[test]
+    fn a_preset_turns_automatic_texture_detail_off() {
+        for p in &PRESETS {
+            let mut o = Options { texture_auto: true, texture_near: true, ..Default::default() };
+            apply(p, &mut o, &mut Saved::default());
+            assert!(!o.texture_auto && !o.texture_near && matches(p, &o), "{}", p.id);
+        }
+    }
+
+    #[test]
+    fn a_reset_also_puts_the_options_kept_by_the_game_back() {
+        let cfg = Config { install_dir: std::env::temp_dir().join(format!("leila-reset-shared-{}", std::process::id())), ..Default::default() };
+        let _ = std::fs::remove_dir_all(&cfg.install_dir);
+        reset_shared(&cfg).unwrap();
+        assert!(!cfg.install_dir.exists());
+        let data = cfg.data_dir();
+        let changed = [("turn_fix", "on"), ("no_letterbox", "on"), ("antilag2", "on"), ("first_person", "on"), ("game_language", "de-de"), ("reflex", "on")];
+        for (key, value) in changed {
+            crate::engine_ini::set(&data, key, value).unwrap();
+        }
+        crate::controls::set_aim_speed(&cfg, "0.5").unwrap();
+        reset_shared(&cfg).unwrap();
+        for (key, value) in crate::engine_ini::get(&data) {
+            let usual = match key.as_str() {
+                "reflex" => "on",
+                "game_language" => "default",
+                _ => "off",
+            };
+            assert_eq!(value.as_deref(), Some(usual), "{key}");
+        }
+        assert_eq!(crate::controls::aim_speed(&cfg), None);
+        std::fs::remove_dir_all(&cfg.install_dir).unwrap();
     }
 
     #[test]
@@ -1018,7 +1167,7 @@ mod tests {
     #[test]
     fn new_presets_leave_frame_generation_to_the_player() {
         for id in ["max-fps", "performance", "balanced", "quality", "sharp", "cinematic"] {
-            for choice in ["off", "fsr", "dlss"] {
+            for choice in ["off", "fsr", "dlss", "xess", "mvfg", "ditto"] {
                 let mut o = Options { frame_gen: choice.into(), ..Default::default() };
                 apply(find(id).unwrap(), &mut o, &mut Saved::default());
                 assert_eq!(o.frame_gen, choice, "{id}");
@@ -1050,7 +1199,7 @@ mod tests {
         let names: BTreeSet<_> = PRESETS.iter().map(|p| p.name).collect();
         assert_eq!(names.len(), PRESETS.len());
         assert!(PRESETS.iter().all(|p| ["speed", "console", "picture"].contains(&p.group)));
-        for (id, name) in [("max-fps", "Max FPS"), ("performance", "Performance"), ("balanced", "Balanced"), ("quality", "Quality")] {
+        for (id, name) in [("max-fps", "Max FPS"), ("performance", "High FPS"), ("balanced", "More FPS"), ("quality", "Quality")] {
             assert_eq!(find(id).unwrap().name, name);
         }
     }
@@ -1101,10 +1250,28 @@ mod tests {
             assert_eq!(text(&cfg.options), text(&fresh.options), "{vram}");
             assert_eq!(cfg.presets.chosen, fresh.presets.chosen);
             assert_eq!((&cfg.presets.kept_frame_gen, cfg.presets.kept_fps_cap), (&fresh.presets.kept_frame_gen, fresh.presets.kept_fps_cap));
-            assert_eq!(status(&cfg, &card(vram)).current, recommend(&facts).0.id);
+            assert_eq!(status(&cfg, &card(vram)).chosen, recommend(&facts).0.id);
             go_back(&mut cfg).unwrap();
             assert_eq!(text(&cfg.options), before);
         }
+    }
+
+    #[test]
+    fn settings_of_a_newer_version_keep_all_that_this_one_knows() {
+        let mut cfg = Config { settings_version: 99, ..Config::default() };
+        cfg.options.overlay = "mini".into();
+        cfg.options.graphics.gamma = 22;
+        cfg.options.graphics.extras = ["rain", "from-the-future"].map(String::from).into();
+        cfg.options.graphics.levels = crate::picture::levels(&[("mirror_quality", "ultra"), ("new_quality", "high"), ("grass_lod", "9")]);
+        assert!(cfg.options.validate().is_err());
+        upgrade(&mut cfg);
+        cfg.options.validate().unwrap();
+        assert_eq!((cfg.settings_version, cfg.options.overlay.as_str(), cfg.options.graphics.gamma), (99, "mini", 22));
+        assert_eq!(cfg.options.graphics.extras, ["rain".to_string()].into());
+        assert_eq!(cfg.options.graphics.levels, crate::picture::levels(&[("mirror_quality", "ultra")]));
+        let same = text(&cfg.options);
+        upgrade(&mut cfg);
+        assert_eq!(text(&cfg.options), same);
     }
 
     #[test]
@@ -1128,8 +1295,10 @@ mod tests {
         assert_eq!(pick(&pc("Intel Core i5", 12, 16_000, "NVIDIA GeForce RTX 2060 SUPER", 8_000)), "console");
         assert_eq!(pick(&pc("Intel Core i5", 12, 16_000, "NVIDIA GeForce RTX 4060", 7_900)), "console");
         assert_eq!(pick(&pc("Intel Core i3", 8, 32_000, "NVIDIA GeForce RTX 4070", 12_000)), "slow-processor");
-        assert_eq!(pick(&pc("AMD Ryzen 7 7800X3D 8-Core Processor", 16, 32_000, "NVIDIA GeForce RTX 4070 SUPER", 12_000)), "quality");
-        assert_eq!(pick(&pc("AMD Ryzen 5 5600", 12, 32_000, "NVIDIA GeForce RTX 3080", 10_000)), "quality");
+        assert_eq!(pick(&pc("AMD Ryzen 7 7800X3D 8-Core Processor", 16, 32_000, "NVIDIA GeForce RTX 4070 SUPER", 12_000)), "ps5-pro");
+        assert_eq!(pick(&pc("AMD Ryzen 7 7800X3D 8-Core Processor", 16, 32_000, "NVIDIA GeForce RTX 4080", 16_000)), "console-sharp");
+        assert_eq!(pick(&pc("Intel Core i5", 12, 16_000, "NVIDIA GeForce RTX 3060", 12_000)), "quality");
+        assert_eq!(pick(&pc("AMD Ryzen 5 5600", 12, 32_000, "NVIDIA GeForce RTX 3080", 10_000)), "ps5-pro");
         assert_eq!(pick(&pc("Intel Core i5", 12, 8_000, "NVIDIA GeForce RTX 3060", 12_000)), "very-low-memory");
         let mut igpu = pc("AMD Ryzen 7 7840U", 16, 32_000, "AMD Radeon 780M", 2_000);
         igpu.gpu.as_mut().unwrap().integrated = true;

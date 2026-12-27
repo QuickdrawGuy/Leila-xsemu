@@ -2,7 +2,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Mutex, OnceLock};
 
@@ -100,6 +100,10 @@ fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
 }
 
 fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
+    cache_mask_of(caches, fast, CONSOLE_PROCESSORS as u32)
+}
+
+fn cache_mask_of(caches: &[(u64, u64)], fast: u64, least: u32) -> u64 {
     let largest = caches
         .iter()
         .filter(|(_, mask)| *mask & fast != 0)
@@ -120,11 +124,34 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
         && let Some(mask) = masks
             .iter()
             .copied()
-            .find(|mask| mask.count_ones() >= CONSOLE_PROCESSORS as u32)
+            .find(|mask| mask.count_ones() >= least)
     {
         return mask;
     }
     masks.into_iter().fold(0, |all, mask| all | mask)
+}
+
+const FIT_LEAST: u32 = 10;
+
+fn cores_fit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leila_core::switch::on("LEILA_CORES_FIT");
+        if on {
+            tracing::info!("thread placement: asks whether the better cores are enough (LEILA_CORES_FIT)");
+        }
+        on
+    })
+}
+
+static LET_GO: AtomicBool = AtomicBool::new(false);
+
+fn let_go() -> bool {
+    places().is_none() && LET_GO.load(Relaxed)
+}
+
+fn too_few(better: u64, apart: Option<u64>) -> bool {
+    apart.is_none() && better.count_ones() < FIT_LEAST
 }
 
 struct Placement {
@@ -134,13 +161,17 @@ struct Placement {
     preload_small: u64,
 }
 
-fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], mode: Mode) -> Option<Placement> {
+fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], mode: Mode, fit: bool) -> Option<Placement> {
     if !matches!(mode, Mode::Fast | Mode::Together) {
         return None;
     }
     let fastest = cores.iter().map(|core| core.0).max()?;
     let fast = cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1);
-    let under = largest_cache_mask(caches, fast);
+    let under = if fit && mode == Mode::Fast {
+        cache_mask_of(caches, fast, FIT_LEAST)
+    } else {
+        largest_cache_mask(caches, fast)
+    };
     let title = if under != 0 { under } else { fast };
     let (preload_large, preload_small) = preload_cores(cores, caches).unwrap_or_default();
     Some(Placement { title, fast, preload_large, preload_small })
@@ -200,7 +231,7 @@ fn better(system: u64) -> Option<Placement> {
             caches.push((word(&entry, 12, 4), word(&entry, 40, 8)));
         }
     }
-    let mut placement = select(&cores, &caches, mode())?;
+    let mut placement = select(&cores, &caches, mode(), cores_fit())?;
     if !complete || cores.iter().fold(0, |all, core| all | core.1) != system {
         placement.preload_large = 0;
         placement.preload_small = 0;
@@ -302,6 +333,16 @@ fn chosen(split: bool) -> Option<(usize, Option<usize>)> {
         );
     }
     let apart = if split { apart_of(wanted, placement.fast & allowed as u64) } else { None };
+    if split && cores_fit() && too_few(wanted, apart) {
+        LET_GO.store(true, Relaxed);
+        tracing::info!(
+            better = listed(wanted),
+            free = listed(allowed as u64),
+            "thread placement: the host's better cores are too few for the title's threads; nothing is bound \
+             (LEILA_CORES_FIT)"
+        );
+        return None;
+    }
     match apart {
         None => tracing::info!(
             bound = listed(wanted),
@@ -1008,6 +1049,27 @@ mod tests {
     }
 
     #[test]
+    fn with_fit_a_die_of_six_cores_stands_alone_and_a_smaller_one_does_not() {
+        use super::{FIT_LEAST, cache_mask_of, too_few};
+        let (first, second) = (0x0fffu64, 0x0fff_0000u64);
+        let all = first | second;
+        assert_eq!(cache_mask_of(&[(32, second), (32, first)], all, FIT_LEAST), first);
+        assert_eq!(apart_of(first, all), Some(second));
+        let parts: Vec<_> = (0..4).map(|i| (16, 0x3fu64 << (6 * i))).collect();
+        assert_eq!(cache_mask_of(&parts, 0xff_ffff, FIT_LEAST), 0xff_ffff);
+
+        let cores: Vec<_> = (0..14).filter(|i| !(6..8).contains(i)).map(|i| (0u8, 3u64 << (2 * i))).collect();
+        let caches = [(32, first), (32, second)];
+        let title = |mode, fit| super::select(&cores, &caches, mode, fit).unwrap().title;
+        assert_eq!(title(Mode::Fast, true), first);
+        assert_eq!(title(Mode::Fast, false), all);
+        assert_eq!(title(Mode::Together, true), all);
+
+        assert!(too_few(0xff, None) && too_few(0xf, None));
+        assert!(!too_few(0xfff, None) && !too_few(0xff, Some(0xff00)));
+    }
+
+    #[test]
     fn unequal_l3_sizes_keep_the_largest_domain() {
         let first = 0xffff;
         let second = 0xffff_0000;
@@ -1171,13 +1233,13 @@ mod tests {
             let b = (32 << 20, small);
             for caches in [[a, b], [b, a]] {
                 for mode in [parse_mode(None), Mode::Fast, Mode::Together] {
-                    let p = super::select(&cores, &caches, mode).unwrap();
+                    let p = super::select(&cores, &caches, mode, false).unwrap();
                     assert_eq!(p.title, big);
                     assert_eq!(p.preload_large, large_cpus);
                     assert_eq!(p.preload_small, small_cpus);
                 }
                 for mode in [Mode::Title, Mode::Free] {
-                    assert!(super::select(&cores, &caches, mode).is_none());
+                    assert!(super::select(&cores, &caches, mode, false).is_none());
                 }
             }
         }
@@ -1190,7 +1252,7 @@ mod tests {
         let a = (96 << 20, first);
         let b = (32 << 20, second);
         let preload = |cores: &[(u8, u64)], caches: &[(u64, u64)]| {
-            let p = super::select(cores, caches, Mode::Fast).unwrap();
+            let p = super::select(cores, caches, Mode::Fast, false).unwrap();
             (p.preload_large, p.preload_small)
         };
         assert_eq!(preload(&cores, &[a, b]), (1, 1 << 16));

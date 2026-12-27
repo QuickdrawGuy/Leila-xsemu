@@ -125,6 +125,7 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     HRESULT hr;
     const UINT64 committed_over =
         target || !heaps->split ? heaps->block : (heaps->block < XLARGE_MOST ? heaps->block : XLARGE_MOST);
+    if (grow < 0 && info->SizeInBytes > committed_over) return E_OUTOFMEMORY;
     if (info->SizeInBytes > committed_over) {
         hr = E_OUTOFMEMORY;
         if (!grow && info->SizeInBytes <= heaps->block && !target) {
@@ -160,7 +161,7 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         const D3D12MA::ALLOCATION_FLAGS strategy =
             heaps->split ? D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY : D3D12MA::ALLOCATION_FLAG_NONE;
         in.CustomPool = heaps->pools[pool_idx];
-        in.Flags = strategy | (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
+        in.Flags = strategy | (grow > 0 ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
         if (FAILED(hr) && !grow) {
             in.Flags = strategy;
@@ -242,6 +243,47 @@ extern "C" void leila_d3d12ma_pool_stats(Heaps* heaps, UINT32 index, UINT64* cou
     *count = s.BlockCount;
     *bytes = s.BlockBytes;
     *pieces = s.AllocationCount;
+}
+
+extern "C" ID3D12Heap* leila_d3d12ma_heap_of(ID3D12Resource* texture) {
+    IUnknown* held = nullptr;
+    UINT size = sizeof(held);
+    if (FAILED(texture->GetPrivateData(PIECE, &size, &held)) || !held) return nullptr;
+    ID3D12Heap* heap = static_cast<D3D12MA::Allocation*>(held)->GetHeap();
+    held->Release();
+    return heap;
+}
+
+extern "C" ID3D12Heap* leila_d3d12ma_emptiest(Heaps* heaps, UINT64 floor, UINT64* used, UINT64* size, UINT64* elsewhere) {
+    ID3D12Heap* best = nullptr;
+    UINT64 most = 0;
+    for (int i = 0; i < 5; ++i) {
+        ID3D12Heap* heap = nullptr;
+        UINT64 u = 0, s = 0, e = 0;
+        if (i == 1 || !heaps->pools[i] || !heaps->pools[i]->FindEmptiestBlock(&heap, &u, &s, &e)) continue;
+        if (u > s / 4 * 3 || e < u + floor) continue;
+        if (!best || s - u > most) {
+            best = heap;
+            most = s - u;
+            *used = u;
+            *size = s;
+            *elsewhere = e;
+        }
+    }
+    return best;
+}
+
+extern "C" BOOL leila_d3d12ma_drain(Heaps* heaps, ID3D12Heap* heap) {
+    bool found = false;
+    for (D3D12MA::Pool* pool : heaps->pools) found |= pool && pool->SetDraining(heap, heap != nullptr);
+    return found;
+}
+
+extern "C" UINT64 leila_d3d12ma_used(Heaps* heaps, ID3D12Heap* heap) {
+    UINT64 used = 0;
+    for (D3D12MA::Pool* pool : heaps->pools)
+        if (pool) used += pool->GetBlockUsed(heap);
+    return used;
 }
 
 extern "C" void leila_d3d12ma_destroy(Heaps* heaps) {

@@ -621,6 +621,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     };
     let Some(threads) = asked((BUILT + s.added.len().min(leila_loader::MAX_ADDED)).min(8)) else {
         crate::subrender_lpt::install(s, base, BUILT);
+        crate::title_async::install(&s.async_mask, base);
         return;
     };
     let added = &s.added[..threads - BUILT];

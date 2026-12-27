@@ -2960,6 +2960,7 @@ static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 mod thin;
+pub(crate) use thin::{defer_rr_evaluate, is_front, rr_early};
 
 pub fn translator_priority() -> i32 {
     thin::priority_level()

@@ -12,6 +12,7 @@ use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usa
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
 use crate::structure::{Atom, Bool, LaneExit, Reordered, Structured};
 
+mod rr_raw;
 #[path = "intersect.rs"]
 pub(super) mod intersect;
 #[path = "rayquery.rs"]
@@ -588,6 +589,8 @@ struct PendingSlotWord {
 }
 
 struct Lower<'a> {
+    raw: rr_raw::Sites,
+    capture: Option<Vec<V>>,
     s: Shader,
     has_class_check: bool,
     class_products: Vec<(V, V)>,
@@ -2122,6 +2125,24 @@ fn mesh_thread_bounds() -> bool {
     })
 }
 
+pub(crate) fn mesh_vertices() -> Option<u32> {
+    #[cfg(test)]
+    if let Some(n) = TEST_MESH_VERTICES.get() {
+        return Some(n);
+    }
+    static MOST: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| vertices_asked(&std::env::var("LEILA_MESH_VERTICES").unwrap_or_default()))
+}
+
+fn vertices_asked(v: &str) -> Option<u32> {
+    v.trim().parse().ok().filter(|n| (32..128).contains(n))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_MESH_VERTICES: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 #[cfg(test)]
 thread_local! {
     pub(super) static TEST_MESH_THREAD_BOUNDS: std::cell::Cell<Option<bool>> =
@@ -3582,6 +3603,8 @@ impl<'a> Lower<'a> {
         let cur = s.entry;
         promote::dense_begin(x.native.stage);
         Lower {
+            raw: rr_raw::Sites::current(),
+            capture: None,
             has_class_check,
             class_products: Vec::new(),
             class_inputs: Vec::new(),
@@ -4433,6 +4456,7 @@ impl<'a> Lower<'a> {
         {
             return Err(unsupported(0, "a join made after the joins were filled"));
         }
+        self.raw.verify()?;
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
@@ -6902,6 +6926,10 @@ impl<'a> Lower<'a> {
     }
 
     fn write_placed(&mut self, inst: &Inst, reg: Reg, x: V, guard: Option<V>) {
+        if let Some(values) = &mut self.capture {
+            values.push(x);
+            return;
+        }
         let Some(new) = inst.write(reg) else { return };
         let free = std::mem::replace(&mut self.free_on, false);
         if free && matches!(reg, Reg::V(_)) {
@@ -7153,6 +7181,12 @@ impl<'a> Lower<'a> {
             mesh_output_bytes(outputs, prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
         };
         let tight = mesh_thread_bounds() && threads != 0 && self.s.threads == Some([threads, 1, 1]);
+        if let Some(most) = mesh_vertices()
+            && most < mesh.max_vertices
+        {
+            mesh.max_vertices = most;
+            self.s.mesh = Some(mesh);
+        }
         let (clamped, changed) = tighten_mesh(mesh, threads, tight, fits);
         if changed {
             mesh = clamped;
@@ -11692,6 +11726,7 @@ impl<'a> Lower<'a> {
                     Cast::UiToFp
                 };
                 let r = self.s.m.cast(c, op, a, self.s.t.f32);
+                let r = self.raw_ray(inst, r)?;
                 float(self, r)
             }
             "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
@@ -11835,6 +11870,7 @@ impl<'a> Lower<'a> {
                 };
                 let (a, bb) = (self.modified_src_bits(inst, 0)?, self.modified_src_bits(inst, 1)?);
                 let r = self.s.m.select(c, cond, bb, a);
+                let r = self.raw_tag(inst, r)?;
                 int(self, r)
             }
             "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32"
@@ -12017,6 +12053,7 @@ impl<'a> Lower<'a> {
             }
             _ => {
                 let r = self.integer(inst, name)?;
+                let r = self.raw_cycle(inst, r)?;
                 int(self, r)
             }
         }
@@ -13414,6 +13451,7 @@ impl<'a> Lower<'a> {
             }
             _ => return Err(inst.name()),
         };
+        let r = self.raw_compare(inst, r)?;
         self.lane_bits_for(inst, r);
         Ok(())
     }
@@ -17433,6 +17471,18 @@ pub(in crate::emit) mod int_image_load_tests {
         if let Ok(mut v) = super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref()) {
             v.validate(&mut dxil).expect("DXIL validation failed");
         }
+    }
+
+    #[test]
+    fn fewer_mesh_vertices_are_read() {
+        assert_eq!(super::vertices_asked("96"), Some(96));
+        for none in ["", "0", "31", "128", "on"] {
+            assert_eq!(super::vertices_asked(none), None);
+        }
+        assert_eq!(super::mesh_vertices(), None);
+        let was = super::TEST_MESH_VERTICES.replace(Some(64));
+        assert_eq!(super::mesh_vertices(), Some(64));
+        super::TEST_MESH_VERTICES.set(was);
     }
 
     #[test]

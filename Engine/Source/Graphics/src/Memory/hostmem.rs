@@ -106,11 +106,24 @@ pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes, false);
 }
 
+pub(crate) fn heap_on_card(pool: Pool, heap: &ID3D12Heap, bytes: u64) {
+    tag(heap, pool, Place::Card, bytes, false);
+}
+
 static PLACED_RT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn placed_target(heap: &ID3D12Heap) {
     let bytes = unsafe { heap.GetDesc() }.SizeInBytes;
-    tag(heap, Pool::Textures, Place::Card, bytes, detail_enabled());
+    tag(heap, Pool::Textures, Place::Card, bytes, true);
+}
+
+pub(crate) fn placed_targets() -> u64 {
+    PLACED_RT.load(Ordering::Relaxed)
+}
+
+pub(crate) fn card_buffer_heaps() -> [u64; 2] {
+    let card = Place::Card as usize;
+    [HEAPS[card].load(Ordering::Relaxed), IN_HEAPS[card].load(Ordering::Relaxed)]
 }
 
 fn detail_enabled() -> bool {
@@ -275,6 +288,8 @@ pub(crate) fn now() -> Account {
     let free_of = |i: usize| HEAPS[i].load(Ordering::Relaxed).saturating_sub(IN_HEAPS[i].load(Ordering::Relaxed));
     let mut free = [free_of(0), free_of(1)];
     let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
+    let textures = &mut pools[Pool::Textures as usize][Place::Card as usize];
+    *textures = textures.saturating_sub(crate::evict::away_bytes());
     let streamed_free = heaps.saturating_sub(taken);
     pools[Pool::Streamed as usize][Place::Card as usize] += taken;
     free[Place::Card as usize] += streamed_free;

@@ -73,6 +73,10 @@ fn mode() -> Mode {
     }
 }
 
+pub(crate) fn asked() -> bool {
+    mode() != Mode::Off
+}
+
 pub fn ask(mode: Mode) {
     if MODE.swap(mode as u8, Relaxed) != mode as u8 {
         clear();
@@ -87,7 +91,7 @@ pub fn ask(mode: Mode) {
 }
 
 pub fn enabled() -> bool {
-    crate::queues::private_use(mode() != Mode::Off && !crate::slfg::live())
+    crate::queues::private_use(mode() != Mode::Off && !crate::slfg::live() && !crate::xefg::live())
 }
 
 fn generated_switch(value: Option<&std::ffi::OsStr>) -> bool {
@@ -129,6 +133,10 @@ pub(crate) fn native() -> bool {
 pub fn status() -> String {
     if mode() != Mode::Off && crate::slfg::live() {
         return "Unavailable on Streamline's swap chain. Select native frame generation and restart.".into();
+    }
+    if mode() != Mode::Off && crate::xefg::live() {
+        let key = if crate::xefg::stuck() { "status.fg_restart" } else { "status.frame_warp_xess" };
+        return leila_core::i18n::text(key).to_owned();
     }
     match mode() {
         Mode::Off => String::new(),

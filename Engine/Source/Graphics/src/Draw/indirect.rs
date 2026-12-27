@@ -423,6 +423,12 @@ const FULLRES_REFLECTIONS: &[&str] = &[
     "ff6fdf23ce0b9048",
 ];
 
+const RAW_REFLECTIONS: &[&str] = &[
+    "049459e0c78e0d50",
+    "11276d0c8bbe180a",
+    "fd8393c7f4e0e3da",
+];
+
 fn rt_fullres_reflections() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LEILA_RT_FULLRES_REFLECTIONS").is_ok_and(|v| v.trim() == "1"))
@@ -578,14 +584,18 @@ const BOUNDED: &[(&str, Bound)] = &[
 ];
 
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
-    bounded_with(hash, rt_fullres_reflections())
+    let raw = crate::rrraw::armed();
+    bounded_with(hash, rt_fullres_reflections() || raw, raw)
 }
 
-fn bounded_with(hash: &str, fullres_reflections: bool) -> Option<Bound> {
+fn bounded_with(hash: &str, fullres_reflections: bool, raw_reflections: bool) -> Option<Bound> {
     if OVER.binary_search(&hash).is_ok() {
         return None;
     }
     if fullres_reflections && FULLRES_REFLECTIONS.binary_search(&hash).is_ok() {
+        return None;
+    }
+    if raw_reflections && RAW_REFLECTIONS.binary_search(&hash).is_ok() {
         return None;
     }
     Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
@@ -1235,7 +1245,11 @@ mod clamp_shader_tests {
 
 #[cfg(test)]
 mod bound_tests {
-    use super::{Bound, FULLRES_REFLECTIONS, bounded_with};
+    use super::{Bound, FULLRES_REFLECTIONS, OVER, RAW_REFLECTIONS, bounded_with as bounded_for};
+
+    fn bounded_with(hash: &str, fullres_reflections: bool) -> Option<Bound> {
+        bounded_for(hash, fullres_reflections, false)
+    }
 
     #[test]
     fn fullres_reflection_passes_split_in_parts_only_when_asked() {
@@ -1260,5 +1274,20 @@ mod bound_tests {
             assert_eq!(bounded_with(h, true), None, "{h}");
         }
         assert_eq!(bounded_with("0000000000000000", true), Some(Bound::Unread));
+    }
+
+    #[test]
+    fn raw_reflection_traces_split_in_parts_only_with_raw_reflections() {
+        assert!(RAW_REFLECTIONS.windows(2).all(|w| w[0] < w[1]), "sorted for binary_search");
+        for h in RAW_REFLECTIONS {
+            assert!(FULLRES_REFLECTIONS.binary_search(h).is_err() && OVER.binary_search(h).is_err(), "{h}");
+            assert_eq!(bounded_for(h, false, false), Some(Bound::Unread), "{h}");
+            assert_eq!(bounded_for(h, true, false), Some(Bound::Unread), "{h}");
+            assert_eq!(bounded_for(h, true, true), None, "{h}");
+        }
+        for h in FULLRES_REFLECTIONS {
+            assert_eq!(bounded_for(h, true, true), None, "{h}");
+        }
+        assert_eq!(bounded_for("0000000000000000", true, true), Some(Bound::Unread));
     }
 }

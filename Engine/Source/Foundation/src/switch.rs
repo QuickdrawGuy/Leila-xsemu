@@ -215,10 +215,10 @@ mod tests {
     #[test]
     fn off_reads_the_off_words_whatever_their_case_and_spaces() {
         let off = |value: &str| off_in("LEILA_TEST", Some(OsStr::new(value)));
-        for value in ["0", "off", "OFF", "Off", "false", "FALSE", "no", "No", " 0", "0 ", "0\r", " off ", "\tfalse\n"] {
+        for value in ["0", "off", "OFF", "Off", "false", "FALSE", "no", "No", " 0", "0 ", "0\r", " off ", "\tfalse\n", "\"0\""] {
             assert!(off(value), "{value:?} should turn the switch off");
         }
-        for value in ["", "  ", "1", "on", "ON", "true", "Yes", " 1 ", "2", "00", "offline", "disabled", "\"0\""] {
+        for value in ["", "  ", "1", "on", "ON", "true", "Yes", " 1 ", "2", "00", "offline", "disabled", "\"2\""] {
             assert!(!off(value), "{value:?} should leave the switch on");
         }
         assert!(!off_in("LEILA_TEST", None), "unset leaves the switch on");

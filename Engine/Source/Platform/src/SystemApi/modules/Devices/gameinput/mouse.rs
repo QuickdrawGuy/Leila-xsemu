@@ -18,9 +18,23 @@ pub enum ControlsMode {
     Pad,
 }
 
+pub fn keyboard_mouse_off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let off = leila_core::switch::off("LEILA_KEYBOARD_MOUSE");
+        if off {
+            tracing::info!("input: keyboard and mouse are off for the title while a controller is connected (LEILA_KEYBOARD_MOUSE=0)");
+        }
+        off
+    })
+}
+
 pub fn controls_mode() -> ControlsMode {
     static MODE: OnceLock<ControlsMode> = OnceLock::new();
     *MODE.get_or_init(|| {
+        if keyboard_mouse_off() {
+            return ControlsMode::Pad;
+        }
         let v = std::env::var("LEILA_CONTROLS")
             .or_else(|_| std::env::var("DARNER_CONTROLS"))
             .unwrap_or_default()
@@ -1349,6 +1363,45 @@ pub(crate) fn set_sensitivity(sens: f32) -> Result<PathBuf, String> {
     })
 }
 
+pub(crate) fn live_path() -> Option<PathBuf> {
+    STORE_INIT.load(Ordering::Acquire).then(controls_path)
+}
+
+pub(crate) fn note_written(key: &str, value: &str) {
+    if STORE_INIT.load(Ordering::Acquire) {
+        note_line(&mut store().lock().unwrap_or_else(|e| e.into_inner()), key, value);
+    }
+}
+
+fn note_line(s: &mut LiveStore, key: &str, value: &str) {
+    let key = key.to_ascii_lowercase();
+    let aliases: &[&str] = if key == "sensitivity" { &["mouse_sensitivity"] } else { &[] };
+    for alias in aliases {
+        s.entries.remove(*alias);
+    }
+    s.raw_text = upsert_ini_key(&s.raw_text, &key, aliases, value);
+    s.entries.insert(key, value.to_owned());
+}
+
+pub(crate) fn ads_sensitivity() -> f32 {
+    if !STORE_INIT.load(Ordering::Acquire) {
+        let _ = store();
+    }
+    ads_multiplier()
+}
+
+pub(crate) fn set_ads_sensitivity(sens: f32) -> Result<PathBuf, String> {
+    let sens = sens.clamp(0.1, 2.0);
+    mutate_and_save(|s| store_ads_sensitivity(s, sens))
+}
+
+fn store_ads_sensitivity(s: &mut LiveStore, sens: f32) {
+    ADS_SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
+    let val = sens.to_string();
+    s.entries.insert("ads_sensitivity".to_owned(), val.clone());
+    s.raw_text = upsert_ini_key(&s.raw_text, "ads_sensitivity", &[], &val);
+}
+
 pub(crate) fn adjust_sensitivity(factor: f32) -> f32 {
     let cur = look_sensitivity();
     let next = (cur * factor).clamp(MIN_SENS, MAX_SENS);
@@ -1519,6 +1572,7 @@ pub(crate) struct ControlsImport {
     pub(crate) profile: Option<Profile>,
     pub(crate) enabled: Option<bool>,
     pub(crate) sensitivity: Option<f32>,
+    pub(crate) ads_sensitivity: Option<f32>,
     pub(crate) invert_y: Option<bool>,
     pub(crate) wheel_invert: Option<bool>,
     pub(crate) vehicle_auto_center: Option<AutoCenterMode>,
@@ -1532,6 +1586,7 @@ impl ControlsImport {
             self.profile.is_some(),
             self.enabled.is_some(),
             self.sensitivity.is_some(),
+            self.ads_sensitivity.is_some(),
             self.invert_y.is_some(),
             self.wheel_invert.is_some(),
             self.vehicle_auto_center.is_some(),
@@ -1565,6 +1620,9 @@ pub(crate) fn import_controls(c: &ControlsImport) -> Result<PathBuf, String> {
             s.entries.insert("sensitivity".to_owned(), val.clone());
             s.entries.remove("mouse_sensitivity");
             s.raw_text = upsert_ini_key(&s.raw_text, "sensitivity", &["mouse_sensitivity"], &val);
+        }
+        if let Some(sens) = c.ads_sensitivity {
+            store_ads_sensitivity(s, sens.clamp(0.1, 2.0));
         }
         if let Some(on) = c.invert_y {
             s.invert_y = on;
@@ -4382,6 +4440,37 @@ mod tests {
         let parsed = parse_ini_text(&updated);
         assert_eq!(parsed.get("sprint").map(String::as_str), Some("Ctrl"));
         assert!(!parsed.contains_key("a"));
+    }
+
+    #[test]
+    fn a_line_written_from_outside_stays_when_the_store_saves() {
+        let text = "; mine\nMouse_Sensitivity = 1\njump = K\nprofile = classic\n";
+        let entries = parse_ini_text(text);
+        let mut s = LiveStore {
+            path: PathBuf::new(),
+            raw_text: text.to_owned(),
+            bindings: Arc::new(build_bindings(&entries)),
+            entries,
+            sens: 1.0,
+            invert_y: false,
+            wheel_invert: false,
+            vehicle_auto_center: AutoCenterMode::On,
+            keyboard_driving: false,
+            enabled: true,
+            profile: Profile::Classic,
+        };
+        note_line(&mut s, "sensitivity", "2");
+        note_line(&mut s, "prompts", "xbox");
+        note_line(&mut s, "invert_y", "1");
+        note_line(&mut s, "invert_y", "0");
+        s.raw_text = upsert_ini_key(&s.raw_text, "ads_sensitivity", &[], "0.5");
+        let saved = parse_ini_text(&s.raw_text);
+        for (key, value) in [("sensitivity", "2"), ("prompts", "xbox"), ("invert_y", "0"), ("ads_sensitivity", "0.5"), ("jump", "K"), ("profile", "classic")] {
+            assert_eq!(saved.get(key).map(String::as_str), Some(value), "{key}");
+        }
+        assert!(!saved.contains_key("mouse_sensitivity") && s.raw_text.contains("; mine"));
+        assert_eq!(s.entries.get("sensitivity").map(String::as_str), Some("2"));
+        assert!(!s.entries.contains_key("mouse_sensitivity"));
     }
 
     #[test]

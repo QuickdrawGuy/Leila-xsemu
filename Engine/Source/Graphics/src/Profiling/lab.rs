@@ -371,7 +371,7 @@ fn make((seat, mut tests): Job) {
                     codes[*stage] = Some(test.file.bytes.clone());
                 }
             }
-            match recipe.build(&codes) {
+            match recipe.build("shader lab", &codes) {
                 Ok(pso) => psos.push(pso),
                 Err(why) => {
                     failed = Some((mask.ilog2() as usize, why));

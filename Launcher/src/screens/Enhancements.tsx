@@ -3,9 +3,9 @@ import { RefreshCw } from "lucide-react";
 import { enhancements as t } from "../i18n/en";
 import { api, EnhancementChange, EnhancementPanel, EnhancementPreset, Feature, View } from "../lib/api";
 
-const picture: Feature[] = ["rtQuality", "rayReconstruction", "frameWarp", "rayRegen", "foveation"];
+const picture: Feature[] = ["rtQuality", "rayReconstruction", "rawReflections", "rayRegen", "foveation"];
 const tags: Partial<Record<Feature, string>> = {
-  rtQuality: t.nvidia, rayReconstruction: t.nvidia, frameWarp: t.nvidia, rayRegen: t.amd, foveation: t.wide,
+  rtQuality: t.nvidia, rayReconstruction: t.nvidia, rawReflections: t.nvidia, rayRegen: t.amd, foveation: t.wide,
 };
 
 export function Enhancements({ view, flush, onChange }: {
@@ -36,7 +36,7 @@ export function Enhancements({ view, flush, onChange }: {
     const checked = !!panel?.enabled.includes(key);
     const description = "enhancement-" + key;
     return (
-      <div key={key} className="setting-row">
+      <div key={key} className={`setting-row ${reason ? "row-blocked" : ""}`} data-row={title} tabIndex={-1}>
         <div id={description}>
           <div className="enhancement-name">
             <strong>{title}</strong>
@@ -47,7 +47,7 @@ export function Enhancements({ view, flush, onChange }: {
           {reason && <p className="enhancement-reason">{t.reasons[reason]}</p>}
         </div>
         <button className="toggle" role="switch" aria-label={title} aria-describedby={description}
-          aria-checked={checked} disabled={!!reason || checking || !!error}
+          aria-checked={checked} disabled={(!!reason && !checked) || checking || !!error}
           onClick={() => onChange({ toggle: [key, !checked] })}><span /></button>
       </div>
     );

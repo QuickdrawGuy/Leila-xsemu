@@ -29,7 +29,8 @@ pub(crate) const VIDEO_AGAIN: usize = VIDEO_BACKS + 1;
 pub(crate) const ARENA_NEW: usize = VIDEO_AGAIN + 1;
 pub(crate) const ARENA_WARM: usize = ARENA_NEW + 1;
 pub(crate) const STORAGE: usize = ARENA_WARM + 1;
-const N: usize = STORAGE + crate::pager::STORAGES;
+pub(crate) const WINDOW: usize = STORAGE + crate::pager::STORAGES;
+const N: usize = WINDOW + 1;
 
 static BYTES: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -169,12 +170,13 @@ pub(crate) fn line(frames: f64) {
     let queue: f64 = (QUEUE..IN_PLACE).map(mb).sum();
     tracing::info!(
         "traffic, processor, MB a frame: the fed heap's bytes read in title memory and written to upload memory {:.2} (announced: {}; {:.2} of \
-         it left in title memory for the copy queue), transient pages compared {:.2}, of it left out as the card holds it {:.2}; \
+         it left in title memory for the copy queue, {:.2} written into the card's memory), transient pages compared {:.2}, of it left out as the card holds it {:.2}; \
          buffer objects compared {:.2}; refreshes of copies {:.2}, copies back {:.2}; the lists' scratch memory {:.2} in the \
          PC's memory, {:.2} on the card; textures' upload memory {:.2}, pieces' {:.2}; ray tracing tables {:.3}",
-        fed - mb(IN_PLACE),
+        fed - mb(IN_PLACE) - mb(WINDOW),
         events.join(", "),
         mb(IN_PLACE),
+        mb(WINDOW),
         mb(PAGES_SEEN),
         mb(PAGES_SAME),
         mb(COMPARED),
@@ -202,6 +204,7 @@ pub(crate) fn line(frames: f64) {
         mb(TEXTURES),
         mb(SCRATCH_PC),
     );
+    crate::carduploads::line(frames);
     crate::shadow::compare_line(frames);
     let stored = |s: crate::pager::Storage| mb(STORAGE + s as usize);
     use crate::pager::Storage;

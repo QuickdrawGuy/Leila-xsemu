@@ -26,6 +26,8 @@ pub mod media;
 pub mod net;
 #[path = "Platform/placement/placement.rs"]
 pub mod placement;
+#[path = "AudioVideo/soundlean.rs"]
+mod soundlean;
 #[path = "AudioVideo/speech.rs"]
 pub mod speech;
 #[path = "Data/storage.rs"]
@@ -46,7 +48,7 @@ pub mod xgameruntime;
 pub mod xgamesave;
 #[path = "Services/xgameui.rs"]
 pub mod xgameui;
-#[path = "Platform/xmem.rs"]
+#[path = "Platform/xmem/xmem.rs"]
 pub mod xmem;
 #[path = "Services/xnetworking.rs"]
 pub mod xnetworking;
@@ -62,7 +64,11 @@ pub mod xuser;
 use crate::HleModule;
 
 pub(crate) fn all() -> Vec<HleModule> {
-    all_with(xmem::report_title_memory())
+    let late = xmem::late::may();
+    if late {
+        xmem::late::install();
+    }
+    all_with(xmem::report_title_memory() || late)
 }
 
 pub(crate) fn all_with(title_memory: bool) -> Vec<HleModule> {

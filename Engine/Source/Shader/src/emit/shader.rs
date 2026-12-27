@@ -805,6 +805,19 @@ impl Shader {
         if wave_gated && used.wave_ops {
             self.flags |= flags::WAVE_OPS;
         }
+        self.keep_flags_of(&used);
+        if recover_early_depth(
+            self.pixel,
+            self.quad_mask,
+            super::lower::early_depth_recover(),
+            &self.outputs,
+            &used,
+        ) {
+            self.flags |= flags::EARLY_DEPTH;
+        }
+    }
+
+    fn keep_flags_of(&mut self, used: &super::bitcode::opt::Usage) {
         for (flag, used) in [
             (flags::WAVE_OPS, used.wave_ops),
             (flags::INT64, used.int64),
@@ -817,15 +830,20 @@ impl Shader {
                 self.flags &= !flag;
             }
         }
-        if recover_early_depth(
-            self.pixel,
-            self.quad_mask,
-            super::lower::early_depth_recover(),
-            &self.outputs,
-            &used,
-        ) {
-            self.flags |= flags::EARLY_DEPTH;
+    }
+
+    pub(super) fn drop_dead(&mut self) {
+        self.m.drop_dead();
+        let used = self.m.usage();
+        self.keep_flags_of(&used);
+    }
+
+    pub(super) fn name_strict_outputs(&mut self) {
+        if !self.m.fast_fp {
+            return;
         }
+        let exact = self.outputs.iter().enumerate().filter(|(_, el)| matches!(el.kind, 3 | 4 | 5 | 17 | 18 | 19));
+        self.m.strict_outputs = exact.map(|(id, _)| id as u32).collect();
     }
 
     pub fn finish(mut self) -> Vec<u8> {
@@ -833,15 +851,11 @@ impl Shader {
         self.fix_user_data_size(ud_size);
         if super::lower::fast_fp_on() {
             self.m.fast_fp = true;
-            self.m.strict_outputs = self
-                .outputs
-                .iter()
-                .enumerate()
-                .filter(|(_, el)| matches!(el.kind, 3 | 4 | 5 | 17 | 18 | 19))
-                .map(|(id, _)| id as u32)
-                .collect();
+            self.name_strict_outputs();
         }
         self.clean_up();
+        super::lean::cut_outputs(&mut self);
+        super::lean::cut_inputs(&mut self);
         if self.root_uavs.len() > 8 {
             self.flags |= flags::UAVS_64;
         }
@@ -1840,6 +1854,75 @@ mod mesh_fold_tests {
             let mut s = limited_loop(shape);
             assert!(!s.try_fold_mesh_wave32(), "{label}: the limit may be reached, no fold");
             assert_eq!(s.threads, Some([128, 1, 1]), "{label}");
+        }
+
+        let own_counts = |guarded: bool, looped: bool| {
+            let mut s = make_mesh(1, false, false, false, false);
+            let (void, i32t) = (s.t.void, s.t.i32);
+            let entry = s.entry;
+            let old = s.m.take_body(entry);
+            let (far, near, call, write, done) =
+                (s.m.new_block(), s.m.new_block(), s.m.new_block(), s.m.new_block(), s.m.new_block());
+            let (zero, one, k7, k40, k20) = (s.m.i32(0), s.m.i32(1), s.m.i32(7), s.m.i32(40), s.m.i32(20));
+            let tid = s.op(entry, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+            let high = s.m.bin(entry, Bin::LShr, tid, k7);
+            let none = s.m.cmp(entry, pred::EQ, high, zero);
+            s.m.terminate(entry, Term::CondBr(none, near, far));
+            let v_near = s.m.bin(near, Bin::Add, high, k40);
+            let p_near = s.m.bin(near, Bin::Add, high, k20);
+            s.m.terminate(near, Term::Br(call));
+            s.m.terminate(far, Term::Br(call));
+            let v = s.m.phi(call, i32t);
+            let p = s.m.phi(call, i32t);
+            s.m.set_phi(v, vec![(v_near, near), (one, far)]);
+            s.m.set_phi(p, vec![(p_near, near), (one, far)]);
+            s.op(call, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+            let mine = if guarded { s.m.cmp(call, pred::IULT, tid, v) } else { s.m.cmp(call, pred::IULE, high, tid) };
+            s.m.terminate(call, Term::CondBr(mine, write, done));
+            s.m.adopt_writes(&old, write, tid);
+            let out = if looped { s.m.cmp(write, pred::EQ, tid, one) } else { none };
+            let end = s.m.new_block();
+            s.m.terminate(write, if looped { Term::CondBr(out, call, done) } else { Term::Br(done) });
+            s.m.terminate(done, Term::Br(end));
+            s.m.terminate(end, Term::Ret);
+            if looped {
+                s.m.set_phi(v, vec![(v_near, near), (one, far), (v, write)]);
+                s.m.set_phi(p, vec![(p_near, near), (one, far), (p, write)]);
+            }
+            s
+        };
+        let mut s = own_counts(true, false);
+        assert!(s.try_fold_mesh_wave32(), "own counts fold");
+        assert_eq!(s.threads, Some([32, 1, 1]));
+        assert_eq!(s.m.mesh_fold_summary().1, 1, "one count call");
+        let (vertices, primitives) = rows_written(&s);
+        assert_eq!(vertices, (0..40).collect::<Vec<i64>>());
+        assert_eq!(primitives, (0..40).collect::<Vec<i64>>(), "(this fixture tests the vertex count alone)");
+        validate(s.finish(), "own counts, folded");
+        let mut s = own_counts(false, false);
+        assert!(s.try_fold_mesh_wave32());
+        assert_eq!(rows_written(&s).0, (0..64).collect::<Vec<i64>>(), "two passes of the four run");
+        let mut s = own_counts(true, true);
+        assert!(!s.try_fold_mesh_wave32(), "counts in a loop: no fold");
+        assert_eq!(s.threads, Some([128, 1, 1]));
+
+        {
+            let mut s = make_mesh(1, false, false, false, false);
+            let (entry, i32t, k31) = (s.entry, s.t.i32, s.m.i32(31));
+            let x = s.op(entry, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+            let bounded = s.m.bin(entry, Bin::And, x, k31);
+            for (kind, by, moves) in [
+                (Bin::UDiv, x, false),
+                (Bin::SDiv, x, false),
+                (Bin::URem, x, false),
+                (Bin::LShr, x, false),
+                (Bin::Shl, bounded, true),
+                (Bin::Shl, k31, true),
+                (Bin::Add, x, true),
+            ] {
+                let V::Inst(i) = s.m.bin(entry, kind, x, by) else { panic!("{kind:?} made no instruction") };
+                assert_eq!(s.m.defined_anywhere(i), moves, "{kind:?}");
+            }
         }
 
         let mut bad_rayquery = make_mesh(1, false, false, false, false);

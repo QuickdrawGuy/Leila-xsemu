@@ -9,7 +9,7 @@ const ICONS: Record<string, typeof Wrench> = {
 
 export function CommonIssues({ view, gpu, onGo, onAll }: { view: View; gpu?: Gpu | null; onGo: (target: Target) => void; onAll: () => void }) {
   return (
-    <motion.section className="home-issues panel" aria-labelledby="common-issues" initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.4, delay: 0.15 }}>
+    <motion.section className="home-issues panel" data-row="Common issues" tabIndex={-1} aria-labelledby="common-issues" initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.4, delay: 0.15 }}>
       <header>
         <h2 id="common-issues">Common issues</h2>
         <button className="settings-link-inline" onClick={onAll}>See all fixes <ArrowUpRight size={14} /></button>

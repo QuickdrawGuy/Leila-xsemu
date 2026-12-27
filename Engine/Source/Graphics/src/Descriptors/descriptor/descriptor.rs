@@ -1397,6 +1397,14 @@ pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
 }
 
+#[inline]
+pub(crate) fn ordinary_view(handle: u64) -> Option<u32> {
+    let word = |k: u64| {
+        unsafe { ((handle + 4 * k) as *const u32).read_volatile() }
+    };
+    (word(0) == VIEW_TAG && word(2) >> KIND_SHIFT == 0).then(|| word(1))
+}
+
 fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     (!desc.is_null()).then(|| unsafe { desc.read_unaligned() })
 }

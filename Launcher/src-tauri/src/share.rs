@@ -25,12 +25,30 @@ pub fn launcher_profile(path: &Path, import: bool, current: Options) -> Result<O
             return Err("Unknown launcher profile version.".into());
         }
         profile.options.validate()?;
-        return Ok(profile.options);
+        return Ok(keep_own(profile.options, &current));
     }
     let profile = Profile { format: format.into(), version: 1, options: current };
     let bytes = serde_json::to_vec_pretty(&profile).map_err(|e| e.to_string())?;
     std::fs::write(path, bytes).map_err(|e| e.to_string())?;
     Ok(profile.options)
+}
+
+const OWN_EXTRAS: &[&str] = &["seasons", "changing-weather", "memory-back", "memory-ease", "whole-world"];
+
+fn keep_own(mut theirs: Options, mine: &Options) -> Options {
+    theirs.graphics.extras.retain(|id| !OWN_EXTRAS.contains(&id.as_str()));
+    theirs.graphics.extras.extend(mine.graphics.extras.iter().filter(|id| OWN_EXTRAS.contains(&id.as_str())).cloned());
+    for switch in ["LEILA_MESH_LEAN", "LEILA_CARD_WINDOW", "LEILA_HEAP_DIRECT"] {
+        theirs.fixes.remove(switch);
+        theirs.fixes.extend(mine.fixes.get(switch).map(|on| (switch.to_string(), *on)));
+    }
+    theirs.stream_budget_mb = mine.stream_budget_mb;
+    theirs.kept_mips_mb = mine.kept_mips_mb;
+    theirs.hdr = mine.hdr;
+    theirs.paper_white = mine.paper_white;
+    theirs.resolution = mine.resolution.clone();
+    theirs.upscaler = mine.upscaler.clone();
+    theirs
 }
 
 const FORMAT: &str = "leila-settings";
@@ -42,7 +60,7 @@ pub(crate) const SAVES_FILES_MAX: usize = 20_000;
 const SAVE_MARK: &str = "leila-saves.txt";
 const KEEP_BACKUPS: usize = 30;
 const LAST_BACKUP: &str = "saves-last.txt";
-const EXCLUDED: &[&str] = &["stream_budget", "card_budget", "pipeline_cache_dir", "dstorage_cache_dir", "cache_dir", "data_dir"];
+const EXCLUDED: &[&str] = &["graphics_card", "cores_fit", "light_shapes", "straight_to_card", "weather", "memory_back", "memory_ease", "whole_world", "kept_textures", "card_uploads", "upload_order", "storage_held", "lists_ahead", "late_unmap", "volume_alias", "card_tables", "async_compute", "fg_own_queue", "native_draws", "compare", "hdr", "hdr_brightness", "display_mode", "fg_backend", "resolution", "upscaler", "stream_budget", "card_budget", "pipeline_cache_dir", "dstorage_cache_dir", "cache_dir", "data_dir"];
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -59,6 +77,10 @@ fn excluded(key: &str) -> bool {
         || k.ends_with("_dir")
         || k.ends_with("_id")
         || ["path", "folder", "dll", "device", "guid", "serial"].iter().any(|w| k.contains(w))
+}
+
+fn never_sent(key: &str, value: &str) -> bool {
+    matches!(key, "upscaler_mode" | "upscaler_sharpening" | "reflex" | "frame_rate" | "texture_detail" | "frame_generation" | "frame_generator") && value.eq_ignore_ascii_case("default")
 }
 
 fn looks_like_path(value: &str) -> bool {
@@ -273,7 +295,7 @@ fn check_settings(text: &str) -> Result<(usize, usize, String), String> {
         if !matches!(section.as_str(), "settings" | "menu" | "controls") {
             continue;
         }
-        if excluded(key) || looks_like_path(value) || key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        if excluded(key) || never_sent(key, value) || looks_like_path(value) || key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             skipped += 1;
         } else {
             if active != section {
@@ -621,12 +643,12 @@ mod tests {
         .unwrap();
         let file = data.join("share.ini");
         let out = export_settings(&data, &file).unwrap();
-        assert_eq!(out.count, 3);
-        assert_eq!(out.skipped, 1);
+        assert_eq!(out.count, 2);
+        assert_eq!(out.skipped, 2);
         let text = std::fs::read_to_string(&file).unwrap();
-        assert!(text.contains("[leila-settings]") && text.contains("upscaler = dlss") && !text.contains("pipeline_cache_dir"));
+        assert!(text.contains("[leila-settings]") && text.contains("frame_rate = 60") && !text.contains("upscaler") && !text.contains("pipeline_cache_dir"));
         let back = import_settings(&data, &file).unwrap();
-        assert_eq!(back.count, 3);
+        assert_eq!(back.count, 2);
         assert!(back.backup.is_some());
         let pending = std::fs::read_to_string(title.join(PENDING)).unwrap();
         assert!(pending.contains("frame_rate = 60") && pending.contains("lod_scale = 1.5"));
@@ -688,6 +710,40 @@ mod tests {
         for d in [data, empty] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    #[test]
+    fn another_players_seasons_memory_and_screen_choices_stay_out() {
+        let dir = temp("theirs");
+        let mut theirs = Options::default();
+        theirs.graphics.extras = crate::picture::extras(&["seasons", "whole-world", "memory-ease", "rain", "clean-glass"]);
+        (theirs.stream_budget_mb, theirs.kept_mips_mb, theirs.hdr, theirs.paper_white) = (Some(6000), Some(512), true, 400);
+        (theirs.resolution, theirs.upscaler) = ("4k".into(), "dlss".into());
+        let file = dir.join("profile.json");
+        launcher_profile(&file, false, theirs).unwrap();
+        let mut mine = Options::default();
+        mine.graphics.extras = crate::picture::extras(&["memory-back", "steady-light"]);
+        let got = launcher_profile(&file, true, mine).unwrap();
+        assert_eq!(got.graphics.extras, crate::picture::extras(&["memory-back", "rain", "clean-glass"]));
+        assert_eq!((got.stream_budget_mb, got.kept_mips_mb, got.hdr, got.paper_white), (None, None, false, 150));
+        assert_eq!((got.resolution, got.upscaler), (Options::default().resolution, Options::default().upscaler));
+
+        let text = format!("[{FORMAT}]\nversion = 1\n[settings]\nresolution = 5120x1440\nreflex = on\n[menu]\nweather = seasons\nwhole_world = 1\nkept_textures = 512\nrain = 1\n");
+        let (count, skipped, kept) = check_settings(&text).unwrap();
+        assert_eq!((count, skipped), (2, 4));
+        assert!(kept.contains("rain = 1") && kept.contains("reflex = on") && !kept.contains("weather"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_older_export_lowers_nothing() {
+        let text = format!("[{FORMAT}]\nversion = 1\n[settings]\nupscaler = default\nupscaler_mode = default\nupscaler_sharpening = Default\nreflex = default\nframe_rate = default\ntexture_detail = default\nframe_generation = default\nframe_generator = default\ngamma = default\n[menu]\ndisplay_mode = windowed\nfg_backend = ngx\nrain = 1\n");
+        let (count, skipped, kept) = check_settings(&text).unwrap();
+        assert_eq!((count, skipped), (2, 10));
+        assert!(kept.contains("gamma = default") && kept.contains("rain = 1"));
+        assert!(["upscaler", "reflex", "display_mode", "frame_", "texture_detail", "fg_backend"].iter().all(|k| !kept.contains(k)), "{kept}");
+        let (_, _, kept) = check_settings(&format!("[{FORMAT}]\nversion = 1\n[settings]\nupscaler_mode = quality\nreflex = off\n")).unwrap();
+        assert!(kept.contains("upscaler_mode = quality") && kept.contains("reflex = off"));
     }
 
     #[test]

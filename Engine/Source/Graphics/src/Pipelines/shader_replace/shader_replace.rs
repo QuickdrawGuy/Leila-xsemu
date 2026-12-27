@@ -126,6 +126,9 @@ pub(crate) fn identity() -> [u8; 32] {
         hash.update(b"sun-alpha");
         hash.update(&[u8::from(sun.traced), u8::from(sun.distant)]);
     }
+    for swap in in_place_asked() {
+        hash.update(swap.folder.as_bytes());
+    }
     match FOLDER.get() {
         None => {
             hash.update(b"unopened");
@@ -168,6 +171,7 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
     .into_iter()
     .chain(gi::steady_folders(gi::steady()).iter().copied())
     .chain(["sun-alpha", "sun-alpha/heap-2097152"].into_iter().filter(|_| sun_alpha().any()))
+    .chain(in_place_asked().iter().flat_map(|swap| [swap.folder, swap.wide]))
     {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
@@ -322,6 +326,36 @@ fn sun_alpha_build(wide_heap: bool, file: &File) -> &File {
     file.sun_alpha.as_deref().filter(|sun| pick_for_heap(wide_heap, sun).is_some()).unwrap_or(file)
 }
 
+struct InPlace {
+    folder: &'static str,
+    wide: &'static str,
+    switch: &'static str,
+    programs: [&'static str; 2],
+}
+
+const LOCAL_AVERAGE: InPlace = InPlace {
+    folder: "local-average",
+    wide: "local-average/heap-2097152",
+    switch: "LEILA_LOCAL_SHADOW_AVERAGE",
+    programs: LAMP_BLUR,
+};
+
+const LAMP_TILES: InPlace = InPlace {
+    folder: "lamp-tiles",
+    wide: "lamp-tiles/heap-2097152",
+    switch: "LEILA_LAMP_SHADOW_TILES",
+    programs: LAMP_TRACE,
+};
+
+fn in_place_asked() -> &'static [InPlace] {
+    static ASKED: OnceLock<Vec<InPlace>> = OnceLock::new();
+    ASKED.get_or_init(|| [LOCAL_AVERAGE, LAMP_TILES].into_iter().filter(|swap| env_on(swap.switch)).collect())
+}
+
+const LAMP_BLUR: [&str; 2] = ["b1eb5db361c10621", "c07823591d4c66c0"];
+
+const LAMP_TRACE: [&str; 2] = ["07c93bfb77fecebb", "4e816e1ef600ddcf"];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Gates {
     face: bool,
@@ -396,7 +430,11 @@ pub fn open() -> Result<(), String> {
             }
             folder().and_then(|dir| {
                 let _ = READ_IDENTITY.set(folder_identity(&dir));
-                read(&dir).map(compact)
+                let mut files = read(&dir).map(compact)?;
+                if crate::rrraw::requested() {
+                    files.remove(&(ReplacementHash(0xf0c9_1b4d_2578_f5bf), "compute"));
+                }
+                Ok(files)
             })
         })
         .as_ref()
@@ -676,10 +714,12 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
         rt_rebuild_wanted(),
         gi::steady(),
         sun_alpha(),
+        in_place_asked(),
         load_variant,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn attach_variants_with(
     dir: &Path,
     files: &mut HashMap<(String, &'static str), File>,
@@ -688,6 +728,7 @@ fn attach_variants_with(
     rt_rebuild: bool,
     steady: bool,
     sun_alpha: SunAlpha,
+    in_place: &[InPlace],
     mut load_variant: impl FnMut(&Path, &File, &str, &mut u64) -> Option<File>,
 ) {
     for ((hash, _), file) in files.iter_mut() {
@@ -696,6 +737,17 @@ fn attach_variants_with(
             .file_name()
             .expect("loaded from the folder")
             .to_owned();
+        if let Some(swap) = in_place.iter().find(|swap| swap.programs.contains(&hash.as_str())) {
+            if let Some(mut own) = load_variant(&dir.join(swap.folder).join(&fname), file, swap.folder, refused)
+                && let Some(wide) = load_variant(&dir.join(swap.wide).join(&fname), file, swap.wide, refused)
+            {
+                own.wide = Some(Box::new(wide));
+                own.no_rt = without_ray_queries(dir, &fname, file, refused, &mut load_variant);
+                *file = own;
+                continue;
+            }
+            tracing::warn!(hash = hash.as_str(), "{}=1: no usable builds in {}; the plain one stays", swap.switch, swap.folder);
+        }
         let mut light = dir.to_path_buf();
         if steady {
             if let Some(long) = load_variant(&dir.join(gi::STEADY).join(&fname), file, "steady GI", refused) {
@@ -733,21 +785,8 @@ fn attach_variants_with(
                 file.counted = Some(Box::new(counted));
             }
         }
-        if let Some(mut no_rt) = load_variant(&dir.join("no-rt").join(&fname), file, "no-ray-query", refused) {
-            no_rt.views.clear();
-            no_rt.heap = false;
-            no_rt.wide = load_variant(
-                &dir.join("no-rt").join("heap-2097152").join(&fname),
-                file,
-                "no-ray-query wide",
-                refused,
-            )
-            .map(|mut w| {
-                w.views.clear();
-                w.heap = false;
-                Box::new(w)
-            });
-            file.no_rt = Some(Box::new(no_rt));
+        if let Some(no_rt) = without_ray_queries(dir, &fname, file, refused, &mut load_variant) {
+            file.no_rt = Some(no_rt);
         }
         if sun_alpha.wants(hash)
             && let Some(mut sun) = load_variant(&dir.join("sun-alpha").join(&fname), file, "sun-alpha", refused)
@@ -788,6 +827,25 @@ fn attach_variants_with(
             }
         }
     }
+}
+
+fn without_ray_queries(
+    dir: &Path,
+    fname: &std::ffi::OsStr,
+    file: &File,
+    refused: &mut u64,
+    load_variant: &mut impl FnMut(&Path, &File, &str, &mut u64) -> Option<File>,
+) -> Option<Box<File>> {
+    let mut no_rt = load_variant(&dir.join("no-rt").join(fname), file, "no-ray-query", refused)?;
+    no_rt.views.clear();
+    no_rt.heap = false;
+    no_rt.wide =
+        load_variant(&dir.join("no-rt").join("heap-2097152").join(fname), file, "no-ray-query wide", refused).map(|mut w| {
+            w.views.clear();
+            w.heap = false;
+            Box::new(w)
+        });
+    Some(Box::new(no_rt))
 }
 
 fn file_names(paths: &[PathBuf]) -> Vec<String> {
@@ -1780,7 +1838,7 @@ mod tests {
             let key = ("34fb51b8a0312e82".to_owned(), "compute");
             let mut files = HashMap::from([(key.clone(), plain(dir.join(name)))]);
             let mut asked = Vec::new();
-            attach_variants_with(dir, &mut files, &mut 0, false, false, steady, SunAlpha { traced: false, distant: false }, |path, _, _, _| {
+            attach_variants_with(dir, &mut files, &mut 0, false, false, steady, SunAlpha { traced: false, distant: false }, &[], |path, _, _, _| {
                 asked.push(path.to_path_buf());
                 (path == dir.join(gi::STEADY).join(name)).then(|| plain(path.to_path_buf()))
             });
@@ -1832,7 +1890,7 @@ mod tests {
                 (sun || path.starts_with(dir.join("rt-rebuild"))).then(|| plain(path))
             };
             let wanted = SunAlpha { traced: wants_traced, distant: wants_distant };
-            attach_variants_with(&dir, &mut files, &mut 0, false, true, false, wanted, load);
+            attach_variants_with(&dir, &mut files, &mut 0, false, true, false, wanted, &[], load);
             assert_eq!(asked.len(), 2 * (usize::from(wants_traced) + usize::from(wants_distant)));
             for (hash, on) in [(traced, wants_traced), (distant, wants_distant)] {
                 let file = files.get_mut(&(hash.to_owned(), "compute")).unwrap();
@@ -1847,6 +1905,67 @@ mod tests {
                 assert_eq!(o3.unwrap().path, dir.join("sun-alpha").join("heap-2097152").join(name(hash)));
                 file.sun_alpha.as_mut().unwrap().wide = None;
                 assert!(std::ptr::eq(sun_alpha_build(true, file), &*file), "no wide build: the plain file");
+            }
+        }
+    }
+
+    #[test]
+    fn a_build_in_place_is_read_only_with_its_switch_and_for_both_heaps() {
+        use super::{File, LAMP_BLUR, LAMP_TILES, LAMP_TRACE, LOCAL_AVERAGE, SunAlpha, attach_variants_with, choose_o3};
+        use std::collections::HashMap;
+        use std::path::{Path, PathBuf};
+        let plain = |path: &Path| File {
+            path: path.to_path_buf(),
+            bytes: Vec::new(),
+            digest_set: false,
+            bindings: Vec::new(),
+            native_16bit: false,
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            wide: None,
+            od: None,
+            counted: None,
+            rays: false,
+            no_rt: None,
+            rebuild: None,
+            sun_alpha: None,
+            gi: None,
+        };
+        let dir = PathBuf::from("replace");
+        let name = |hash: &str| format!("{hash}.compute.dxil");
+        for (swap, programs, other, on, has_wide) in [
+            (LOCAL_AVERAGE, LAMP_BLUR, LAMP_TRACE[0], false, true),
+            (LOCAL_AVERAGE, LAMP_BLUR, LAMP_TRACE[0], true, true),
+            (LOCAL_AVERAGE, LAMP_BLUR, LAMP_TRACE[0], true, false),
+            (LAMP_TILES, LAMP_TRACE, LAMP_BLUR[0], false, true),
+            (LAMP_TILES, LAMP_TRACE, LAMP_BLUR[0], true, true),
+            (LAMP_TILES, LAMP_TRACE, LAMP_BLUR[0], true, false),
+        ] {
+            let mean = dir.join(swap.folder);
+            assert_eq!(dir.join(swap.wide), mean.join("heap-2097152"));
+            let swaps = [swap];
+            let mut files: HashMap<(String, &'static str), File> = [programs[0], programs[1], other]
+                .map(|hash| ((hash.to_owned(), "compute"), plain(&dir.join(name(hash)))))
+                .into();
+            let mut asked = 0;
+            let load = |path: &Path, _: &File, _: &str, _: &mut u64| {
+                asked += usize::from(path.starts_with(&mean));
+                let none = path.starts_with(mean.join("heap-2097152")) && !has_wide;
+                (!none).then(|| plain(path))
+            };
+            let sun = SunAlpha { traced: false, distant: false };
+            attach_variants_with(&dir, &mut files, &mut 0, false, true, false, sun, if on { &swaps } else { &[] }, load);
+            assert_eq!(asked, if on { 4 } else { 0 });
+            for hash in [programs[0], programs[1], other] {
+                let file = &files[&(hash.to_owned(), "compute")];
+                let taken = on && has_wide && hash != other;
+                assert_eq!(file.path, if taken { mean.join(name(hash)) } else { dir.join(name(hash)) });
+                assert!(file.no_rt.as_ref().is_some_and(|f| f.path.starts_with(dir.join("no-rt")) && f.wide.is_some()), "{hash}");
+                for (wide, rebuild) in [(false, false), (true, false), (false, true), (true, true)] {
+                    let (_, o3) = choose_o3(wide, rebuild, file);
+                    assert_eq!(o3.unwrap().path.starts_with(&mean), taken, "{hash} {wide} {rebuild}");
+                }
             }
         }
     }

@@ -47,6 +47,16 @@
     "off": null
   },
   {
+    "switch": "LEILA_WINDOW_FENCE",
+    "title": "Lights in distant windows flicker",
+    "description": "Makes your card wait a moment before it draws the lights in distant windows. Worth a try only if you see them flicker.",
+    "cost": "May cost a little speed",
+    "cards": "All GPUs",
+    "default": false,
+    "on": "1",
+    "off": null
+  },
+  {
     "switch": "LEILA_DOF",
     "title": "Blurry flickering",
     "description": "Turns off depth of field, the blur of things that are out of focus.",
@@ -64,6 +74,26 @@
     "cards": "All GPUs",
     "default": false,
     "on": "1",
+    "off": null
+  },
+  {
+    "switch": "LEILA_MESH_LEAN",
+    "title": "Shapes flicker or go missing",
+    "description": "Turns off the lighter way of drawing the world. Try this if parts of buildings, cars or plants flicker or are missing.",
+    "cost": "The game can run slower",
+    "cards": "All GPUs",
+    "default": false,
+    "on": "0",
+    "off": null
+  },
+  {
+    "switch": "LEILA_CARD_WINDOW",
+    "title": "Stutter or flicker from direct card memory",
+    "description": "Stops the processor writing straight into the graphics card's memory, with Resizable BAR and without it. Try this if the game stutters or things flicker.",
+    "cost": "The game can run slower",
+    "cards": "All GPUs",
+    "default": false,
+    "on": "0",
     "off": null
   },
   {
@@ -157,7 +187,7 @@
   },
   {
     "switch": "LEILA_CVV",
-    "title": "Faster uploads on NVIDIA with Resizable BAR",
+    "title": "Small data in direct memory (NVIDIA)",
     "description": "Writes small per-frame data straight into video memory when Resizable BAR is on.",
     "cost": "Uses a little VRAM for small per-frame buffers; loads nvapi64.dll and stays inactive unless Resizable BAR is on and BAR1 is above 256 MiB",
     "cards": "NVIDIA RTX 20 (Turing); also Windows 10 or pre-24H2 RTX 30-50 with Resizable BAR",

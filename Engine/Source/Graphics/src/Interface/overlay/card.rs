@@ -159,11 +159,11 @@ pub(crate) fn straight(px: &[u8]) -> Vec<[u8; 4]> {
         .collect()
 }
 
-pub(crate) fn progress(title: String, detail: String, done: u64, of: u64) -> super::Painter {
-    Arc::new(move |width, height| paint_progress(&title, &detail, done, of, width, height))
+pub(crate) fn progress(title: String, detail: String, pace: String, done: u64, of: u64) -> super::Painter {
+    Arc::new(move |width, height| paint_progress(&title, &detail, &pace, done, of, width, height))
 }
 
-fn paint_progress(title: &str, detail: &str, done: u64, of: u64, width: u32, height: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
+fn paint_progress(title: &str, detail: &str, pace: &str, done: u64, of: u64, width: u32, height: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     const INK: Rgb = [0x22, 0x10, 0x2A];
     const PLUM: Rgb = [0x2E, 0x14, 0x38];
     const PINK: Rgb = [0xF4, 0xA9, 0xD2];
@@ -207,7 +207,9 @@ fn paint_progress(title: &str, detail: &str, done: u64, of: u64, width: u32, hei
     }
     let text_x = left + 48.0 * k;
     c.text(text_x, card.1 + 17.0 * k, 21.0 * k, 600, WHITE, 1.0, Align::Left, title);
-    c.text(text_x, card.1 + 44.0 * k, 14.0 * k, 400, MUTED, 1.0, Align::Left, &format!("{} of {}", grouped(done), grouped(of)));
+    let gap = if pace.is_empty() { "" } else { "  \u{B7}  " };
+    let count = format!("{} / {}{gap}{pace}", grouped(done), grouped(of));
+    c.text(text_x, card.1 + 44.0 * k, 14.0 * k, 400, MUTED, 1.0, Align::Left, &count);
     c.text(right, card.1 + 18.0 * k, 30.0 * k, 600, WHITE, 1.0, Align::Right, &format!("{:.0}%", (share * 100.0).floor()));
 
     let bar = (left, card.1 + 88.0 * k, right, card.1 + 94.0 * k);
@@ -385,11 +387,11 @@ mod tests {
     #[test]
     fn the_card_fits_and_is_solid_in_its_middle() {
         let detail = "Loaded 2\u{202F}000  Skipped 80\u{202F}000  New 0";
-        let (w, h, px) = paint_progress("Loading your shaders", detail, 420, 1000, 1920, 1080).expect("painted");
+        let (w, h, px) = paint_progress("Loading your shaders", detail, "120 per second, about 8 min left", 420, 1000, 1920, 1080).expect("painted");
         assert!(w <= 1920 && h <= 1080 && px.len() == (w * h) as usize);
         assert!(px[(h / 2 * w + w / 2) as usize][3] >= 240);
         assert_eq!(px[0][3], 0);
-        assert!(paint_progress("x", "", 1, 2, 300, 100).is_none());
+        assert!(paint_progress("x", "", "", 1, 2, 300, 100).is_none());
     }
 
     #[test]
@@ -439,13 +441,13 @@ mod tests {
         let fresh_changed = paint_panel(&changed, 1920, 1080).expect("painted");
         assert_eq!(hit, fresh_changed);
         forget_backgrounds();
-        let a = paint_progress("t", "d", 10, 100, 1920, 1080).expect("painted");
+        let a = paint_progress("t", "d", "", 10, 100, 1920, 1080).expect("painted");
         forget_backgrounds();
-        let b = paint_progress("t", "d", 10, 100, 1920, 1080).expect("painted");
+        let b = paint_progress("t", "d", "", 10, 100, 1920, 1080).expect("painted");
         assert_eq!(a, b);
-        let hit = paint_progress("t2", "d2", 20, 100, 1920, 1080).expect("painted");
+        let hit = paint_progress("t2", "d2", "", 20, 100, 1920, 1080).expect("painted");
         forget_backgrounds();
-        let fresh_hit = paint_progress("t2", "d2", 20, 100, 1920, 1080).expect("painted");
+        let fresh_hit = paint_progress("t2", "d2", "", 20, 100, 1920, 1080).expect("painted");
         assert_eq!(hit, fresh_hit);
     }
 }

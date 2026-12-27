@@ -40,12 +40,60 @@ const PICTURE_REST: D3D12_RESOURCE_STATES =
     D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_COPY_SOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0);
 
 fn picture_rest() -> D3D12_RESOURCE_STATES {
-    if beside_wanted() { D3D12_RESOURCE_STATE_COMMON } else { PICTURE_REST }
+    if queued() && beside_wanted() { D3D12_RESOURCE_STATE_COMMON } else { PICTURE_REST }
 }
 
 fn beside_configured() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LEILA_FG_OFFLOAD").is_ok_and(|v| v.trim().eq_ignore_ascii_case("compute")))
+    *ON.get_or_init(|| {
+        let value = std::env::var("LEILA_FG_OFFLOAD").ok();
+        let on = beside_from(value.as_deref(), || {
+            !crate::host::on_wine() && crate::host::host().is_some_and(|h| roomy(h.is_discrete_nvidia(), h.dedicated_mib()))
+        });
+        tracing::info!(on, value, "frame generation: FSR's on a compute queue of its own (LEILA_FG_OFFLOAD)");
+        on
+    })
+}
+
+fn roomy(nvidia: bool, mib: u64) -> bool {
+    nvidia && mib >= 5 * 1024 + 512
+}
+
+fn beside_from(value: Option<&str>, known: impl FnOnce() -> bool) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("compute") => true,
+        None | Some("" | "auto") => known(),
+        _ => false,
+    }
+}
+
+fn on_present_from(value: Option<&str>, on: impl FnOnce() -> bool) -> bool {
+    !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("compute" | "auto")) && on()
+}
+
+#[cfg(test)]
+#[test]
+fn the_offload_words_name_one_queue_each() {
+    for (value, known, beside, present) in [
+        (None, true, true, false),
+        (None, false, false, false),
+        (Some(""), true, true, false),
+        (Some("0"), true, false, false),
+        (Some("off"), true, false, false),
+        (Some("1"), true, false, true),
+        (Some("compute"), false, true, false),
+        (Some(" Auto "), true, true, false),
+        (Some("auto"), false, false, false),
+    ] {
+        assert_eq!(beside_from(value, || known), beside, "{value:?}");
+        assert_eq!(on_present_from(value, || value == Some("1")), present, "{value:?}");
+    }
+    assert!(roomy(true, 5955) && roomy(true, 8 * 1024));
+    assert!(!roomy(true, 4 * 1024) && !roomy(true, 0) && !roomy(false, 16 * 1024));
+}
+
+fn beside_now() -> bool {
+    beside_configured() != crate::flip::on(crate::flip::FG_COMPUTE)
 }
 
 fn beside_wanted() -> bool {
@@ -66,10 +114,13 @@ pub enum Generator {
     Fsr,
     Mvfg,
     Ditto,
+    Xess,
 }
 
 impl Generator {
-    const ALL: [Generator; 4] = [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto];
+    const COUNT: usize = 5;
+    const ALL: [Generator; Self::COUNT] =
+        [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto, Generator::Xess];
 
     fn index(self) -> usize {
         self as usize
@@ -81,6 +132,7 @@ impl Generator {
             Generator::Fsr => "FSR",
             Generator::Mvfg => "MVFG",
             Generator::Ditto => "DittoSR",
+            Generator::Xess => "XeSS",
         }
     }
 
@@ -90,6 +142,7 @@ impl Generator {
             Generator::Fsr => "layer: FSR frame generation",
             Generator::Mvfg => "layer: MVFG frame generation",
             Generator::Ditto => "layer: DittoSR frame generation",
+            Generator::Xess => "layer: XeSS frame generation",
         }
     }
 
@@ -105,12 +158,12 @@ static ASKED: AtomicU32 = AtomicU32::new(0);
 
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 
-static OFFERED: [OnceLock<Result<u32, String>>; 4] = [const { OnceLock::new() }; 4];
+static OFFERED: [OnceLock<Result<u32, String>>; Generator::COUNT] = [const { OnceLock::new() }; Generator::COUNT];
 
 static FSR_VERSIONS: OnceLock<Vec<String>> = OnceLock::new();
 static FSR_RUNS: Mutex<Option<String>> = Mutex::new(None);
 
-static GAVE_UP: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
+static GAVE_UP: [OnceLock<String>; Generator::COUNT] = [const { OnceLock::new() }; Generator::COUNT];
 
 const NO_UPSCALER: &str =
     "the layer does not answer the title's upscaler, and the frame's depth and motion vectors come from its dispatch";
@@ -122,7 +175,7 @@ fn not_prepared(generator: Generator) -> String {
         Generator::Dlss => Some(crate::dlss::DLSS),
         Generator::Fsr => Some(crate::dlss::FSR),
         Generator::Ditto => Some(crate::dlss::DITTO),
-        Generator::Mvfg => None,
+        Generator::Mvfg | Generator::Xess => None,
     };
     no_upscaler(upscaler.and_then(crate::dlss::why_missing))
 }
@@ -145,6 +198,8 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     let raw = OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(not_prepared(generator)))?;
     Ok(match generator {
         Generator::Dlss => crate::mfg::effective_max_generated(raw).clamp(1, MOST_GENERATED),
+        Generator::Xess => crate::xefg::most(),
+        Generator::Fsr if crate::fsrmulti::on() && !crate::fsrmulti::out() => crate::fsrmulti::MOST,
         _ => raw,
     })
 }
@@ -155,9 +210,71 @@ fn chosen() -> Generator {
         2 => Generator::Fsr,
         3 => Generator::Mvfg,
         4 => Generator::Ditto,
+        5 if fsr_instead(xess_out(), crate::xefg::unfit(), can(Generator::Fsr)) => Generator::Fsr,
+        5 => Generator::Xess,
         _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
         _ => Generator::Dlss,
     }
+}
+
+fn fsr_instead(out: bool, unfit: bool, fsr: bool) -> bool {
+    fsr && (out || unfit)
+}
+
+fn xess_out() -> bool {
+    let index = Generator::Xess.index();
+    GAVE_UP[index].get().is_some() || matches!(OFFERED[index].get(), Some(Err(_)))
+}
+
+pub fn offers(which: u32) -> bool {
+    let Some(&generator) = which.checked_sub(1).and_then(|i| Generator::ALL.get(i as usize)) else { return false };
+    if crate::slfg::live() { generator == Generator::Dlss } else { can(generator) }
+}
+
+pub fn card_timed() -> bool {
+    crate::slfg::live()
+}
+
+pub fn shown_by_maker() -> bool {
+    crate::slfg::live() || crate::xefg::live()
+}
+
+pub fn fsr_multi() -> bool {
+    crate::fsrmulti::on()
+}
+
+pub fn needs_newer_rtx() -> bool {
+    !matches!(crate::mfg::arch(), crate::mfg::Arch::Ada | crate::mfg::Arch::Blackwell) && !offers(Generator::Dlss as u32 + 1)
+}
+
+fn numbered(which: u32) -> Option<Generator> {
+    match which.checked_sub(1) {
+        None => Some(chosen()),
+        Some(i) => Generator::ALL.get(i as usize).copied(),
+    }
+}
+
+pub fn most_of(which: u32) -> Result<u32, String> {
+    let generator = numbered(which).ok_or_else(|| format!("no generator {which}"))?;
+    if crate::slfg::live() && generator == Generator::Dlss {
+        return crate::slfg::most().map_or_else(|| offered_by(Generator::Dlss), Ok);
+    }
+    offered_by(generator)
+}
+
+pub fn makes(which: u32, count: u32) -> bool {
+    let Some(generator) = numbered(which) else { return false };
+    count != 0 && most_of(which).is_ok_and(|most| within(generator, count, most) == count)
+}
+
+pub fn most_offered() -> u32 {
+    if crate::slfg::live() {
+        return crate::slfg::most().or_else(|| offered_by(Generator::Dlss).ok()).unwrap_or(1);
+    }
+    if chosen() == Generator::Xess && can(Generator::Xess) {
+        crate::xefg::look();
+    }
+    offered().map_or(0, |(_, most)| most)
 }
 
 pub fn offered() -> Result<(Generator, u32), String> {
@@ -180,7 +297,7 @@ pub fn ask(count: u32) -> u32 {
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1..=4)) => n,
+            Some(n @ (1..=5)) => n,
             _ => 0,
         },
         Relaxed,
@@ -195,6 +312,9 @@ pub fn status() -> String {
     if let Some(said) = crate::slfg::status() {
         return said;
     }
+    if crate::xefg::stuck() {
+        return leila_core::i18n::text("status.fg_restart").to_owned();
+    }
     let (generator, most) = match offered() {
         Ok(found) => found,
         Err(why) => return leila_core::i18n::format("status.not_there", &[&why]),
@@ -202,8 +322,10 @@ pub fn status() -> String {
     if !crate::dlss::on() {
         return leila_core::i18n::text("status.fg_needs_upscaler").to_owned();
     }
-    let count = asked.min(most);
-    let mut said = if (running(), generated_each()) != (Some(generator), count) {
+    let count = within(generator, asked, most);
+    let mut said = if generator == Generator::Xess {
+        crate::xefg::status()
+    } else if (running(), generated_each()) != (Some(generator), count) {
         leila_core::i18n::format("status.fg_next_present", &[&generator.name()])
     } else {
         match generator {
@@ -211,11 +333,25 @@ pub fn status() -> String {
             Generator::Fsr => leila_core::i18n::format("status.fg_fsr_active", &[&count, &(count + 1), &fsr_version()]),
             Generator::Mvfg => leila_core::i18n::format("status.fg_mvfg_active", &[&count, &(count + 1)]),
             Generator::Ditto => leila_core::i18n::format("status.fg_ditto_active", &[&count, &(count + 1)]),
+            Generator::Xess => crate::xefg::status(),
         }
     };
-    if asked > most {
+    if generator == Generator::Fsr && asked != 1 && crate::fsrmulti::on() {
+        said.push(' ');
+        said.push_str(leila_core::i18n::text(if crate::fsrmulti::out() {
+            "status.fg_fsr_multi_out"
+        } else if count == asked {
+            "status.fg_fsr_multi"
+        } else {
+            "status.fg_fsr_two_or_four"
+        }));
+    } else if asked > most {
         said.push(' ');
         said.push_str(&leila_core::i18n::format("status.fg_most", &[&(most + 1)]));
+    }
+    if generator == Generator::Fsr && ASKED_GENERATOR.load(Relaxed) == 5 {
+        said.push(' ');
+        said.push_str(crate::xefg::why_fsr());
     }
     if generator == Generator::Dlss
         && let Some(note) = crate::mfg::status_note()
@@ -239,9 +375,32 @@ fn asked() -> u32 {
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
     match offered_by(generator) {
-        Ok(most) if can(generator) => (generator, asked().min(most)),
+        Ok(most) if can(generator) => (generator, within(generator, asked(), most)),
         _ => (generator, 0),
     }
+}
+
+fn within(generator: Generator, asked: u32, most: u32) -> u32 {
+    if generator == Generator::Fsr { crate::fsrmulti::count(asked, most) } else { asked.min(most) }
+}
+
+fn by_hand((generator, count): (Generator, u32)) -> (Generator, u32) {
+    (generator, if generator == Generator::Xess { 0 } else { count })
+}
+
+pub(crate) fn asked_of_xess() -> u32 {
+    match wanted() {
+        (Generator::Xess, count) => count,
+        _ => 0,
+    }
+}
+
+pub(crate) fn asked_of_others() -> u32 {
+    by_hand(wanted()).1
+}
+
+pub(crate) fn give_up_xess(why: &str) {
+    give_up(Generator::Xess, format_args!("{why}"), || None);
 }
 
 static GENERATED_EACH: AtomicU32 = AtomicU32::new(0);
@@ -276,6 +435,35 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct TitleFrameInputs {
+    camera: Option<Camera>,
+}
+
+thread_local! {
+    static TITLE_FRAME_INPUTS: std::cell::Cell<Option<TitleFrameInputs>> = const { std::cell::Cell::new(None) };
+}
+
+impl TitleFrameInputs {
+    pub(crate) fn capture() -> Self {
+        Self { camera: title_camera() }
+    }
+
+    pub(crate) fn replay<T>(self, run: impl FnOnce() -> T) -> T {
+        let before = TITLE_FRAME_INPUTS.replace(Some(self));
+        let result = run();
+        TITLE_FRAME_INPUTS.set(before);
+        result
+    }
+}
+
+pub(crate) fn title_camera() -> Option<Camera> {
+    match TITLE_FRAME_INPUTS.get() {
+        Some(inputs) => inputs.camera,
+        None => CAMERA_SOURCE.get().and_then(|read| read()),
+    }
+}
+
 pub fn prepare() -> Vec<String> {
     let mut lines = Vec::new();
     for generator in Generator::ALL {
@@ -284,6 +472,7 @@ pub fn prepare() -> Vec<String> {
             Generator::Fsr => available_fsr(),
             Generator::Mvfg => available_mvfg(),
             Generator::Ditto => available_ditto(),
+            Generator::Xess => available_xess(),
         });
         let found = offered_by(generator);
         let name = generator.name();
@@ -292,7 +481,7 @@ pub fn prepare() -> Vec<String> {
                 "frame generation by {name} available: at most {most} generated to each frame of the title ({}x){}",
                 most + 1,
                 match generator {
-                    Generator::Dlss | Generator::Mvfg | Generator::Ditto => String::new(),
+                    Generator::Dlss | Generator::Mvfg | Generator::Ditto | Generator::Xess => String::new(),
                     Generator::Fsr => format!("; versions {}", FSR_VERSIONS.get().map_or(String::new(), |v| v.join(", "))),
                 }
             ),
@@ -376,7 +565,7 @@ fn count_note(
     })
 }
 
-fn file_version(file: &[u8]) -> Option<[u16; 4]> {
+pub(crate) fn file_version(file: &[u8]) -> Option<[u16; 4]> {
     let start = [0xFEEF_04BD_u32.to_le_bytes(), 0x0001_0000_u32.to_le_bytes()].concat();
     let at = file.windows(start.len()).position(|w| w == start)?;
     let u32_at = |at: usize| Some(u32::from_le_bytes(file.get(at..at + 4)?.try_into().ok()?));
@@ -399,7 +588,7 @@ struct LoadedDll {
     version: [u16; 4],
 }
 
-fn loaded_dll_path_and_version(name: &str) -> Option<(std::ffi::OsString, [u16; 4])> {
+pub(crate) fn loaded_dll_path_and_version(name: &str) -> Option<(std::ffi::OsString, [u16; 4])> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::FreeLibrary;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW};
@@ -883,6 +1072,17 @@ fn available_ditto() -> Result<u32, String> {
     }
 }
 
+fn available_xess() -> Result<u32, String> {
+    crate::xefg::found()?;
+    if CAMERA_SOURCE.get().is_none() {
+        return Err(NO_CAMERA_HOOK.to_owned());
+    }
+    if ASKED_GENERATOR.load(Relaxed) == 5 && asked() != 0 {
+        crate::xefg::prepare()?;
+    }
+    Ok(crate::xefg::most())
+}
+
 pub(crate) struct Dispatched {
     pub depth: This,
     pub vectors: This,
@@ -978,10 +1178,10 @@ static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 
 static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
 
-static GENERATED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static GENERATED: [AtomicU64; Generator::COUNT] = [const { AtomicU64::new(0) }; Generator::COUNT];
 static PRESENTED: AtomicU64 = AtomicU64::new(0);
 static TITLE_FRAMES: AtomicU64 = AtomicU64::new(0);
-static FAILED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static FAILED: [AtomicU64; Generator::COUNT] = [const { AtomicU64::new(0) }; Generator::COUNT];
 static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
 static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
 static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
@@ -990,7 +1190,7 @@ static LATE: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static COPIED: AtomicU64 = AtomicU64::new(0);
 static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
-static FEATURES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static FEATURES: [AtomicU64; Generator::COUNT] = [const { AtomicU64::new(0) }; Generator::COUNT];
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
 
 fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
@@ -1118,8 +1318,8 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) -> bool {
     crate::ray_regen::upscaler_named(d);
     let remember_warp = || crate::frame_warp::enabled()
-        && remember(list, title_list, None, CAMERA_SOURCE.get().and_then(|read| read()), d);
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+        && remember(list, title_list, None, title_camera(), d);
+    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) && !crate::xefg::latency() {
         return remember_warp();
     }
     let _zone = leila_tracy::zone!("frame generation: copy the frame's inputs");
@@ -1136,6 +1336,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) -> b
     let vectors_size = if d.vectors_at_output { d.upscale } else { d.render };
     let subrect = subrect_copy()
         && !crate::slfg::live()
+        && !crate::xefg::live()
         && matches!(generator, Some(Generator::Dlss | Generator::Mvfg));
     let depth_used = if matches!(generator, Some(Generator::Mvfg)) { vectors_size } else { d.render };
     let box_of = |index: usize, used: [u32; 2]| -> Option<D3D12_BOX> {
@@ -1220,7 +1421,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) -> b
         depth_inverted: d.depth_inverted,
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
-        camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        camera: title_camera(),
     };
     let camera = inputs.camera;
     remember(list, title_list, Some(inputs), camera, d)
@@ -1485,7 +1686,7 @@ fn the_generation_goes_apart_only_with_inputs_of_its_own() {
     assert_eq!(apart(false, true), Apart::No);
     assert_eq!(apart(true, true), Apart::Compute);
     assert_eq!(apart(true, false), Apart::Present);
-    assert!(!beside_wanted());
+    assert!(!queued());
     assert_eq!(picture_rest(), PICTURE_REST);
 }
 
@@ -1542,6 +1743,7 @@ struct Made {
     picture: (u32, u32, i32),
     render: [u32; 2],
     flags: u32,
+    outer: bool,
 }
 
 struct Feature {
@@ -1551,7 +1753,7 @@ struct Feature {
 
 enum Of {
     Ngx(NgxFeature),
-    Fsr(crate::fsrfg::Context),
+    Fsr(crate::fsrfg::Context, Option<Box<Mutex<crate::fsrmulti::Outer>>>),
     Mvfg(crate::mvfg::Context),
 }
 
@@ -1613,9 +1815,9 @@ fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(S
     None
 }
 
-fn anchor_deadlines(waiting: &mut VecDeque<(Instant, Shown)>, start: Instant, shift: Duration) {
+fn anchor_deadlines(waiting: &mut VecDeque<(Instant, Shown)>, start: Instant, shift: Duration, even: bool) {
     let n = waiting.len() as u32;
-    if n >= 3 {
+    if n >= 3 && !even {
         let last = waiting.back().unwrap().0;
         let first = (start + shift).min(last);
         let span = last.saturating_duration_since(first);
@@ -1640,7 +1842,7 @@ fn four_x_anchor_preserves_the_title_deadline() {
         (at(16), Shown::Generated(2)),
         (at(24), Shown::Kept),
     ]);
-    anchor_deadlines(&mut pending, start, Duration::from_millis(6));
+    anchor_deadlines(&mut pending, start, Duration::from_millis(6), false);
     assert_eq!(times(&pending), [at(12), at(18), at(24)]);
 
     let mut five_x = VecDeque::from([
@@ -1649,7 +1851,7 @@ fn four_x_anchor_preserves_the_title_deadline() {
         (at(30), Shown::Generated(3)),
         (at(40), Shown::Kept),
     ]);
-    anchor_deadlines(&mut five_x, start, Duration::from_millis(8));
+    anchor_deadlines(&mut five_x, start, Duration::from_millis(8), false);
     assert_eq!(times(&five_x), [at(16), at(24), at(32), at(40)]);
     let mut six_x = VecDeque::from([
         (at(8), Shown::Generated(1)),
@@ -1658,14 +1860,14 @@ fn four_x_anchor_preserves_the_title_deadline() {
         (at(32), Shown::Generated(4)),
         (at(40), Shown::Kept),
     ]);
-    anchor_deadlines(&mut six_x, start, Duration::from_millis(5));
+    anchor_deadlines(&mut six_x, start, Duration::from_millis(5), false);
     assert_eq!(times(&six_x), [at(12), at(19), at(26), at(33), at(40)]);
 
     let mut two_x = VecDeque::from([(at(16), Shown::Kept)]);
-    anchor_deadlines(&mut two_x, start, Duration::from_millis(6));
+    anchor_deadlines(&mut two_x, start, Duration::from_millis(6), false);
     assert_eq!(times(&two_x), [at(22)]);
     let mut three_x = VecDeque::from([(at(10), Shown::Generated(1)), (at(20), Shown::Kept)]);
-    anchor_deadlines(&mut three_x, start, Duration::from_millis(6));
+    anchor_deadlines(&mut three_x, start, Duration::from_millis(6), false);
     assert_eq!(times(&three_x), [at(16), at(26)]);
 
     let mut late = VecDeque::from([
@@ -1673,10 +1875,52 @@ fn four_x_anchor_preserves_the_title_deadline() {
         (at(16), Shown::Generated(2)),
         (at(24), Shown::Kept),
     ]);
-    anchor_deadlines(&mut late, start, Duration::from_millis(30));
+    anchor_deadlines(&mut late, start, Duration::from_millis(30), false);
     assert_eq!(times(&late), [at(24), at(24), at(24)]);
     assert!(take_due(&mut late, at(24)) == Some((Shown::Kept, 2)));
     assert!(late.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn every_count_is_shown_at_even_steps_with_even_steps_asked_for() {
+    let (interval, took) = (Duration::from_millis(40), Duration::from_millis(5));
+    let gaps = |each: u32, even: bool| {
+        let start = Instant::now();
+        let step = interval / (each + 1);
+        let shift = made_shift(took, true, step, false).min(anchor_wait_cap(interval, each));
+        let mut waiting: VecDeque<_> = (1..each).map(|k| (start + step * k, Shown::Generated(k as usize))).collect();
+        waiting.push_back((start + step * each, Shown::Kept));
+        anchor_deadlines(&mut waiting, start, shift, even);
+        let mut at = vec![start + took];
+        at.extend(waiting.iter().map(|(at, _)| *at));
+        at.push(start + interval + took);
+        at.windows(2).map(|w| (w[1] - w[0]).as_secs_f64() * 1000.0).collect::<Vec<_>>()
+    };
+    for each in 1..=5u32 {
+        let step = 40.0 / f64::from(each + 1);
+        assert!(gaps(each, true).iter().all(|g| (g - step).abs() < 0.01), "{}x", each + 1);
+        let last = *gaps(each, false).last().unwrap();
+        assert!(if each < 3 { (last - step).abs() < 0.01 } else { (last - step - 5.0).abs() < 0.01 }, "{}x: {last}", each + 1);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn every_asked_count_reaches_its_generator() {
+    for generator in Generator::ALL {
+        for asked in 0..=MOST_GENERATED {
+            for most in 1..=MOST_GENERATED {
+                let got = within(generator, asked, most);
+                match (generator, asked, most) {
+                    (Generator::Fsr, 0, _) => assert_eq!(got, 0),
+                    (Generator::Fsr, 3.., 3..) => assert_eq!(got, 3),
+                    (Generator::Fsr, ..) => assert_eq!(got, 1),
+                    _ => assert_eq!(got, asked.min(most)),
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1692,7 +1936,7 @@ fn four_x_wake_past_the_cap_keeps_the_title_deadline() {
         (at(16), Shown::Generated(2)),
         (at(24), Shown::Kept),
     ]);
-    anchor_deadlines(&mut pending, start, took.min(most));
+    anchor_deadlines(&mut pending, start, took.min(most), false);
     assert_eq!(pending.back().map(|&(at, _)| at), Some(at(24)));
     assert!(take_due(&mut pending, start + took) == Some((Shown::Kept, 2)));
     assert!(pending.is_empty());
@@ -1750,7 +1994,7 @@ mod half_step_pacing_tests {
                         }
                         waiting.push_back((start + step * each, Shown::Kept));
                         let shift = made_shift(took, made, step, true).min(most);
-                        anchor_deadlines(&mut waiting, start, shift);
+                        anchor_deadlines(&mut waiting, start, shift, false);
                         let kept = waiting.back().unwrap().0;
                         assert!(
                             kept + step / 2 <= start + interval,
@@ -1772,7 +2016,7 @@ mod half_step_pacing_tests {
         let took = Duration::from_millis(10);
         let mut waiting: VecDeque<(Instant, Shown)> = VecDeque::new();
         waiting.push_back((start + step * each, Shown::Kept));
-        anchor_deadlines(&mut waiting, start, made_shift(took, true, step, false).min(most));
+        anchor_deadlines(&mut waiting, start, made_shift(took, true, step, false).min(most), false);
         assert!(waiting.back().unwrap().0 + step / 2 > start + interval);
     }
 }
@@ -2053,7 +2297,10 @@ impl Presenting {
             }
             side
         });
-        let ready = on_queue.as_ref().filter(|_| !beside_configured() && leila_core::switch::on("LEILA_FG_OFFLOAD")).and_then(|_| {
+        let ready = on_queue.as_ref().filter(|_| {
+            let value = std::env::var("LEILA_FG_OFFLOAD").ok();
+            on_present_from(value.as_deref(), || leila_core::switch::on("LEILA_FG_OFFLOAD"))
+        }).and_then(|_| {
             unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()
         });
         let beside = on_queue.as_ref().filter(|_| beside_wanted()).and_then(|_| Beside::new(host));
@@ -2516,7 +2763,15 @@ impl Presenting {
         wait_run(&self.fence, self.sent, self.owed, patience) && on_queue
     }
 
-    fn pictures_for(&mut self, host: &Host, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
+    fn pictures_for(
+        &mut self,
+        host: &Host,
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        count: usize,
+        over: &[Over],
+        inputs_like: Option<[(u64, u32, i32); 2]>,
+    ) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
         let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
         let window = self.window.0;
@@ -2531,7 +2786,12 @@ impl Presenting {
             (Some(set), Some(side)) => side.sets[set].as_ref(),
             _ => self.pictures.as_ref(),
         };
-        if let Some(p) = current.filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for && p.over_small == over_small) {
+        if let Some(p) = current.filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for && p.over_small == over_small)
+            .filter(|p| match (inputs_like, p.guides.get()) {
+                (Some(like), Some(Some(guides))) => guides.each_ref().map(|g| describe(g).1) == like,
+                _ => true,
+            })
+        {
             return Some(p.clone());
         }
         let desc = D3D12_RESOURCE_DESC {
@@ -2705,8 +2965,23 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
             render,
             made.flags,
         ) {
-            Ok(context) => Some(Of::Fsr(context)),
+            Ok(context) if made.outer => {
+                match crate::fsrmulti::Outer::make([picture.0, picture.1], DXGI_FORMAT(picture.2), render, made.flags) {
+                    Ok(outer) => {
+                        tracing::info!(card_memory_mb = outer.memory() / (1 << 20), "FSR frame generation: 4x, experimental");
+                        Some(Of::Fsr(context, Some(Box::new(Mutex::new(outer)))))
+                    }
+                    Err(why) => {
+                        crate::fsrmulti::give_up(&why);
+                        None
+                    }
+                }
+            }
+            Ok(context) => Some(Of::Fsr(context, None)),
             Err(why) => {
+                if made.outer {
+                    crate::fsrmulti::give_up(&why);
+                }
                 tracing::error!(
                     picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
                     render = format_args!("{}x{}", render[0], render[1]),
@@ -2728,6 +3003,7 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
                 None
             }
         },
+        Generator::Xess => None,
     };
     memory("right after the frame generation feature is made");
     crate::hitch::note("frame generation feature made", None);
@@ -2740,7 +3016,7 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
             generated_each = generated_each(),
             "DLSS frame generation: feature made"
         ),
-        Of::Fsr(context) => {
+        Of::Fsr(context, _) => {
             if made.generator == Generator::Fsr {
                 *held(&FSR_RUNS) = Some(context.provider.clone());
             }
@@ -3053,7 +3329,9 @@ fn give_up(
 }
 
 fn give_up_line(generator: Generator, why: &str, named: bool, to_try: Option<&str>) -> String {
-    let after = if named {
+    let after = if generator == Generator::Xess {
+        "FSR takes over where it can"
+    } else if named {
         "the title's frames are presented as they are"
     } else {
         "the other generator takes over where it can"
@@ -3170,7 +3448,7 @@ mod give_up_tests {
 
     #[test]
     fn nothing_to_try_is_said_for_the_other_generators_and_no_file_is_read() {
-        for generator in [Generator::Fsr, Generator::Mvfg, Generator::Ditto] {
+        for generator in [Generator::Fsr, Generator::Mvfg, Generator::Ditto, Generator::Xess] {
             assert_eq!(
                 to_try(generator, true, || panic!("the version was asked for")),
                 None,
@@ -3188,6 +3466,10 @@ mod give_up_tests {
         assert_eq!(
             give_up_line(Generator::Dlss, "no fence", true, None),
             "DLSS frame generation is off for the rest of the run: no fence; the title's frames are presented as they are"
+        );
+        assert_eq!(
+            give_up_line(Generator::Xess, "no context", true, None),
+            "XeSS frame generation is off for the rest of the run: no context; FSR takes over where it can"
         );
     }
 
@@ -3323,7 +3605,7 @@ pub(crate) fn present(
     if let Some(frame) = warp.as_deref_mut().filter(|_| over.is_empty()) {
         frame.hudless = hudless.clone();
     }
-    let target = wanted();
+    let target = by_hand(wanted());
     if target.1 == 0 && generated_each() == 0 {
         return false;
     }
@@ -3402,12 +3684,17 @@ pub(crate) fn present(
         picture,
         render: inputs.render,
         flags: match generator {
-            Generator::Dlss | Generator::Mvfg => 0,
+            Generator::Dlss | Generator::Mvfg | Generator::Xess => 0,
             Generator::Fsr | Generator::Ditto => {
                 crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format)
             }
         },
+        outer: generator == Generator::Fsr && each > 1,
     };
+    if wanted.outer && !crate::fsrmulti::Outer::takes(inputs.vectors_jittered, inputs.vectors_at_output) {
+        crate::fsrmulti::give_up("the title's motion vectors are not at the render size, or hold the jitter");
+        return aside(p, failed);
+    }
     if p.refused == Some(wanted) {
         return aside(p, failed);
     }
@@ -3422,7 +3709,10 @@ pub(crate) fn present(
         }
         set
     });
-    let Some(pictures) = p.pictures_for(host, size, format, each as usize, over) else {
+    let compute = generator == Generator::Fsr && (!wanted.outer || crate::fsrmulti::beside()) && p.beside.as_ref().is_some_and(|b| !b.off) && beside_now();
+    let offload = compute || (generator == Generator::Fsr && p.ready.is_some());
+    let inputs_like = offload.then(|| [&inputs.copies.depth, &inputs.copies.vectors].map(|t| describe(t).1));
+    let Some(pictures) = p.pictures_for(host, size, format, each as usize, over, inputs_like) else {
         give_up(
             generator,
             format_args!("no textures for the generated frames"),
@@ -3441,10 +3731,6 @@ pub(crate) fn present(
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     let hudless = if over.is_empty() { hudless } else { None };
-    let compute = generator == Generator::Fsr
-        && p.beside.as_ref().is_some_and(|b| !b.off)
-        && (beside_configured() || crate::flip::on(crate::flip::FG_COMPUTE));
-    let offload = compute || (generator == Generator::Fsr && p.ready.is_some());
     let scene = hudless.as_ref().filter(|bare| {
         if !offload && p.warp[set.unwrap_or(0)].is_none() {
             return false;
@@ -3570,9 +3856,9 @@ pub(crate) fn present(
                             }
                         }
                     }
-                    Of::Fsr(context) => {
+                    Of::Fsr(context, outer) => {
                         let bare = hudless.filter(|h| {
-                            context.library() == crate::ffx::Library::Ditto && crate::mvfg::interface_ready() && {
+                            (outer.is_some() || context.library() == crate::ffx::Library::Ditto) && crate::mvfg::interface_ready() && {
                                 let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
                                 (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
                             }
@@ -3599,13 +3885,16 @@ pub(crate) fn present(
                             forward,
                             hudless,
                         };
-                        failure = context.generate(list, &frame).err();
+                        failure = match outer {
+                            Some(outer) => held(outer).generate(context, list, &frame, inputs.depth_inverted).err(),
+                            None => context.generate(list, &frame).err(),
+                        };
                         if let (None, Some(bare)) = (&failure, bare) {
                             let generated = &pictures.generated;
                             if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format) {
                                 static SAID: AtomicBool = AtomicBool::new(false);
                                 if !SAID.swap(true, Relaxed) {
-                                    tracing::warn!("DittoSR frame generation: the interface not put back ({why})");
+                                    tracing::warn!("{} frame generation: the interface not put back ({why})", generator.name());
                                 }
                             }
                         }
@@ -3700,11 +3989,14 @@ pub(crate) fn present(
     }
     if feature.is_none() || failure.is_some() {
         failed.fetch_add(1, Relaxed);
+        if wanted.outer && let Some(why) = failure.take() {
+            crate::fsrmulti::give_up(&why);
+        }
         if let Some(why) = failure {
             if eval_invalid_param {
                 warn_if_dlss_version_mismatch();
             }
-            static SAID: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+            static SAID: [AtomicBool; Generator::COUNT] = [const { AtomicBool::new(false) }; Generator::COUNT];
             if !SAID[generator.index()].swap(true, Relaxed) {
                 tracing::error!(
                     "{} frame generation: {why}; the frame is presented as it is (said once; counted)",
@@ -3858,6 +4150,17 @@ fn pace_half_step() -> bool {
     })
 }
 
+fn pace_even() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leila_core::switch::on("LEILA_FG_EVEN_STEPS");
+        if on {
+            tracing::info!("frame generation: even steps between the pictures at 4x to 6x too (LEILA_FG_EVEN_STEPS)");
+        }
+        on
+    })
+}
+
 fn made_shift(took: Duration, made: bool, step: Duration, half_step: bool) -> Duration {
     if !half_step {
         return took;
@@ -3927,7 +4230,7 @@ fn pacer() {
             if made || took >= most || (half && took >= step / 2) {
                 p.anchor = None;
                 let shift = made_shift(took, made, step, half).min(most);
-                anchor_deadlines(&mut p.waiting, since, shift);
+                anchor_deadlines(&mut p.waiting, since, shift, pace_even());
             } else {
                 presenting = WAITING
                     .wait_timeout(presenting, Duration::from_micros(500))
@@ -3967,7 +4270,7 @@ pub(crate) fn report(frames: f64) {
     }
     let take = |v: &AtomicU64| v.swap(0, Relaxed) as f64;
     let per_second = |v: f64| if seconds > 0.0 { v / seconds } else { 0.0 };
-    let [dlss, fsr, mvfg, ditto] = Generator::ALL.map(|g| g.index());
+    let [dlss, fsr, mvfg, ditto, _] = Generator::ALL.map(|g| g.index());
     for (name, index) in [("MVFG", mvfg), ("DittoSR", ditto)] {
         tracing::debug!(
             "  frame generation by {name}: per second {:.1} frames generated; per frame of the title {:.2} failed; \
@@ -4187,6 +4490,10 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
     frame
 }
 
+pub(crate) fn frame_waits() -> bool {
+    held(&SUBMITTED).is_some()
+}
+
 fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
     let inputs = held(&SUBMITTED).take()?;
     if !enabled {
@@ -4226,6 +4533,42 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
 impl ForStreamline {
     pub(crate) fn has_camera(&self) -> bool {
         self.camera.is_some()
+    }
+
+    pub(crate) fn input_kind(&self) -> (bool, bool) {
+        (self.depth_inverted, self.vectors_jittered)
+    }
+
+    pub(crate) fn for_xess(&self) -> Result<crate::xefg::Frame, crate::xefg::Missing> {
+        if self.vectors_size != self.render {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(
+                    render = ?self.render,
+                    motion_vectors = ?self.vectors_size,
+                    "XeSS frame generation: depth and motion vectors are not of one size; such frames are presented as they are"
+                );
+            }
+            return Err(crate::xefg::Missing::OneSize);
+        }
+        let Some(camera) = &self.camera else {
+            NO_CAMERA.fetch_add(1, Relaxed);
+            return Err(crate::xefg::Missing::Camera);
+        };
+        let (view, projection) = (single(&camera.view.from_world), single(&camera.view.to_clip));
+        if !view.iter().chain(&projection).flatten().all(|v| v.is_finite()) {
+            return Err(crate::xefg::Missing::Camera);
+        }
+        Ok(crate::xefg::Frame {
+            depth: self.depth.clone(),
+            vectors: self.vectors.clone(),
+            size: self.render,
+            view,
+            projection,
+            jitter: self.jitter,
+            vectors_scale: self.vectors_scale,
+            reset: self.reset,
+        })
     }
 
     pub(crate) fn constants(&self, reset_history: bool) -> crate::slfg::abi::Constants {
@@ -4445,6 +4788,7 @@ mod card_time_tests {
             "layer: FSR frame generation",
             "layer: MVFG frame generation",
             "layer: DittoSR frame generation",
+            "layer: XeSS frame generation",
             "layer: frame generation's copies of the title's picture",
             "layer: frame generation's pictures into the window",
             "layer: frame generation's interface plane made smaller",
@@ -4539,5 +4883,32 @@ mod subrect_copy_tests {
         for (i, desc) in others.iter().enumerate() {
             assert!(!subrect_can_copy(desc), "case {i}");
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fsr_takes_the_place_of_xess_only_when_xess_cannot_run_and_fsr_can() {
+    assert!(!fsr_instead(false, false, true));
+    assert!(fsr_instead(true, false, true) && fsr_instead(false, true, true));
+    assert!(!fsr_instead(true, true, false));
+}
+
+#[cfg(test)]
+#[test]
+fn a_generator_is_offered_by_its_number_only_once_it_is_known_to_be_there() {
+    for which in [0, 1, 2, 3, 4, 5, 6] {
+        assert!(!offers(which), "{which}");
+    }
+    assert!(Generator::ALL.iter().enumerate().all(|(i, g)| g.index() == i));
+}
+
+#[cfg(test)]
+#[test]
+fn only_xess_is_never_generated_by_hand() {
+    for generator in Generator::ALL {
+        let count = if generator == Generator::Xess { 0 } else { 2 };
+        assert_eq!(by_hand((generator, 2)), (generator, count));
+        assert_eq!(by_hand((generator, 0)), (generator, 0));
     }
 }

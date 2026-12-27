@@ -14,23 +14,61 @@ mod lent;
 mod pages;
 mod split;
 mod stream;
+mod window;
 
 pub(crate) use frozen::{
     clear as frozen_clear, faulted as frozen_faulted, release as frozen_release, shown_again as frozen_shown_again,
-    signalled as copies_signalled, went as copies_went, write_begins as frozen_write_begins, write_ends as frozen_write_ends,
+    write_begins as frozen_write_begins, write_ends as frozen_write_ends,
     written_later as frozen_written_later,
 };
+pub use frozen::steady as steady_region;
 pub(crate) use lent::wanted as in_place_wanted;
 pub use lent::{any_lent, reused as frame_heap_reused};
 pub(crate) use pages::LEFT_OUT as PAGE_LEFT_OUT;
-pub use pages::page_written;
+pub use pages::{page_written, page_written_from};
 pub use split::batched;
+
+pub fn card_way() -> &'static str {
+    let heaps = || crate::host::host_if_initialized().is_some_and(|h| h.upload_heaps_supported());
+    if direct::in_use() || window::in_use() && heaps() {
+        "look.card_way.bar"
+    } else if window::in_use() {
+        "look.card_way.window"
+    } else {
+        "look.card_way.usual"
+    }
+}
 
 pub(crate) fn direct_wanted() -> bool {
     direct::wanted()
 }
 
+pub(crate) fn upload_heap_by_window() -> bool {
+    direct::by_window()
+}
+
+pub(crate) fn window_wanted() -> bool {
+    if !crate::cardwindow::wanted() {
+        return false;
+    }
+    if !coalesce_on() {
+        tracing::info!("card window (LEILA_CARD_WINDOW): not used, it needs LEILA_HEAP_COALESCE=1");
+    }
+    coalesce_on()
+}
+
+pub(crate) fn copies_went() {
+    frozen::went();
+    window::went();
+}
+
+pub(crate) fn copies_signalled(value: u64) {
+    frozen::signalled(value);
+    window::signalled(value);
+}
+
 pub(crate) fn cut(number: u64) {
+    window::cut(number);
     if !direct::in_use() {
         return;
     }
@@ -187,6 +225,7 @@ struct Heap {
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
+    window: Option<window::Window>,
     pending_small: Vec<SmallWrite>,
     pending_min_at: u64,
     pending_max_end: u64,
@@ -206,6 +245,7 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
+    window: None,
     pending_small: Vec::new(),
     pending_min_at: u64::MAX,
     pending_max_end: 0,
@@ -325,6 +365,14 @@ fn count_small(writes: usize, bytes: usize) {
     }
 }
 
+pub fn cursors_wanted() -> bool {
+    crate::perf_flags::feed_lean_wanted()
+}
+
+pub(crate) fn lean_idle() -> Option<&'static str> {
+    pages::idle_parts().and(frozen::idle_steady())
+}
+
 pub(crate) fn flip_idle_copies(arm: u64) -> Option<&'static str> {
     if arm & crate::flip::HEAP_STREAM != 0
         && let Some(why) = stream::idle()
@@ -336,12 +384,17 @@ pub(crate) fn flip_idle_copies(arm: u64) -> Option<&'static str> {
     {
         return Some(why);
     }
+    if arm & crate::flip::CARD_WINDOW != 0
+        && let Some(why) = window::idle()
+    {
+        return Some(why);
+    }
     if arm & crate::flip::HEAP_PAGES != 0
         && let Some(why) = pages::idle_labelled()
     {
         return Some(why);
     }
-    if arm & (crate::flip::HEAP_IN_PLACE | crate::flip::HEAP_IN_PLACE_ALL) != 0 { lent::idle() } else { None }
+    if arm & crate::flip::HEAP_IN_PLACE != 0 { lent::idle() } else { None }
 }
 
 #[inline]
@@ -378,10 +431,10 @@ const MAX_BRIDGED_GAP_BYTES: u64 = 512 << 10;
 fn coalesce_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = leila_core::switch::on("LEILA_HEAP_COALESCE");
+        let on = !leila_core::switch::off("LEILA_HEAP_COALESCE");
         if on {
             tracing::info!(
-                "the fed graphics heap: small writes buffered and coalesced before upload staging (LEILA_HEAP_COALESCE=1)"
+                "the fed graphics heap: small writes buffered and coalesced before upload staging (LEILA_HEAP_COALESCE)"
             );
         }
         on
@@ -676,11 +729,11 @@ fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, first_unflushed: usize)
 fn small_lanes_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = coalesce_on() && leila_core::switch::on("LEILA_HEAP_SMALL_LANES");
+        let on = coalesce_on() && !leila_core::switch::off("LEILA_HEAP_SMALL_LANES");
         if on {
             tracing::info!(
                 lanes = LANES.len(),
-                "the fed graphics heap: small writes buffered in a queue a thread (LEILA_HEAP_SMALL_LANES=1)"
+                "the fed graphics heap: small writes buffered in a queue a thread (LEILA_HEAP_SMALL_LANES)"
             );
         }
         on
@@ -901,7 +954,7 @@ impl Feed {
             }
         };
         let written = CARD_WRITTEN.read().unwrap_or_else(|e| e.into_inner());
-        let max_gap = if self.cards_own.is_empty() || check_on_now || written.full { 0 } else { COALESCE_GAP };
+        let max_gap = if self.cards_own.is_empty() || check_on_now || written.full || window::on() { 0 } else { COALESCE_GAP };
         let mut writes = std::mem::take(&mut self.pending_small);
         let mut blocks = std::mem::take(&mut self.coalesced_blocks);
         coalesce_spans_into(
@@ -915,9 +968,16 @@ impl Feed {
             &mut blocks,
         );
         drop(written);
+        let mut in_place = false;
         for block in &blocks {
             let block_len = (block.end - block.start) as usize;
-            let Piece { buffer, offset, data, arena, .. } = match self.staging.cut_from(block_len as u64, made) {
+            let place = self.window_place(block.start as usize, block.end as usize, false);
+            in_place |= place.is_some();
+            let cut = match place {
+                Some(data) => Ok((data, None)),
+                None => self.staging.cut_from(block_len as u64, made).map(|p| (p.data, Some(p))),
+            };
+            let (data, piece) = match cut {
                 Ok(p) => p,
                 Err(want) => {
                     retain_unflushed_writes(&mut writes, block.first);
@@ -925,6 +985,7 @@ impl Feed {
                     self.recompute_pending_bounds();
                     blocks.clear();
                     self.coalesced_blocks = blocks;
+                    window::landed();
                     return Err(want);
                 }
             };
@@ -954,7 +1015,12 @@ impl Feed {
                     std::ptr::copy_nonoverlapping(self.block_buf.as_ptr(), data, block_len);
                 }
             }
-            self.push_queued(buffer, offset, arena, block.start, block_len as u64);
+            if let Some(Piece { buffer, offset, arena, .. }) = piece {
+                self.push_queued(buffer, offset, arena, block.start, block_len as u64);
+            }
+        }
+        if in_place {
+            window::landed();
         }
         writes.clear();
         if writes.capacity() > 65536 {
@@ -982,6 +1048,7 @@ impl Feed {
         if early_on() {
             QUEUED_BYTES.fetch_add(len, Ordering::Relaxed);
         }
+        self.window_queued(at, len, false);
         let seq = next_seq();
         let merged = merge_if_next(&mut self.queued, seq, |q| q.seq, |prev| {
             if prev.buffer == buffer
@@ -1058,6 +1125,11 @@ impl Feed {
             self.flush_pending(made)?;
         }
         let len = byte_len as u64;
+        if coalescing && let Some(dst) = self.window_place(from - start, to - start, true) {
+            take_up(from, dst, byte_len);
+            window::landed();
+            return Ok(());
+        }
         if let Some(dst) = direct::place(from - start, to - start) {
             if order.is_none() {
                 *order = Some(direct::write_order());
@@ -1478,10 +1550,12 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             );
         }
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
-        if let Some(map) = shadow.fed_mapping() {
+        if let Some(map) = shadow.fed_mapping().filter(|_| shadow.fed_in_window()) {
+            feed.window_starts(map, end - start);
+        } else if let Some(map) = shadow.fed_mapping() {
             direct::start(map, end - start);
             tracing::info!(
-                "the fed graphics heap in card memory the CPU maps (LEILA_HEAP_DIRECT=1): announcements written in place, \
+                "the fed graphics heap in card memory the CPU maps (LEILA_HEAP_DIRECT): announcements written in place, \
                  not through the copy queue, once the first fill has run"
             );
         }
@@ -1808,6 +1882,7 @@ fn written_in_place(address: usize, end: usize, event: Event) -> bool {
             for s in sources.iter().filter(|s| s.at < b && s.at + s.len as usize > a) {
                 let (lo, hi) = (a.max(s.at), b.min(s.at + s.len as usize));
                 let seq = next_seq();
+                feed.window_queued((lo - start) as u64, (hi - lo) as u64, true);
                 feed.queued.push(Queued {
                     seq,
                     buffer: s.buffer.clone(),
@@ -2687,6 +2762,8 @@ fn copies_line(frames: f64, c: &[u64; 2 * EVENTS + 6]) {
         lent[5] / 1e3,
     );
     frozen::line(frames);
+    window::line(frames);
+    pages::line(frames);
     sizes_line(frames);
 }
 
@@ -2840,6 +2917,7 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let mut queued = std::mem::take(&mut guard.queued);
     lent::sent(number);
     frozen::taken();
+    guard.window_taken(number, queued.iter().map(|q| (q.at, q.len)));
     take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
     let generation = take_all(number, &mut queued);
     drop(guard);
@@ -2890,7 +2968,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) -> usize {
         })
         .collect();
     host.copy_send_refs(number, &copies);
-    frozen::went();
+    copies_went();
     for q in queued {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);

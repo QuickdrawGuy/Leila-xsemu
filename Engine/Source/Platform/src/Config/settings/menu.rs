@@ -6,7 +6,7 @@ use leila_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use crate::modules::gameinput::mouse;
 
-use super::{Pick, QUEUED, State, file, save, share, state};
+use super::{Pick, QUEUED, State, file, look, save, share, state};
 
 pub const UP: u32 = 1;
 pub const DOWN: u32 = 2;
@@ -164,7 +164,7 @@ pub(super) fn value(s: &State, key: &str) -> Option<String> {
 }
 
 pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
-    let mut v = values(s);
+    let mut v = Some(super::menu_values(&s.path)).filter(|v| !v.is_empty()).unwrap_or_else(|| values(s));
     match to {
         Some(to) => v.insert(key.to_owned(), to.to_owned()),
         None => v.remove(key),
@@ -221,7 +221,7 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
         _ => return Vec::new(),
     };
     let mut list: Vec<usize> = (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == target && super::shown(s.opts[i].def))
+        .filter(|&i| s.opts[i].def.page == target)
         .collect();
     if page == TAB_PICTURE {
         list.extend([STYLE_ROW, EXPORT_ROW, IMPORT_ROW, QUIT_ROW]);
@@ -238,12 +238,12 @@ fn special(o: usize) -> bool {
     o >= QUIT_ROW
 }
 
-pub(super) fn index(pick: Pick) -> usize {
-    pick.map_or(0, |i| i + 1)
+pub(super) fn index(opt: &super::Opt) -> usize {
+    super::picks(opt).iter().position(|p| *p == opt.wanted).unwrap_or(0)
 }
 
-pub(super) fn pick(index: usize) -> Pick {
-    index.checked_sub(1)
+pub(super) fn pick(opt: &super::Opt, index: usize) -> Pick {
+    super::picks(opt).get(index).copied().flatten()
 }
 
 pub fn is_open() -> bool {
@@ -544,14 +544,19 @@ fn act_on(s: &mut State, act: u32) {
         return;
     }
     if let Some(e) = s.menu.edit.filter(|_| !special(o)) {
-        let n = s.opts[o].def.choices.len() + 1;
+        let picks = super::picks(&s.opts[o]);
+        let n = picks.len();
         if act & (UP | LEFT) != 0 {
             s.menu.edit = Some((e + n - 1) % n);
         } else if act & (DOWN | RIGHT) != 0 {
             s.menu.edit = Some((e + 1) % n);
         } else if act & CONFIRM != 0 {
             s.menu.edit = None;
-            change(s, o, pick(e));
+            let to = picks[e.min(n - 1)];
+            match super::bar(&s.opts[o], to) {
+                Some(why) => s.menu.note = Some(leila_core::i18n::text(why).to_owned()),
+                None => change(s, o, to),
+            }
         } else if act & BACK != 0 {
             s.menu.edit = None;
         }
@@ -568,9 +573,16 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & CONFIRM != 0 && !special(o) {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
-                s.menu.note = Some(leila_core::i18n::format("menu.note.fixed_by_env", &[&var]));
+                s.menu.note = Some(if look::from_launcher() {
+                    leila_core::i18n::text("look.start.launcher").to_owned()
+                } else {
+                    leila_core::i18n::format("menu.note.fixed_by_env", &[&var])
+                });
             }
-            None => s.menu.edit = Some(index(s.opts[o].wanted)),
+            None => match super::why_not(s.opts[o].def).filter(|_| s.opts[o].wanted.is_none()) {
+                Some(why) => s.menu.note = Some(leila_core::i18n::text(why).to_owned()),
+                None => s.menu.edit = Some(index(&s.opts[o])),
+            },
         }
     } else if act & BACK != 0 {
         close(s);
@@ -851,6 +863,7 @@ fn act_on_controls(s: &mut State, act: u32) {
 }
 
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
+    let to = to.or_else(|| own_pick(s.opts[o].def, look::from_launcher()));
     let opt = &mut s.opts[o];
     if opt.wanted == to {
         return;
@@ -870,6 +883,49 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         was,
         s.opts[o].text(to)
     );
+    if let Some((key, text)) = goes_with(def.key, to.map(|i| def.choices[i].text), |key| on(s, key))
+        && let Some(other) = s.opts.iter().position(|opt| opt.def.key == key && opt.env.is_none())
+        && let Some(i) = s.opts[other].def.choices.iter().position(|c| c.text == text)
+    {
+        change(s, other, Some(i));
+    }
+}
+
+pub(super) fn own_default(key: &str, launcher: bool) -> Option<&'static str> {
+    let own = match key {
+        "upscaler_mode" => "console",
+        "upscaler_sharpening" => "0.3",
+        "reflex" => "boost",
+        "frame_rate" => "no limit",
+        "texture_detail" => "1 level down",
+        _ => return None,
+    };
+    launcher.then_some(own)
+}
+
+pub(super) fn own_pick(def: &leila_game::settings::Setting, launcher: bool) -> Pick {
+    let own = own_default(def.key, launcher)?;
+    def.choices.iter().position(|c| c.text == own)
+}
+
+pub(super) fn step(now: usize, count: usize, back: bool, default_is_another: bool) -> usize {
+    let next = |at: usize| if back { (at + count - 1) % count } else { (at + 1) % count };
+    let to = next(now);
+    if to == 0 && default_is_another { next(to) } else { to }
+}
+
+fn on(s: &State, key: &str) -> bool {
+    let Some(opt) = s.opts.iter().find(|o| o.def.key == key) else { return false };
+    let value = opt.env.as_ref().map(|e| e.1).or_else(|| opt.wanted.map(|i| opt.def.choices[i].value));
+    value.is_some_and(|v| v != 0.0)
+}
+
+pub(super) fn goes_with(key: &str, to: Option<&str>, on: impl Fn(&str) -> bool) -> Option<(&'static str, &'static str)> {
+    match (key, to) {
+        ("raw_reflections", Some("on")) if !on("ray_reconstruction") && !on("rt_quality") => Some(("ray_reconstruction", "on")),
+        ("ray_reconstruction", None | Some("off")) if on("raw_reflections") && !on("rt_quality") => Some(("raw_reflections", "off")),
+        _ => None,
+    }
 }
 
 pub(super) fn give(s: &mut State, o: usize, to: Pick) -> String {
@@ -1281,7 +1337,7 @@ fn show_classic(s: &State) {
             (None, Some(e)) => {
                 spans.push(span(
                     VALUE_AT,
-                    format!("< {} >", opt.display_text(pick(e))),
+                    format!("< {} >", opt.display_text(pick(opt, e))),
                     Tone::Value,
                 ));
                 let (w, t) = when_text(opt.when(s.live));
@@ -1323,7 +1379,11 @@ fn show_classic(s: &State) {
     let (effect, effect_tone, state_line) = match selected {
         Some(o) => match (&o.env, o.def.env) {
             (Some((text, _)), Some(var)) => (
-                leila_core::i18n::format("menu.effect.env", &[&var, text]),
+                if look::from_launcher() {
+                    leila_core::i18n::text("look.start.launcher").to_owned()
+                } else {
+                    leila_core::i18n::format("menu.effect.env", &[&var, text])
+                },
                 Tone::Fixed,
                 String::new(),
             ),
@@ -1514,6 +1574,45 @@ mod dialog_cap_tests {
         assert_eq!(on_page(&s, TAB_PICTURE), [STYLE_ROW, EXPORT_ROW, IMPORT_ROW, QUIT_ROW]);
         assert!(special(QUIT_ROW));
         assert!(on_page(&s, TAB_UNTESTED).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod own_default_tests {
+    use super::*;
+    use leila_game::settings::SETTINGS;
+
+    fn def(key: &str) -> &'static leila_game::settings::Setting {
+        SETTINGS.iter().find(|s| s.key == key).unwrap()
+    }
+
+    #[test]
+    fn default_in_a_run_of_the_launcher_is_what_the_launcher_starts_with() {
+        for (key, text) in [("upscaler_mode", "console"), ("upscaler_sharpening", "0.3"), ("reflex", "boost"), ("frame_rate", "no limit"), ("texture_detail", "1 level down")] {
+            let pick = own_pick(def(key), true).expect(key);
+            assert_eq!(def(key).choices[pick].text, text);
+            assert_eq!(own_pick(def(key), false), None, "{key}");
+        }
+        for key in ["gamma", "no_letterbox", "frame_generation"] {
+            assert_eq!(own_pick(def(key), true), None, "{key}");
+        }
+    }
+
+    #[test]
+    fn a_row_reaches_every_value_both_ways() {
+        for own in [false, true] {
+            for back in [false, true] {
+                let count = def("reflex").choices.len() + 1;
+                let mut seen = std::collections::BTreeSet::new();
+                let mut now = 3;
+                for _ in 0..count {
+                    now = step(now, count, back, own);
+                    seen.insert(now);
+                }
+                assert_eq!(seen.len(), count - usize::from(own), "{own} {back}");
+                assert_eq!(seen.contains(&0), !own);
+            }
+        }
     }
 }
 

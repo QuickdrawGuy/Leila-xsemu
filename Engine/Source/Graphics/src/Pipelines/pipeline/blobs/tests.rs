@@ -189,6 +189,67 @@ fn resident_warmup_materializes_a_graphics_blob_that_default_warmup_skips() {
     assert!(!resident.release_if_unasked(true));
 }
 
+#[test]
+fn a_promoted_pipeline_passed_over_is_not_compiled_from_the_original_translations() {
+    use super::super::host::promoted_or_lists;
+    const LISTS: &str = "fedcba9876543210fedcba9876543210";
+
+    let scratch = Scratch::new();
+    let first = disk(&scratch.0, A);
+    keep(&first, PSO, Arc::from(BLOB_A), false);
+    await_persistence(&first, BLOB_A);
+    drop(first);
+    let store = disk(&scratch.0, A);
+    let made = RefCell::new(Vec::new());
+    let form = |lists: bool, refused: bool| {
+        let name = if lists { LISTS } else { PSO };
+        pipeline_in(
+            Some(&store),
+            name,
+            "mesh triangles",
+            |_| {
+                if refused && !lists {
+                    return Err(E_INVALIDARG.into());
+                }
+                made.borrow_mut().push(name);
+                Ok(name)
+            },
+            |_| Ok(Arc::from(BLOB_B)),
+        )
+        .ok()
+    };
+    let start = |warming: bool, refused: bool| {
+        let _ = take_last_name();
+        let done = unless_on_disk(warming, || {
+            promoted_or_lists(
+                |lists, promoted| {
+                    *promoted = !lists;
+                    form(lists, refused)
+                },
+                passed_over,
+            )
+        });
+        (done, take_last_name(), made.take())
+    };
+
+    assert_eq!(start(true, false), ((None, true), Some(PSO.to_owned()), vec![]));
+    assert!(!store.on_disk(LISTS));
+    assert_eq!(start(false, false), ((Some(PSO), false), Some(PSO.to_owned()), vec![PSO]));
+    assert_eq!(start(false, true), ((Some(LISTS), false), Some(LISTS.to_owned()), vec![LISTS]));
+
+    let warm = unless_on_disk(true, || {
+        promoted_or_lists(
+            |lists, promoted| {
+                *promoted = !lists;
+                if lists { form(true, false) } else { None }
+            },
+            passed_over,
+        )
+    });
+    assert_eq!(warm, (None, true));
+    assert_eq!(take_last_name().as_deref(), Some(LISTS));
+}
+
 fn a_b_a(identity_b: WindowsIdentity) {
     let scratch = Scratch::new();
     let driver = Driver::default();

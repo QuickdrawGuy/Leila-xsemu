@@ -1,3 +1,4 @@
+mod compared;
 mod extra;
 mod file;
 mod flip;
@@ -35,6 +36,9 @@ struct Opt {
 
 impl Opt {
     fn written(&self) -> Option<f64> {
+        if self.def.key == "reflection_quality" && crate::rr_boot::armed() {
+            return Some(3.0);
+        }
         self.env
             .as_ref()
             .map(|e| e.1)
@@ -145,6 +149,60 @@ impl Opt {
         let t = format!("{v:.3}");
         t.trim_end_matches('0').trim_end_matches('.').to_owned()
     }
+}
+
+fn barred(def: &Setting, choice: usize) -> Option<&'static str> {
+    use leila_gpu::dlssfg;
+    let value = def.choices[choice].value;
+    match def.target {
+        Target::FrameGeneration if value >= 1.0 && !dlssfg::makes(0, value as u32) => {
+            Some(if dlssfg::card_timed() {
+                "look.why.timing"
+            } else {
+                why_count(dlssfg::offered().ok().map(|(kind, _)| kind), value as u32, dlssfg::fsr_multi())
+            })
+        }
+        Target::FrameGenerator if !dlssfg::offers(value as u32) => {
+            Some(if dlssfg::card_timed() { "look.why.timing" } else { why_kind(value as u32) })
+        }
+        Target::FrameWarp if value == 1.0 && !leila_gpu::nvidia_card() => Some("look.why.nvidia_warp"),
+        Target::FrameWarp if value >= 1.0 && dlssfg::shown_by_maker() => Some("look.why.warp_frames"),
+        Target::FrameWarp if value == 1.0 && !leila_gpu::frame_warp_file() => Some("look.why.warp_file"),
+        Target::Upscaler if value == 1.0 && !leila_gpu::dlss::offered() => Some("look.why.rtx"),
+        Target::Upscaler if value == 3.0 && leila_gpu::dlss::is_missing(3) => Some("look.why.ditto"),
+        _ => None,
+    }
+}
+
+fn why_count(kind: Option<leila_gpu::dlssfg::Generator>, added: u32, fsr_multi: bool) -> &'static str {
+    use leila_gpu::dlssfg::Generator;
+    match kind {
+        Some(Generator::Fsr) if added == 2 => "look.why.count_fsr_three",
+        Some(Generator::Fsr) if added == 3 && !fsr_multi => "look.why.count_fsr_four",
+        Some(Generator::Dlss) => "look.why.count_dlss",
+        Some(Generator::Fsr) => "look.why.count_fsr",
+        Some(Generator::Xess) => "look.why.count_xess",
+        Some(Generator::Ditto) => "look.why.count_ditto",
+        _ => "look.why.count_none",
+    }
+}
+
+fn why_kind(which: u32) -> &'static str {
+    match which {
+        1 => "look.why.frames_dlss",
+        2 => "look.why.frames_fsr",
+        4 => "look.why.frames_ditto",
+        5 => "look.why.frames_xess",
+        _ => "look.why.count_none",
+    }
+}
+
+fn bar(opt: &Opt, pick: Pick) -> Option<&'static str> {
+    pick.filter(|_| pick != opt.wanted).and_then(|i| barred(opt.def, i))
+}
+
+fn picks(opt: &Opt) -> Vec<Pick> {
+    std::iter::once(None).chain((0..opt.def.choices.len()).map(Some)).collect()
 }
 
 struct State {
@@ -427,7 +485,7 @@ pub fn start_rt_quality() {
 }
 
 fn env(s: &Setting) -> Option<(String, f64)> {
-    let var = s.env?;
+    let var = s.env.filter(|var| !extra::is_set_by_menu(var))?;
     env_with(s, var, &|name| std::env::var(name).ok())
 }
 
@@ -508,6 +566,7 @@ fn env_with(s: &Setting, var: &str, lookup: &dyn Fn(&str) -> Option<String>) -> 
             "2" => Some(2.0),
             "3" => Some(3.0),
             "4" => Some(4.0),
+            "5" if s.target == Target::FrameGenerator => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         Target::FrameWarpStrength | Target::FrameWarpLead => {
@@ -549,6 +608,10 @@ fn env_with(s: &Setting, var: &str, lookup: &dyn Fn(&str) -> Option<String>) -> 
             "native" if s.target == Target::FrameWarp => Some(2.0),
             _ => None,
         },
+        Target::RawReflections => match text.trim() {
+            t if t == "1" || t.eq_ignore_ascii_case("arm") => Some(1.0),
+            _ => Some(0.0),
+        },
         Target::FoveationWidth | Target::FoveationTransition => match text.trim() {
             t if t.eq_ignore_ascii_case("auto") => Some(-1.0),
             t => {
@@ -577,6 +640,12 @@ fn env_with(s: &Setting, var: &str, lookup: &dyn Fn(&str) -> Option<String>) -> 
                 _ => None,
             },
             _ => text.trim().parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
+        },
+        Target::AtStart(_) => match text.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(-1.0),
+            "0" | "off" | "false" | "no" if s.choices.len() == 2 => Some(0.0),
+            "1" | "on" | "true" | "yes" if s.choices.len() == 2 => Some(1.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         Target::Language => {
             let trimmed = text.trim();
@@ -634,14 +703,25 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HudScale => leila_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => leila_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::RtOption | Target::RrPreset => {}
+        Target::RawReflections => {}
         Target::RayReconstruction => leila_gpu::rr::ask(value.map(|v| v != 0.0)),
-        Target::TextureDetail => leila_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        Target::TextureDetail => {
+            let (auto, near) = (value == Some(3.0), value == Some(4.0));
+            leila_gpu::cardmem::ask_texture_auto(auto);
+            leila_gpu::cardmem::ask_texture_near(near);
+            leila_gpu::cardmem::ask_texture_drop(match value {
+                Some(_) if near => 1,
+                Some(v) if !auto => v as u32,
+                _ => 0,
+            });
+        }
+        Target::AtStart(_) => {}
         Target::NvapiCvv => leila_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FsrRayRegeneration => leila_gpu::ray_regen::ask(value.is_some_and(|v| v >= 0.5)),
         Target::Language => {
-            const LANG_TAGS: [&str; 11] =
-                ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
+            const LANG_TAGS: [&str; 12] =
+                ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it", "pt-PT"];
             let tag = match value {
                 Some(v) if v >= 0.0 => LANG_TAGS.get(v as usize).copied(),
                 _ => None,
@@ -658,6 +738,22 @@ fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
         return leila_core::i18n::language_name(text).unwrap_or(text).to_owned();
     }
+    if let Some(name) = game_language_name(text) {
+        return name.to_owned();
+    }
+    if target == Target::FrameGenerator {
+        return match text {
+            "dlss" => "NVIDIA DLSS",
+            "fsr" => "AMD FSR",
+            "xess" => "Intel XeSS",
+            "ditto" => "DittoSR",
+            _ => "MVFG (Leila)",
+        }
+        .to_owned();
+    }
+    if target == Target::FrameWarp && text != "off" {
+        return leila_core::i18n::text(if text == "on" { "look.warp.nvidia" } else { "look.fg_backend.leila" }).to_owned();
+    }
     let key = match text {
         "off" => Some("menu.choice.off"),
         "on" => Some("menu.choice.on"),
@@ -667,18 +763,45 @@ fn display_choice(target: Target, text: &str) -> String {
         "ultra" => Some("menu.choice.ultra"),
         "native" => Some("menu.choice.native"),
         "ultra quality" => Some("menu.choice.ultra_quality"),
+        "console" => Some("menu.choice.console"),
         "quality" => Some("menu.choice.quality"),
         "balanced" => Some("menu.choice.balanced"),
         "performance" => Some("menu.choice.performance"),
         "ultra performance" => Some("menu.choice.ultra_performance"),
         "boost" => Some("menu.choice.boost"),
         "full" => Some("menu.choice.full"),
+        "full up close" => Some("menu.choice.full_up_close"),
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
+        "no limit" => Some("menu.choice.no_limit"),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| leila_core::i18n::text(k).to_owned())
+}
+
+fn cap_chosen(o: &Opt) -> bool {
+    o.env.is_none() && o.running.is_some_and(|i| o.def.choices[i].value < 1000.0)
+}
+
+fn game_language_name(tag: &str) -> Option<&'static str> {
+    Some(match tag {
+        "en-US" => "English",
+        "de-DE" => "Deutsch",
+        "fr-FR" => "Fran\u{e7}ais",
+        "es-ES" => "Espa\u{f1}ol (Espa\u{f1}a)",
+        "es-MX" => "Espa\u{f1}ol (Latinoam\u{e9}rica)",
+        "it-IT" => "Italiano",
+        "pt-BR" => "Portugu\u{ea}s (Brasil)",
+        "pt-PT" => "Portugu\u{ea}s (Portugal)",
+        "pl-PL" => "Polski",
+        "ru-RU" => "\u{420}\u{443}\u{441}\u{441}\u{43a}\u{438}\u{439}",
+        "ja-JP" => "\u{65e5}\u{672c}\u{8a9e}",
+        "ko-KR" => "\u{d55c}\u{ad6d}\u{c5b4}",
+        "zh-CN" => "\u{7b80}\u{4f53}\u{4e2d}\u{6587}",
+        "zh-TW" => "\u{7e41}\u{9ad4}\u{4e2d}\u{6587}",
+        _ => return None,
+    })
 }
 
 fn ours_status(target: Target) -> String {
@@ -699,6 +822,7 @@ fn ours_status(target: Target) -> String {
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => leila_gpu::dlssfg::status(),
         Target::RayReconstruction => leila_gpu::rr::status(),
+        Target::RawReflections => crate::rr_boot::status(),
         Target::RtOption | Target::RrPreset => String::new(),
         Target::TextureDetail => leila_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => leila_gpu::nvapi::status(),
@@ -707,27 +831,39 @@ fn ours_status(target: Target) -> String {
         Target::TrafficDensity => crate::population::status(crate::population::Who::Vehicles),
         Target::Language
         | Target::FirstPerson
+        | Target::AtStart(_)
         | Target::Field { .. }
         | Target::OutputSize { .. }
         | Target::DrawScale => String::new(),
     }
 }
 
-fn shown(def: &Setting) -> bool {
-    shown_on(def, leila_gpu::vrs::offered())
-        && (def.target != Target::FsrRayRegeneration || leila_gpu::ray_regen::shown())
-        && (def.target != Target::AntiLag2 || leila_gpu::antilag::shown())
+fn why_not(def: &Setting) -> Option<&'static str> {
+    match def.target {
+        Target::Foveation | Target::FoveationWidth | Target::FoveationTransition | Target::FoveationEdge
+            if !leila_gpu::vrs::offered() =>
+        {
+            Some("look.why.wide")
+        }
+        Target::FsrRayRegeneration if !leila_gpu::ray_regen::shown() => Some("look.why.rx9000"),
+        Target::AntiLag2 if !leila_gpu::antilag::shown() => Some("look.why.radeon"),
+        Target::DlssNr if leila_gpu::dlss::offered() && !leila_gpu::nr::file_found() => Some("look.why.nr_file"),
+        Target::RawReflections if !leila_gpu::dlss::rr_available() => Some("look.why.rtx"),
+        Target::NvapiCvv if leila_gpu::nvidia_card() && !leila_gpu::full_window_helps() => Some("look.why.small_data"),
+        _ => why_not_by_card(def.key, leila_gpu::dlss::offered(), leila_gpu::nvidia_card()),
+    }
 }
 
-fn shown_on(def: &Setting, ultrawide: bool) -> bool {
-    ultrawide
-        || !matches!(
-            def.target,
-            Target::Foveation | Target::FoveationWidth | Target::FoveationTransition | Target::FoveationEdge
-        )
+fn why_not_by_card(key: &str, dlss: bool, nvidia: bool) -> Option<&'static str> {
+    match key {
+        "rt_quality" | "ray_reconstruction" | "rt_sample_grid" if !dlss => Some("look.why.rtx"),
+        "reflex" | "nvapi_cvv" if !nvidia => Some("look.why.nvidia"),
+        _ if !dlss && (key.starts_with("rr_") || key.starts_with("dlss_nr")) => Some("look.why.rtx"),
+        _ => None,
+    }
 }
 
-pub use extra::{env_chooses, set_by_menu, shader_heap_is};
+pub use extra::{env_chooses, launchers_own, set_by_menu, shader_heap_is};
 
 fn menu_path(settings: &Path) -> PathBuf {
     settings.with_file_name("menu_style.ini")
@@ -814,6 +950,67 @@ pub fn layer_value(settings: &Path, key: &str) -> Option<String> {
         return None;
     }
     Some(value)
+}
+
+fn start_value(text: &str, key: &str) -> Option<f64> {
+    let preset = preset::select(std::env::var("LEILA_PRESET").ok().as_deref(), layer_value_in(text, "preset").as_deref())
+        .and_then(|name| preset::lookup(&name))
+        .map(|(_, rows)| rows)
+        .unwrap_or_default();
+    let def = SETTINGS.iter().find(|s| s.key == key)?;
+    let number = |value: &str| parse(def, value).flatten().map(|i| def.choices[i].value);
+    env(def)
+        .map(|(_, v)| v)
+        .or_else(|| number(&layer_value_in(text, key)?))
+        .or_else(|| number(preset.iter().find(|row| row.0 == key)?.1))
+}
+
+pub fn start_choice(settings: &Path, key: &str) -> Option<String> {
+    let value = start_value(&read_text(settings).unwrap_or_default(), key)?;
+    let def = SETTINGS.iter().find(|s| s.key == key)?;
+    Some(def.choices.iter().find(|c| (c.value - value).abs() < 1e-4).map_or_else(|| value.to_string(), |c| c.text.to_owned()))
+}
+
+pub fn any_ultra(settings: &Path) -> bool {
+    let text = read_text(settings).unwrap_or_default();
+    SETTINGS.iter().any(|def| {
+        def.choices
+            .iter()
+            .find(|c| c.text == "ultra")
+            .is_some_and(|c| start_value(&text, def.key) == Some(c.value))
+    })
+}
+
+pub const NOT_IN_SAFE_PICTURE: &[&str] = &[
+    "async_compute",
+    "native_draws",
+    "compare",
+    "sharp_angles",
+    "steady_light",
+    "leaf_shadows",
+    "closed_shadows",
+    "glass",
+    "clear_particles",
+    "menu_edges",
+    "hair_shadows",
+    "small_text",
+];
+
+pub fn safe_picture() -> bool {
+    std::env::var("LEILA_SHADER_REPLACE").is_ok_and(|v| v.trim() == "0")
+}
+
+pub fn raw_reflections_at_start(settings: &Path) -> bool {
+    let Ok(text) = read_text(settings) else { return false };
+    !ray_tracing_off(std::env::var("LEILA_RT").ok().as_deref())
+        && !ray_tracing_off(layer_value_in(&text, "ray_tracing").as_deref())
+        && raw_reflections_with(&|key| start_value(&text, key))
+}
+
+fn raw_reflections_with(value: &dyn Fn(&str) -> Option<f64>) -> bool {
+    let on = |key: &str| value(key) == Some(1.0);
+    let reconstruction = value("ray_reconstruction").map_or_else(|| on("rt_quality"), |v| v != 0.0);
+    on("raw_reflections") && reconstruction && value("upscaler").is_none_or(|v| v == 1.0)
 }
 
 fn layer_value_in(text: &str, key: &str) -> Option<String> {
@@ -950,6 +1147,24 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
         }
     }
     None
+}
+
+pub fn write_waiting_import(settings: &Path) {
+    share::write_waiting(settings);
+}
+
+pub fn start_text(key: &str) -> Option<String> {
+    let guard = state();
+    let o = guard.as_ref()?.opts.iter().find(|o| o.def.key == key)?;
+    let v = o.written()?;
+    Some(match o.def.choices.iter().find(|c| (c.value - v).abs() < 1e-4) {
+        Some(c) => c.text.to_owned(),
+        None => "auto".to_owned(),
+    })
+}
+
+pub fn start_on(key: &str) -> bool {
+    start_text(key).as_deref() == Some("on")
 }
 
 pub fn load(path: PathBuf) {
@@ -1123,6 +1338,7 @@ fn load_file(path: PathBuf) {
         leila_core::say!("resolution     the title's output size this run: {given}");
     }
     let menu = menu::Menu::load(&path);
+    compared::install(&path);
     *state() = Some(State {
         path,
         file,
@@ -1132,6 +1348,9 @@ fn load_file(path: PathBuf) {
         live: false,
         applied: false,
     });
+    if let Some(s) = state().as_mut() {
+        extra::compare_once(s);
+    }
     leila_gpu::on_alt_enter(alt_enter_switched);
     #[cfg(windows)]
     {
@@ -1409,6 +1628,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::RayReconstruction
+            | Target::RawReflections
             | Target::RtOption
             | Target::RrPreset
             | Target::TextureDetail
@@ -1418,6 +1638,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
+            | Target::AtStart(_)
             | Target::Language => None,
         }
     }
@@ -1463,6 +1684,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::RayReconstruction
+            | Target::RawReflections
             | Target::RtOption
             | Target::RrPreset
             | Target::TextureDetail
@@ -1472,6 +1694,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
+            | Target::AtStart(_)
             | Target::Language => {}
         }
     }
@@ -1568,6 +1791,7 @@ pub unsafe fn applying(block: *mut u8) {
     }
     for o in s.opts.iter().filter(|o| o.def.key == "frame_rate") {
         if let Some(cap) = unsafe { get(block, o.def.target) } {
+            leila_gpu::frame::hold_cap(cap_chosen(o));
             leila_gpu::frame::set_cap(cap as u32);
         }
     }
@@ -1634,6 +1858,9 @@ unsafe fn hand_over(manager: usize) {
         };
         o.running = pick;
         note_lod(o);
+        if o.def.key == "frame_rate" {
+            leila_gpu::frame::hold_cap(cap_chosen(o));
+        }
         if o.def.target == Target::DrawScale {
             given.push(format!("{}={}", o.def.key, o.number(o.written().unwrap_or(1.0))));
         } else if o.def.target.in_block() {
@@ -1705,7 +1932,7 @@ mod tests {
     use leila_game::settings::{BLOCK_SIZE, Kind, Page, SETTINGS, Setting, Target, When, size_of};
 
     use super::{
-        DRAW_KEYS, DrawScale, draw_scale, draw_scaled, LOD_KEY, LOD_WANT, Opt, Pick, SafeLimits, State, applying, auto_output_size, env, env_with, file, floor,
+        DRAW_KEYS, DrawScale, draw_scale, draw_scaled, LOD_KEY, LOD_WANT, Opt, Pick, SafeLimits, State, applying, auto_output_size, cap_chosen, env, env_with, file, floor,
         get, held_value, is_auto_resolution, legacy_ui_size, lod_hold, lod_say, menu, note_lod, parse, put,
         rr_hit_guide, rt_default_with, state,
     };
@@ -1778,15 +2005,27 @@ mod tests {
     }
 
     #[test]
-    fn foveation_options_are_listed_only_on_ultrawide() {
-        let mut foveation = 0;
-        for s in SETTINGS {
-            let ours = s.key.starts_with("foveation");
-            foveation += usize::from(ours);
-            assert!(super::shown_on(s, true), "{}", s.key);
-            assert_eq!(super::shown_on(s, false), !ours, "{}", s.key);
+    fn an_option_of_another_card_says_what_it_needs() {
+        let blocked = |dlss: bool, nvidia: bool| {
+            SETTINGS.iter().filter_map(|s| Some((s.key, super::why_not_by_card(s.key, dlss, nvidia)?))).collect::<Vec<_>>()
+        };
+        assert!(blocked(true, true).is_empty());
+        assert_eq!(blocked(true, false), [("reflex", "look.why.nvidia"), ("nvapi_cvv", "look.why.nvidia")]);
+        let without = blocked(false, false);
+        for key in ["rt_quality", "ray_reconstruction", "rr_preset", "rr_hit_distance", "dlss_nr", "dlss_nr_model"] {
+            assert!(without.contains(&(key, "look.why.rtx")), "{key}");
         }
-        assert_eq!(foveation, 4);
+        for key in ["upscaler", "upscaler_mode", "antilag2", "frame_warp", "frame_generation", "global_illumination_quality"] {
+            assert!(!without.iter().any(|(k, _)| *k == key), "{key}");
+        }
+    }
+
+    #[test]
+    fn foveation_options_name_the_wide_screen_they_need() {
+        if !leila_gpu::vrs::offered() {
+            let wide: Vec<_> = SETTINGS.iter().filter(|s| super::why_not(s) == Some("look.why.wide")).map(|s| s.key).collect();
+            assert_eq!(wide, ["foveation", "foveation_width", "foveation_transition", "foveation_edge"]);
+        }
         let by_key = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect(key);
         assert_eq!(parse(by_key("foveation_edge"), "4x2"), Some(Some(2)));
         assert_eq!(parse(by_key("foveation_width"), "0.6"), Some(Some(2)));
@@ -1950,6 +2189,42 @@ mod tests {
         assert_eq!(value("off"), Some(0.0));
         assert_eq!(value("ON"), Some(1.0));
         assert_eq!(value("maybe"), None);
+    }
+
+    #[test]
+    fn raw_reflections_are_an_option_for_the_next_start_and_off_by_default() {
+        let def = SETTINGS.iter().find(|s| s.target == Target::RawReflections).expect("raw reflections setting exists");
+        assert_eq!(def.key, "raw_reflections");
+        assert_eq!(def.env, Some("LEILA_RR_RAW"));
+        assert!(matches!(def.when, super::When::Start(_)));
+        assert!(!Target::RawReflections.in_block());
+        assert_eq!(Target::RawReflections.layer_default(), Some("off"));
+        assert_eq!(super::rt_default("raw_reflections"), None);
+        let value = |raw: &str| parse(def, raw).flatten().map(|idx| def.choices[idx].value);
+        assert_eq!((value("on"), value("off"), value("maybe")), (Some(1.0), Some(0.0), None));
+        let env = |raw: &str| super::env_with(def, "LEILA_RR_RAW", &|_| Some(raw.to_owned())).map(|e| e.1);
+        for (raw, wanted) in [("1", Some(1.0)), ("arm", Some(1.0)), ("0", Some(0.0)), ("on", Some(0.0)), (" ", None)] {
+            assert_eq!(env(raw), wanted, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn raw_reflections_start_only_with_ray_reconstruction_and_dlss() {
+        let asked = |set: &[(&str, f64)]| {
+            super::raw_reflections_with(&|key| set.iter().find(|(k, _)| *k == key).map(|&(_, v)| v))
+        };
+        let (raw, rr) = (("raw_reflections", 1.0), ("ray_reconstruction", 1.0));
+        assert!(asked(&[raw, rr]));
+        assert!(asked(&[raw, rr, ("upscaler", 1.0)]));
+        assert!(asked(&[raw, ("rt_quality", 1.0)]), "the preset has Ray Reconstruction on");
+        assert!(!asked(&[]));
+        assert!(!asked(&[rr]));
+        assert!(!asked(&[raw]));
+        assert!(!asked(&[("raw_reflections", 0.0), rr]));
+        assert!(!asked(&[raw, ("ray_reconstruction", 0.0), ("rt_quality", 1.0)]));
+        for other in [0.0, 2.0, 3.0, 4.0] {
+            assert!(!asked(&[raw, rr, ("upscaler", other)]), "upscaler {other}");
+        }
     }
 
     #[test]
@@ -2123,6 +2398,65 @@ mod tests {
     }
 
     #[test]
+    fn a_value_that_cannot_run_is_listed_with_its_reason() {
+        let mut opt = super::Opt {
+            def: SETTINGS.iter().find(|s| s.key == "frame_generation").unwrap(),
+            wanted: None,
+            running: None,
+            queued: None,
+            title: None,
+            env: None,
+            host: None,
+        };
+        assert_eq!(super::picks(&opt).len(), 7);
+        assert_eq!(super::bar(&opt, None), None);
+        assert_eq!(super::bar(&opt, Some(0)), None);
+        assert_eq!(super::bar(&opt, Some(5)), Some("look.why.count_none"));
+        opt.wanted = Some(5);
+        assert_eq!(super::bar(&opt, Some(5)), None);
+        for (which, key) in [(1, "look.why.frames_dlss"), (2, "look.why.frames_fsr"), (4, "look.why.frames_ditto"), (5, "look.why.frames_xess")] {
+            assert_eq!(super::why_kind(which), key);
+            assert!(leila_core::i18n::lookup(key).is_some(), "{key}");
+        }
+        use leila_gpu::dlssfg::Generator;
+        for kind in [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto, Generator::Xess] {
+            for (added, multi) in [(1, false), (2, false), (3, false), (3, true), (5, true)] {
+                assert!(leila_core::i18n::lookup(super::why_count(Some(kind), added, multi)).is_some(), "{kind:?}");
+            }
+        }
+        let fsr = |added, multi| super::why_count(Some(Generator::Fsr), added, multi);
+        assert_eq!(fsr(2, false), "look.why.count_fsr_three");
+        assert_eq!(fsr(2, true), "look.why.count_fsr_three");
+        assert_eq!(fsr(3, false), "look.why.count_fsr_four");
+        assert_eq!(fsr(4, true), "look.why.count_fsr");
+        for key in ["look.why.timing", "look.why.nvidia_warp", "look.why.warp_frames", "look.why.warp_file", "look.why.nr_file", "look.warp.nvidia", "look.fg_backend.leila"] {
+            assert!(leila_core::i18n::lookup(key).is_some(), "{key}");
+        }
+    }
+
+    fn generator_from_env(value: &str) -> Option<(String, f64)> {
+        const VAR: &str = "LEILA_TEST_XESS_FRAME_GENERATOR";
+        let def = SETTINGS.iter().find(|s| s.target == Target::FrameGenerator).unwrap();
+        let s = Setting {
+            env: Some(VAR),
+            ..*def
+        };
+        unsafe { std::env::set_var(VAR, value) };
+        let got = env(&s);
+        unsafe { std::env::remove_var(VAR) };
+        got
+    }
+
+    #[test]
+    fn frame_generator_env_takes_the_xess_name_and_number() {
+        assert_eq!(generator_from_env("xess"), Some(("xess".to_owned(), 5.0)));
+        assert_eq!(generator_from_env("5"), Some(("5".to_owned(), 5.0)));
+        assert_eq!(generator_from_env("4"), Some(("4".to_owned(), 4.0)));
+        assert_eq!(generator_from_env("6"), None);
+        assert_eq!(upscaler_from_env("5"), None);
+    }
+
+    #[test]
     fn upscaler_scale_env_takes_the_choice_names() {
         assert_eq!(
             scale_from_env("quality"),
@@ -2285,6 +2619,38 @@ mod tests {
                 .find(|(n, _)| *n == name)
                 .and_then(|(_, v)| v.map(str::to_owned))
         })
+    }
+
+    #[test]
+    fn a_chosen_frame_rate_limit_is_held_and_no_limit_is_not() {
+        let def = SETTINGS.iter().find(|s| s.key == "frame_rate").unwrap();
+        let opt = |text: &str, env: Option<(String, f64)>| Opt {
+            def,
+            wanted: None,
+            running: parse(def, text).expect(text),
+            queued: None,
+            title: None,
+            env,
+            host: None,
+        };
+        for text in ["20", "30", "40", "45", "60", "120", "240"] {
+            let o = opt(text, None);
+            assert!(cap_chosen(&o), "{text}");
+            assert_eq!(o.written(), text.parse().ok());
+        }
+        assert_eq!(opt("no limit", None).written(), Some(1000.0));
+        assert!(!cap_chosen(&opt("no limit", None)));
+        assert!(!cap_chosen(&opt("default", None)));
+        assert!(!cap_chosen(&opt("45", Some(("45".into(), 45.0)))));
+    }
+
+    #[test]
+    fn automatic_texture_detail_is_read_from_the_file_and_the_variable() {
+        let def = SETTINGS.iter().find(|s| s.key == "texture_detail").unwrap();
+        for (text, value) in [("full", 0.0), ("full up close", 4.0), ("1 level down", 1.0), ("2 levels down", 2.0), ("auto", 3.0)] {
+            assert_eq!(parse(def, text).flatten().map(|i| def.choices[i].value), Some(value));
+            assert_eq!(env_with(def, "LEILA_TEXTURE_DETAIL", &|_| Some(text.to_owned())).map(|(_, v)| v), Some(value));
+        }
     }
 
     #[test]

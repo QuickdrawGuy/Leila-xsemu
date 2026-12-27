@@ -68,6 +68,11 @@ pub const LEVELS: &[(&str, &[&str])] = &[
     ("draw_scale", &[CONSOLE, "50%", "60%", "70%", "80%", "90%", "100%"]),
     ("crowd_density", CROWD),
     ("traffic_density", CROWD),
+    ("directional_screen_space_shadow_quality", STEPS),
+    ("shadow_alpha_shadow_quality", QUALITY),
+    ("rt_lod_light_shadows", SWITCH),
+    ("vehicle_hd_count", &[CONSOLE, "0", "1", "2", "3", "4", "6", "8"]),
+    ("texture_upgrades_a_frame", &[CONSOLE, "5", "10", "20", "40"]),
 ];
 
 pub const DIALS: [&str; 3] = ["draw_scale", "crowd_density", "traffic_density"];
@@ -81,9 +86,27 @@ pub const EXTRAS: &[(&str, &[(&str, &str)])] = &[
     ("soft-glass", &[("LEILA_ALPHA_RESOLVE_SOFT", "1")]),
     ("rain", &[("LEILA_RAIN", "1")]),
     ("seasons", &[("LEILA_WEATHER", "seasons")]),
+    ("changing-weather", &[("LEILA_WEATHER", "classic")]),
+    ("fast-textures", &[("LEILA_TEX_JOB_LIMITS", "auto"), ("LEILA_TEX_SPEED_DEMOTE", "off")]),
+    ("clear-particles", &[("LEILA_DLSS_REACTIVE", "1")]),
+    ("menu-edges", &[("LEILA_HDR_FIXES", "1")]),
+    ("single-bars", &[("LEILA_ULTRAWIDE_LETTERBOX", "1")]),
+    (
+        "memory-back",
+        &[("LEILA_EVICT_IDLE", "1"), ("LEILA_TEX_COMPACT", "1"), ("LEILA_CARD_ROOM", "1"), ("LEILA_DLSS_IDLE_FREE", "1"), ("LEILA_TRIM_V2", "1")],
+    ),
+    ("memory-ease", &[("LEILA_STREAM_PRESSURE", "1")]),
+    ("whole-world", &[("LEILA_GEOMETRY_WHOLE", "1")]),
+    ("hair-shadows", &[("LEILA_HAIR_TILE_SHADOWS", "1")]),
+    ("small-text", &[("LEILA_PLANE_AREA", "1")]),
 ];
 
-pub const ULTRA_LIGHT: [(&str, &str); 2] = [("LEILA_RT_FULLRES_REFLECTIONS", "1"), ("LEILA_WATER_ULTRA_GI", "1")];
+const NOT_IN_SAFE_PICTURE: &[&str] =
+    &["sharp-angles", "steady-light", "leaf-shadows", "closed-shadows", "clean-glass", "soft-glass", "clear-particles", "menu-edges", "hair-shadows", "small-text"];
+
+pub const OUTSIDE_PRESETS: &[&str] = &["rain", "seasons", "changing-weather", "clear-particles", "menu-edges", "single-bars", "small-text", "memory-back", "memory-ease", "whole-world"];
+
+const ULTRA_LIGHT: [(&str, &str); 2] = [("LEILA_RT_FULLRES_REFLECTIONS", "1"), ("LEILA_WATER_ULTRA_GI", "1")];
 
 pub const SERIES_S: &[(&str, &str)] = &[
     ("object_detail_distance", CONSOLE),
@@ -157,6 +180,19 @@ pub const CINEMATIC: &[(&str, &str)] = &[
     ("volumetrics_lighting_quality", "high"),
 ];
 
+pub const PS5_PRO: &[(&str, &str)] = &[
+    ("directional_shadow_quality", "high"),
+    ("shadow_grass_shadows", "high"),
+    ("local_shadow_quality", "high"),
+    ("rt_dynamic_shadows", "on"),
+    ("mirror_quality", "high"),
+    ("ssro_sample_count", "4"),
+    ("water_lighting_quality", "high"),
+    ("hair_simulation_quality", "high"),
+];
+
+pub const PS5_PRO_EXTRAS: &[&str] = &["sharp-angles", "steady-light", "clean-glass"];
+
 pub const MAXIMUM: &[(&str, &str)] = &[
     ("object_detail_distance", "2"),
     ("grass_lod", "2"),
@@ -215,6 +251,19 @@ pub fn extras(list: &[&str]) -> BTreeSet<String> {
     list.iter().map(|id| id.to_string()).collect()
 }
 
+pub fn outside_presets(g: &Graphics) -> impl Iterator<Item = &String> {
+    g.extras.iter().filter(|id| OUTSIDE_PRESETS.contains(&id.as_str()))
+}
+
+pub fn preset_extras(g: &Graphics) -> impl Iterator<Item = &String> {
+    g.extras.iter().filter(|id| !OUTSIDE_PRESETS.contains(&id.as_str()))
+}
+
+pub fn drop_unknown(g: &mut Graphics) {
+    g.levels.retain(|k, v| LEVELS.iter().any(|(key, offered)| key == k && offered.contains(&v.as_str())));
+    g.extras.retain(|id| EXTRAS.iter().any(|(known, _)| known == id));
+}
+
 pub fn supported(g: &Graphics) -> bool {
     g.levels.iter().all(|(k, v)| LEVELS.iter().any(|(key, offered)| key == k && offered.contains(&v.as_str())))
         && g.extras.iter().all(|id| EXTRAS.iter().any(|(known, _)| known == id))
@@ -238,8 +287,11 @@ pub fn engine_levels(g: &Graphics) -> Vec<(&'static str, String)> {
     out
 }
 
-pub fn switches(g: &Graphics) -> Vec<(&'static str, &'static str)> {
-    let mut out: Vec<_> = EXTRAS.iter().filter(|(id, _)| g.extras.contains(*id)).flat_map(|(_, env)| env.iter().copied()).collect();
+pub fn switches(g: &Graphics, safe: bool) -> Vec<(&'static str, &'static str)> {
+    let chosen = |id: &str| {
+        g.extras.contains(id) && !(id == "changing-weather" && g.extras.contains("seasons")) && !(safe && NOT_IN_SAFE_PICTURE.contains(&id))
+    };
+    let mut out: Vec<_> = EXTRAS.iter().filter(|(id, _)| chosen(id)).flat_map(|(_, env)| env.iter().copied()).collect();
     if g.levels.values().any(|v| v == "ultra") {
         out.push(("LEILA_ALIAS_PAGES", "0xFFFF"));
     }
@@ -324,7 +376,7 @@ mod tests {
     #[test]
     fn extras_are_sent_only_when_on() {
         let specs = crate::launch::test_specs();
-        let env = |cfg: &Config| crate::launch::environment(cfg, &specs).into_iter().collect::<HashMap<_, _>>();
+        let env = |cfg: &Config| crate::one_setting::whole(cfg, &specs).into_iter().collect::<HashMap<_, _>>();
         let mut cfg = Config::default();
         let plain = env(&cfg);
         for (id, switches) in EXTRAS {
@@ -349,12 +401,34 @@ mod tests {
     }
 
     #[test]
+    fn only_one_kind_of_weather_is_sent() {
+        let mut g = Graphics::default();
+        g.extras = extras(&["changing-weather", "seasons"]);
+        assert_eq!(switches(&g, true), [("LEILA_WEATHER", "seasons")]);
+        g.extras.remove("seasons");
+        assert_eq!(switches(&g, false), [("LEILA_WEATHER", "classic")]);
+    }
+
+    #[test]
+    fn a_preset_leaves_weather_screen_and_memory_choices_alone() {
+        for p in &crate::presets::PRESETS {
+            let (mut o, mut saved) = (Options::default(), crate::presets::Saved::default());
+            o.graphics.extras = extras(OUTSIDE_PRESETS);
+            o.graphics.extras.insert("soft-glass".into());
+            crate::presets::apply(p, &mut o, &mut saved);
+            assert!(OUTSIDE_PRESETS.iter().all(|id| o.graphics.extras.contains(*id)), "{}", p.id);
+            assert!(!o.graphics.extras.contains("soft-glass"), "{}", p.id);
+            assert!(crate::presets::matches(p, &o), "{}", p.id);
+        }
+    }
+
+    #[test]
     fn no_preset_changes_the_weather_or_uses_a_level_with_a_known_fault() {
         for p in &crate::presets::PRESETS {
             let g = crate::presets::graphics(p);
             assert!(supported(&g));
-            for id in ["rain", "seasons", "soft-glass", "closed-shadows"] {
-                assert!(!g.extras.contains(id), "{}", p.id);
+            for id in ["soft-glass", "closed-shadows", "fast-textures", "hair-shadows"].iter().chain(OUTSIDE_PRESETS) {
+                assert!(!g.extras.contains(*id), "{}", p.id);
             }
             for key in ["rt_directional_shadows", "rt_local_shadows", "shadow_soft_shadows", "global_illumination_quality", "reflection_quality"] {
                 assert!(g.levels.get(key).is_none_or(|v| v == CONSOLE), "{}: {key}", p.id);

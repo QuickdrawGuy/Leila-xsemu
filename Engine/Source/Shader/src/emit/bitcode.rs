@@ -225,6 +225,13 @@ struct Block {
     term: Option<Term>,
 }
 
+struct CountSlice {
+    chain: Vec<usize>,
+    between: Vec<Option<Vec<usize>>>,
+    need: std::collections::HashSet<u32>,
+    lanes: std::collections::HashSet<u32>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Attr {
     ReadNone = 1,
@@ -1873,6 +1880,8 @@ impl Module {
 
         let effects = self.effects();
         let mut counts_inst: Option<u32> = None;
+        let mut counts_block = 0usize;
+        let mut own_counts = false;
         let mut tid_insts: HashSet<u32> = HashSet::new();
         let mut ret_count = 0usize;
         let mut reads_first_lane = false;
@@ -1925,15 +1934,14 @@ impl Module {
                         } else if code == Some(96) {
                             tid_insts.insert(i);
                         } else if code == Some(168) {
-                            if b != 0 || counts_inst.is_some() {
+                            if counts_inst.is_some() {
                                 return false;
                             }
                             let v_const = args.get(1).is_some_and(|a| matches!(a, V::Const(_)));
                             let p_const = args.get(2).is_some_and(|a| matches!(a, V::Const(_)));
-                            if !v_const || !p_const {
-                                return false;
-                            }
+                            own_counts = !(b == 0 && v_const && p_const);
                             counts_inst = Some(i);
+                            counts_block = b;
                         }
                     }
                     _ => {}
@@ -1952,6 +1960,15 @@ impl Module {
             return false;
         }
 
+        let slice = if own_counts {
+            let Some(slice) = self.count_slice(counts_inst, counts_block, &tid_insts, &effects) else {
+                return false;
+            };
+            Some(slice)
+        } else {
+            None
+        };
+
         let old_body = std::mem::take(&mut self.blocks[0].body);
         let old_term = self.blocks[0].term.take();
         let old_entry = self.new_block();
@@ -1968,7 +1985,9 @@ impl Module {
             }
         }
 
-        self.blocks[0].body.push(counts_inst);
+        if !own_counts {
+            self.blocks[0].body.push(counts_inst);
+        }
         let fty = self.func_ty(i32t, vec![i32t]);
         self.ptr(fty);
         let flat_fn = self.function(
@@ -2011,7 +2030,15 @@ impl Module {
         let loop_latch = self.new_block();
         let exit_block = self.new_block();
 
-        self.terminate(0, Term::Br(loop_header));
+        let mut before = 0usize;
+        let mut rows = None;
+        if let Some(slice) = &slice {
+            let (at, v, p) = self.counts_ahead(slice, counts_inst, counts_block, old_entry, &hoisted, &tid_insts);
+            before = at;
+            let more = self.cmp(at, pred::IUGT, v, p);
+            rows = Some(self.select(at, more, v, p));
+        }
+        self.terminate(before, Term::Br(loop_header));
 
         let iter = self.phi(loop_header, i32t);
         let five = self.i32(5);
@@ -2022,13 +2049,18 @@ impl Module {
         let one = self.i32(1);
         let next_iter = self.bin(loop_latch, Bin::Add, iter, one);
         let limit = self.i32(passes);
-        let cont = self.cmp(loop_latch, pred::IULT, next_iter, limit);
+        let mut cont = self.cmp(loop_latch, pred::IULT, next_iter, limit);
+        if let Some(rows) = rows {
+            let first = self.bin(loop_latch, Bin::Shl, next_iter, five);
+            let holds = self.cmp(loop_latch, pred::IULT, first, rows);
+            cont = self.bin(loop_latch, Bin::And, cont, holds);
+        }
         self.terminate(loop_latch, Term::CondBr(cont, loop_header, exit_block));
 
         self.terminate(exit_block, Term::Ret);
 
         let zero = self.i32(0);
-        self.set_phi(iter, vec![(zero, 0), (next_iter, loop_latch)]);
+        self.set_phi(iter, vec![(zero, before), (next_iter, loop_latch)]);
 
         for b in 1..old_n {
             if !reached[b] {
@@ -2068,7 +2100,373 @@ impl Module {
                 });
             }
         }
+        if own_counts {
+            let effects = self.effects();
+            self.drop_dead_insts(&effects);
+            self.join_same_tests();
+            self.ahead_of_passes(before, loop_header, loop_latch);
+        }
         true
+    }
+
+    fn ahead_of_passes(&mut self, before: usize, loop_header: usize, loop_latch: usize) {
+        use std::collections::HashSet;
+        let effects = self.effects();
+        let (rpo, _, idom) = self.analyze();
+        let mut always = HashSet::from([loop_latch]);
+        let mut b = loop_latch;
+        while b != loop_header {
+            b = idom[b];
+            always.insert(b);
+        }
+        let at = rpo.iter().position(|&b| b == loop_header).unwrap();
+        let mut out: HashSet<u32> = HashSet::new();
+        for &b in &rpo[..at] {
+            out.extend(self.blocks[b].phis.iter().chain(&self.blocks[b].body));
+        }
+        for &b in &rpo[at..] {
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut keep = Vec::new();
+            for i in body {
+                let op = &self.insts[i as usize].op;
+                let code = match op {
+                    Op::Call(_, a) => a.first().and_then(|&a| self.int_value(a)),
+                    _ => None,
+                };
+                let class = self.class(&effects, i);
+                let mut same = matches!(class, opt::Effect::Pure)
+                    || matches!(class, opt::Effect::Reads) && code == Some(139) && always.contains(&b);
+                same &= !matches!(code, Some(218 | 96)) && !matches!(op, Op::Phi(_));
+                same &= always.contains(&b) || self.defined_anywhere(i);
+                for_each_operand(op, |v| {
+                    if let V::Inst(x) = v {
+                        same &= out.contains(&x);
+                    }
+                });
+                if same {
+                    out.insert(i);
+                    self.blocks[before].body.push(i);
+                } else {
+                    keep.push(i);
+                }
+            }
+            self.blocks[b].body = keep;
+        }
+    }
+
+    fn join_same_tests(&mut self) {
+        let reached = self.reached();
+        let n = self.blocks.len();
+        let mut ins = vec![0usize; n];
+        for b in (0..n).filter(|&b| reached[b]) {
+            for &s in successors(self.blocks[b].term).iter() {
+                ins[s] += 1;
+            }
+        }
+        for x in (0..n).filter(|&b| reached[b]) {
+            let Some(Term::CondBr(c, first, mut join)) = self.blocks[x].term else { continue };
+            let mut last = first;
+            loop {
+                let blk = &self.blocks[join];
+                let Some(Term::CondBr(again, next, past)) = blk.term else { break };
+                if again != c
+                    || ins[join] != 2
+                    || !blk.phis.is_empty()
+                    || !blk.body.is_empty()
+                    || last == join
+                    || ins[last] != 1
+                    || ins[next] != 1
+                    || next == past
+                    || !matches!(self.blocks[last].term, Some(Term::Br(t)) if t == join)
+                {
+                    break;
+                }
+                self.blocks[last].term = Some(Term::Br(next));
+                self.blocks[x].term = Some(Term::CondBr(c, first, past));
+                self.blocks[join].term = Some(Term::Ret);
+                for id in self.blocks[past].phis.clone() {
+                    if let Op::Phi(incoming) = &mut self.insts[id as usize].op {
+                        for (_, from) in incoming.iter_mut().filter(|e| e.1 == join) {
+                            *from = x;
+                        }
+                    }
+                }
+                (last, join) = (next, past);
+            }
+        }
+    }
+
+    fn count_slice(
+        &self,
+        call: u32,
+        block: usize,
+        tid: &std::collections::HashSet<u32>,
+        effects: &[opt::Effect],
+    ) -> Option<CountSlice> {
+        use std::collections::HashSet;
+        let (rpo, preds, idom) = self.analyze();
+        let mut chain = vec![block];
+        while *chain.last()? != 0 {
+            let up = idom[*chain.last()?];
+            if up == usize::MAX {
+                return None;
+            }
+            chain.push(up);
+        }
+        chain.reverse();
+        let inside = |k: usize| -> HashSet<usize> {
+            let mut seen = HashSet::new();
+            let mut stack: Vec<usize> = successors(self.blocks[chain[k]].term).to_vec();
+            while let Some(b) = stack.pop() {
+                if b != chain[k + 1] && seen.insert(b) {
+                    stack.extend(successors(self.blocks[b].term).iter());
+                }
+            }
+            seen
+        };
+        let sets: Vec<HashSet<usize>> = (0..chain.len() - 1).map(inside).collect();
+        let mut home = vec![usize::MAX; self.insts.len()];
+        for &b in &rpo {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                home[i as usize] = b;
+            }
+        }
+        let mut need: HashSet<u32> = HashSet::new();
+        let mut cloned = vec![false; sets.len()];
+        let mut work: Vec<V> = Vec::new();
+        for_each_operand(&self.insts[call as usize].op, |v| work.push(v));
+        while let Some(v) = work.pop() {
+            let V::Inst(i) = v else { continue };
+            if tid.contains(&i) || !need.insert(i) {
+                continue;
+            }
+            let op = &self.insts[i as usize].op;
+            let phi = matches!(op, Op::Phi(_));
+            let first_lane = matches!(op, Op::Call(_, a) if a.first().and_then(|&a| self.int_value(a)) == Some(118));
+            match self.class(effects, i) {
+                opt::Effect::Pure => {}
+                opt::Effect::Reads if matches!(op, Op::Call(..)) => {}
+                opt::Effect::Lanes if phi || first_lane => {}
+                _ => return None,
+            }
+            for_each_operand(op, |v| work.push(v));
+            let b = home[i as usize];
+            let stretch = match chain.iter().position(|&c| c == b) {
+                Some(0) if phi => return None,
+                Some(k) if phi => Some(k - 1),
+                Some(_) => None,
+                None => Some(sets.iter().position(|s| s.contains(&b))?),
+            };
+            let Some(k) = stretch else { continue };
+            if std::mem::replace(&mut cloned[k], true) {
+                continue;
+            }
+            for &b in sets[k].iter().chain([&chain[k]]) {
+                match self.blocks[b].term {
+                    Some(Term::Br(_)) => {}
+                    Some(Term::CondBr(c, ..)) => work.push(c),
+                    _ => return None,
+                }
+            }
+        }
+        let mut order = vec![usize::MAX; self.blocks.len()];
+        for (n, &b) in rpo.iter().enumerate() {
+            order[b] = n;
+        }
+        let forward = |b: usize, set: &HashSet<usize>, top: Option<usize>| {
+            preds[b].iter().all(|&p| order[p] < order[b] && (set.contains(&p) || Some(p) == top))
+        };
+        for (k, &c) in chain.iter().enumerate() {
+            let holds = need.iter().any(|&i| home[i as usize] == c);
+            if holds || cloned.get(k) == Some(&true) || k > 0 && cloned[k - 1] {
+                let none = HashSet::new();
+                let (set, top) = if k > 0 { (&sets[k - 1], Some(chain[k - 1])) } else { (&none, None) };
+                if !forward(c, set, top) {
+                    return None;
+                }
+            }
+            if cloned.get(k) == Some(&true) && !sets[k].iter().all(|&b| forward(b, &sets[k], Some(c))) {
+                return None;
+            }
+        }
+        for (n, &b) in rpo.iter().enumerate() {
+            for &p in preds[b].iter().filter(|&&p| order[p] >= n) {
+                let mut body = HashSet::from([b]);
+                let mut stack = vec![p];
+                while let Some(x) = stack.pop() {
+                    if body.insert(x) {
+                        stack.extend(&preds[x]);
+                    }
+                }
+                let taken = |x: usize| {
+                    need.iter().any(|&i| home[i as usize] == x)
+                        || (0..sets.len()).any(|k| cloned[k] && (sets[k].contains(&x) || chain[k] == x))
+                };
+                if body.contains(&block) || body.iter().any(|&x| taken(x)) {
+                    return None;
+                }
+            }
+        }
+        let mut lanes: HashSet<u32> = HashSet::new();
+        loop {
+            let before = lanes.len();
+            let hangs = |lanes: &HashSet<u32>, v: V| matches!(v, V::Inst(i) if tid.contains(&i) || lanes.contains(&i));
+            let split: Vec<bool> = (0..sets.len())
+                .map(|k| {
+                    cloned[k]
+                        && sets[k].iter().chain([&chain[k]]).any(
+                            |&b| matches!(self.blocks[b].term, Some(Term::CondBr(c, ..)) if hangs(&lanes, c)),
+                        )
+                })
+                .collect();
+            for &i in &need {
+                let op = &self.insts[i as usize].op;
+                let mut on = false;
+                for_each_operand(op, |v| on |= hangs(&lanes, v));
+                if matches!(op, Op::Phi(_)) {
+                    let b = home[i as usize];
+                    let k = match chain.iter().position(|&c| c == b) {
+                        Some(k) => k - 1,
+                        None => sets.iter().position(|s| s.contains(&b))?,
+                    };
+                    on |= split[k];
+                }
+                if on {
+                    lanes.insert(i);
+                }
+            }
+            if lanes.len() == before {
+                break;
+            }
+        }
+        let between = sets
+            .iter()
+            .enumerate()
+            .map(|(k, set)| {
+                cloned[k].then(|| {
+                    let mut set: Vec<usize> = set.iter().copied().collect();
+                    set.sort_unstable_by_key(|&b| order[b]);
+                    set
+                })
+            })
+            .collect();
+        Some(CountSlice { chain, between, need, lanes })
+    }
+
+    fn counts_ahead(
+        &mut self,
+        slice: &CountSlice,
+        call: u32,
+        block: usize,
+        old_entry: usize,
+        hoisted: &std::collections::HashSet<u32>,
+        tid: &std::collections::HashSet<u32>,
+    ) -> (usize, V, V) {
+        let now = |b: usize| if b == 0 { old_entry } else { b };
+        let mut made: HashMap<u32, V> = hoisted.iter().map(|&i| (i, V::Inst(i))).collect();
+        let first = self.i32(0);
+        made.extend(tid.iter().map(|&i| (i, first)));
+        let mut stands: HashMap<usize, usize> = HashMap::new();
+        let mut shared: HashMap<u32, V> = HashMap::new();
+        let mut cur = 0usize;
+        let copy = |m: &mut Self, from: usize, to: usize, made: &mut HashMap<u32, V>, stands: &HashMap<usize, usize>| {
+            for id in m.blocks[from].phis.clone() {
+                if !slice.need.contains(&id) {
+                    continue;
+                }
+                let Op::Phi(incoming) = m.insts[id as usize].op.clone() else { unreachable!() };
+                let ty = m.insts[id as usize].ty;
+                let new = m.phi(to, ty);
+                let incoming = incoming
+                    .into_iter()
+                    .map(|(v, b)| {
+                        let v = if let V::Inst(i) = v { made[&i] } else { v };
+                        (v, stands[&b])
+                    })
+                    .collect();
+                m.set_phi(new, incoming);
+                made.insert(id, new);
+            }
+            for id in m.blocks[from].body.clone() {
+                if !slice.need.contains(&id) || made.contains_key(&id) {
+                    continue;
+                }
+                let Inst { ty, mut op } = m.insts[id as usize].clone();
+                map_operands(&mut op, |v| {
+                    if let V::Inst(i) = *v {
+                        *v = made[&i];
+                    }
+                });
+                let new = m.push(to, ty, op);
+                made.insert(id, new);
+            }
+        };
+        for (k, &c) in slice.chain.iter().enumerate() {
+            copy(self, now(c), cur, &mut made, &stands);
+            stands.insert(now(c), cur);
+            let Some(Some(set)) = slice.between.get(k) else { continue };
+            for &b in set {
+                let new = self.new_block();
+                stands.insert(b, new);
+            }
+            let next = self.new_block();
+            stands.insert(now(slice.chain[k + 1]), next);
+            for &b in set {
+                copy(self, b, stands[&b], &mut made, &stands);
+            }
+            for b in set.iter().copied().chain([c]) {
+                let to = |b: usize| stands[&now(b)];
+                let term = match self.blocks[now(b)].term {
+                    Some(Term::Br(t)) => Term::Br(to(t)),
+                    Some(Term::CondBr(c, t, f)) => {
+                        let c = if let V::Inst(i) = c { made[&i] } else { c };
+                        Term::CondBr(c, to(t), to(f))
+                    }
+                    _ => unreachable!(),
+                };
+                self.terminate(stands[&now(b)], term);
+            }
+            cur = next;
+        }
+        for &c in &slice.chain {
+            for &i in self.blocks[now(c)].phis.iter().chain(&self.blocks[now(c)].body) {
+                if slice.need.contains(&i) && !slice.lanes.contains(&i) && !hoisted.contains(&i) {
+                    shared.insert(i, made[&i]);
+                }
+            }
+        }
+        let Op::Call(f, args) = self.insts[call as usize].op.clone() else { unreachable!() };
+        let value = |v: V| if let V::Inst(i) = v { made[&i] } else { v };
+        let (v, p) = (value(args[1]), value(args[2]));
+        for (old, new) in [(args[1], v), (args[2], p)] {
+            if let V::Inst(i) = old {
+                shared.insert(i, new);
+            }
+        }
+        self.insts[call as usize].op = Op::Call(f, vec![args[0], v, p]);
+        self.blocks[now(block)].body.retain(|&i| i != call);
+        self.blocks[cur].body.push(call);
+        let swap = |v: &mut V| {
+            if let V::Inst(i) = *v
+                && let Some(&new) = shared.get(&i)
+            {
+                *v = new;
+            }
+        };
+        let ahead: std::collections::HashSet<usize> = stands.values().copied().collect();
+        for b in 0..self.blocks.len() {
+            if ahead.contains(&b) {
+                continue;
+            }
+            let ids: Vec<u32> = self.blocks[b].phis.iter().chain(&self.blocks[b].body).copied().collect();
+            for id in ids {
+                map_operands(&mut self.insts[id as usize].op, swap);
+            }
+            if let Some(Term::CondBr(c, ..)) = &mut self.blocks[b].term {
+                swap(c);
+            }
+        }
+        (cur, v, p)
     }
 
     #[cfg(test)]
@@ -2155,6 +2553,29 @@ impl Module {
             };
         }
         panic!("lane {lane} did not return");
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_body(&mut self, b: usize) -> Vec<u32> {
+        std::mem::take(&mut self.blocks[b].body)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn adopt_writes(&mut self, body: &[u32], b: usize, tid: V) {
+        for &i in body {
+            let code = match &self.insts[i as usize].op {
+                Op::Call(_, a) => a.first().and_then(|&a| self.int_value(a)),
+                _ => None,
+            };
+            if matches!(code, Some(169 | 171)) {
+                map_operands(&mut self.insts[i as usize].op, |v| {
+                    if matches!(v, V::Inst(_)) {
+                        *v = tid;
+                    }
+                });
+                self.blocks[b].body.push(i);
+            }
+        }
     }
 
     #[cfg(test)]

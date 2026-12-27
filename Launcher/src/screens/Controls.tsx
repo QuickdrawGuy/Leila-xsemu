@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
-import { ChevronDown, Gamepad2, Keyboard, RefreshCw, RotateCcw, Search } from "lucide-react";
+import { ChevronDown, Gamepad2, Keyboard, RefreshCw, RotateCcw } from "lucide-react";
 import { Dialog } from "../components/Dialog";
 import { api, ControlEdit, ControlPanel, Family, InputDevice } from "../lib/api";
 import { families, padLabel, padRows, Row, split, stickAxis, swapSticks, usbId } from "../lib/controls";
+import type { Jump } from "../lib/reveal";
 import { BindingEditor } from "./BindingEditor";
 
 function Sticks({ rows, disabled, update }: {
@@ -14,7 +15,7 @@ function Sticks({ rows, disabled, update }: {
   const swapped: Record<string, string> = swapSticks(values);
   const isSwapped = axes.every(id => swapped[id]?.replace("!", "") === id);
   const standard = isSwapped || axes.every(id => values[id]?.replace("!", "") === id);
-  return <div className="stick-options">
+  return <div className="stick-options" data-row="sticks" tabIndex={-1}>
     <p className="muted stick-hint">Swap sticks trades the left and right stick, and each invert switch flips one stick direction. Recommended: all off.</p>
     <button className="secondary-button" aria-pressed={standard ? isSwapped : undefined}
       disabled={disabled || axes.every(id => values[id] === "none")} onClick={() => update(swapped)}>
@@ -33,13 +34,13 @@ function Sticks({ rows, disabled, update }: {
   </div>;
 }
 
-export default function Controls({ locked, keyboardEnabled }: { locked: boolean; keyboardEnabled: boolean }) {
+export default function Controls({ locked, keyboardEnabled, jump }: { locked: boolean; keyboardEnabled: boolean; jump: Jump }) {
   const [panel, setPanel] = useState<ControlPanel>();
   const [devices, setDevices] = useState<InputDevice[]>([]);
-  const [controller, setController] = useState(false);
+  const [controller, setController] = useState(Boolean(jump.pad));
+  useEffect(() => { if (jump.row) setController(Boolean(jump.pad)); }, [jump]);
   const [family, setFamily] = useState<Family>("xbox");
   const [device, setDevice] = useState("");
-  const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -87,7 +88,7 @@ export default function Controls({ locked, keyboardEnabled }: { locked: boolean;
     try {
       setPanel(await api.editControls(panel.controls_file, edit));
       close();
-      if (edit.kind === "reset") { setDevice(""); setQuery(""); }
+      if (edit.kind === "reset") setDevice("");
     } catch (e) {
       setError(String(e));
     } finally { setSaving(false); }
@@ -105,13 +106,11 @@ export default function Controls({ locked, keyboardEnabled }: { locked: boolean;
     controller ? update({ [id]: value }) : save({ kind: "keyboard", id, value });
   const rows: Row[] = !panel ? [] : controller ? padRows(panel, family, device, raw)
     : panel.keyboard_actions.map(a => ({ ...a, kind: "keyboard", value: panel.keyboard[a.id] }));
-  const shown = rows.filter(r => [r.id, r.label, r.value].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
   const label = (source: string) => {
     if (source.toLowerCase() === "none") return "Unbound";
     const action = controller && panel?.pad_actions.find(a => a.id === source);
     return action ? padLabel(action, family) : source;
   };
-  const tab = (pad: boolean) => { setController(pad); setQuery(""); };
   const warning = panel?.warning || probeError;
   return <div className="page fixes-page controls-page">
     <header className="panel fixes-header">
@@ -123,12 +122,9 @@ export default function Controls({ locked, keyboardEnabled }: { locked: boolean;
         <RotateCcw size={15} /> Reset all to default
       </button>
       <div className="segment-control" role="group" aria-label="Input type">
-        <button aria-pressed={!controller} onClick={() => tab(false)}><Keyboard size={15} /> Keyboard &amp; Mouse</button>
-        <button aria-pressed={controller} onClick={() => tab(true)}><Gamepad2 size={16} /> Controller</button>
+        <button aria-pressed={!controller} onClick={() => setController(false)}><Keyboard size={15} /> Keyboard &amp; Mouse</button>
+        <button aria-pressed={controller} onClick={() => setController(true)}><Gamepad2 size={16} /> Controller</button>
       </div>
-      <label className="fix-search">
-        <Search size={16} /><input type="search" aria-label="Search bindings" placeholder="Search bindings…" value={query} onChange={e => setQuery(e.target.value)} />
-      </label>
     </header>
     {locked ? <p className="inline-notice">Close the game before changing controls.</p> :
       loading ? <p className="muted" role="status">Reading controls and checking devices…</p> :
@@ -136,7 +132,7 @@ export default function Controls({ locked, keyboardEnabled }: { locked: boolean;
         {error || warning} {warning && "You can still choose bindings from the list."}
         <button className="text-button" onClick={() => setRefresh(n => n + 1)}>Retry</button>
       </div>}
-    {!controller && !keyboardEnabled && <p className="inline-notice">Turn on Mouse and keyboard in Settings to use these keys.</p>}
+    {!controller && !keyboardEnabled && <p className="inline-notice">Turn on Keyboard and mouse in Settings to use these keys.</p>}
     {panel && <>
       {controller && panel.controller_warning && <p className="inline-notice" role="alert">{panel.controller_warning}</p>}
       {controller && <section className="panel controller-options">
@@ -167,7 +163,7 @@ export default function Controls({ locked, keyboardEnabled }: { locked: boolean;
         <div className="binding-row binding-head">
           <span>{controller ? "Controller button" : "Action"}</span><span>Current binding</span>
         </div>
-        {shown.map(row => <article className="binding-row" key={row.id}>
+        {rows.map(row => <article className="binding-row" key={row.id} data-row={row.id} tabIndex={-1}>
           <h2>{row.label}</h2>
           <button className="binding-value" disabled={disabled} aria-label={"Choose from list for " + row.label}
             title={row.value} onClick={() => setEditor({ row, capture: false })}>
@@ -176,7 +172,6 @@ export default function Controls({ locked, keyboardEnabled }: { locked: boolean;
           <button className="secondary-button" disabled={disabled} onClick={() => setEditor({ row, capture: !panel.warning })}>Change</button>
           <button className="text-button" disabled={disabled} onClick={() => bind(row.id, null)}><RotateCcw size={13} /> Reset to default</button>
         </article>)}
-        {!shown.length && <p className="muted">No matching bindings.</p>}
       </section>
       <p className="muted save-location">{controller ? panel.controls_file.replace(/controls\.ini$/i, "controller-remaps.ini") : panel.controls_file}</p>
       {editor && <BindingEditor row={editor.row} capture={editor.capture} rows={rows}

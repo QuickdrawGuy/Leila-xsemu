@@ -445,9 +445,26 @@ fn clamped_title_priority(asked: i32, max: Option<i32>) -> i32 {
     }
 }
 
+fn lifts_idle() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LEILA_TITLE_IDLE_LIFT").is_ok_and(|v| matches!(v.trim(), "1" | "on"));
+        if on {
+            tracing::info!("the title's idle threads run below normal (LEILA_TITLE_IDLE_LIFT=1)");
+        }
+        on
+    })
+}
+
+fn lifted_title_priority(asked: i32, lift: bool) -> i32 {
+    const IDLE: i32 = -15;
+    const LOWEST: i32 = -2;
+    if lift && (IDLE..=LOWEST).contains(&asked) { LOWEST + 1 } else { asked }
+}
+
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     let max = title_priority_max();
-    let given = clamped_title_priority(priority, max);
+    let given = clamped_title_priority(lifted_title_priority(priority, lifts_idle()), max);
     if given != priority {
         static SEEN: std::sync::Mutex<Vec<(i32, i32)>> = std::sync::Mutex::new(Vec::new());
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -457,11 +474,38 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
                 asked = priority,
                 given,
                 max = ?max,
-                "SetThreadPriority: {priority} -> {given} (LEILA_TITLE_PRIORITY_MAX)"
+                "SetThreadPriority: {priority} -> {given} (LEILA_TITLE_PRIORITY_MAX, LEILA_TITLE_IDLE_LIFT)"
             );
         }
     }
     host::set_thread_priority(thread, given)
+}
+
+pub extern "system" fn GetUserDefaultLocaleName(out: *mut u16, size: i32) -> i32 {
+    let chosen = crate::settings::start_text("game_language").filter(|tag| tag != "auto");
+    let length = match &chosen {
+        Some(tag) => locale_name_into(tag, title_buffer(out, size.max(0) as u32)),
+        None => host::get_user_default_locale_name(out, size),
+    };
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            length,
+            "language: the title asked Windows for the user's language: {}",
+            chosen.as_deref().unwrap_or("Windows' own answer")
+        );
+    });
+    length
+}
+
+fn locale_name_into(tag: &str, out: &mut [u16]) -> i32 {
+    let name: Vec<u16> = tag.encode_utf16().chain([0]).collect();
+    let Some(room) = out.get_mut(..name.len()) else {
+        host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    };
+    room.copy_from_slice(&name);
+    name.len() as i32
 }
 
 pub(crate) fn module() -> HleModule {
@@ -488,8 +532,9 @@ pub(crate) fn module() -> HleModule {
         hle_export!(__p___argc),
         hle_export!(__p___argv),
         hle_export!(_register_thread_local_exe_atexit_callback),
+        hle_export!(GetUserDefaultLocaleName),
     ];
-    if title_priority_max().is_some() {
+    if title_priority_max().is_some() || lifts_idle() {
         exports.push(hle_export!(SetThreadPriority));
     }
     HleModule {
@@ -501,9 +546,45 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processthreads-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
+            "api-ms-win-core-localization-*",
             "api-ms-win-crt-runtime-*",
         ],
         exports,
+    }
+}
+
+#[cfg(test)]
+mod locale_name_tests {
+    use super::*;
+
+    #[test]
+    fn a_chosen_language_is_given_as_windows_gives_it() {
+        let mut out = [0xFFFFu16; 85];
+        assert_eq!(locale_name_into("pt-BR", &mut out), 6);
+        assert_eq!(String::from_utf16_lossy(&out[..5]), "pt-BR");
+        assert_eq!((out[5], out[6]), (0, 0xFFFF));
+        let mut exact = [0u16; 6];
+        assert_eq!(locale_name_into("pt-BR", &mut exact), 6);
+        let mut short = [0xFFFFu16; 5];
+        assert_eq!(locale_name_into("pt-BR", &mut short), 0);
+        assert_eq!(short, [0xFFFF; 5]);
+        assert_eq!(locale_name_into("pt-BR", &mut []), 0);
+    }
+
+    #[test]
+    fn the_title_reaches_it_by_both_of_its_library_names() {
+        for dll in ["kernel32.dll", "api-ms-win-core-localization-l1-2-1.dll"] {
+            assert_eq!(registry::lookup(dll, "GetUserDefaultLocaleName"), Some(GetUserDefaultLocaleName as *const () as usize), "{dll}");
+        }
+    }
+
+    #[test]
+    fn without_a_choice_the_system_answers() {
+        let mut out = [0u16; 85];
+        let n = GetUserDefaultLocaleName(out.as_mut_ptr(), 85);
+        let mut own = [0u16; 85];
+        assert_eq!(n, host::get_user_default_locale_name(own.as_mut_ptr(), 85));
+        assert_eq!(out, own);
     }
 }
 
@@ -534,6 +615,12 @@ mod title_priority_tests {
         assert_eq!(clamped_title_priority(15, Some(1)), 15);
         assert_eq!(clamped_title_priority(15, Some(-1)), 15);
     }
+
+    #[test]
+    fn only_idle_ones_are_lifted() {
+        assert_eq!([-15, -2, -1, 0, 2, 15, 0x1_0000, 0x2_0000].map(|p| lifted_title_priority(p, true)), [-1, -1, -1, 0, 2, 15, 0x1_0000, 0x2_0000]);
+        assert_eq!([-15, -2, 0].map(|p| lifted_title_priority(p, false)), [-15, -2, 0]);
+    }
 }
 
 #[cfg(feature = "diagnostics")]
@@ -557,6 +644,15 @@ mod host {
         fn crt_exit(code: i32) -> !;
         #[link_name = "abort"]
         fn crt_abort() -> !;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetUserDefaultLocaleName(name: *mut u16, size: i32) -> i32;
+    }
+
+    pub(super) fn get_user_default_locale_name(name: *mut u16, size: i32) -> i32 {
+        unsafe { GetUserDefaultLocaleName(name, size) }
     }
 
     pub(super) fn get_module_handle_w(name: *const u16) -> *mut c_void {

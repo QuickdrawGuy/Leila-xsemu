@@ -81,7 +81,10 @@ fn listen(product: &str, asked: impl Fn() + Send + 'static) -> bool {
 }
 
 pub fn answer(app: AppHandle) {
-    listen(crate::config::PRODUCT, move || show(&app));
+    listen(crate::config::PRODUCT, move || {
+        app.state::<std::sync::Arc<crate::launch::Shared>>().leaving.store(false, std::sync::atomic::Ordering::SeqCst);
+        show(&app)
+    });
 }
 
 #[cfg(test)]

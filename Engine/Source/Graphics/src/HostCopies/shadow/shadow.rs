@@ -55,6 +55,7 @@ struct Lines {
     bytes: u64,
     made: Mutex<Vec<(u64, ID3D12Resource)>>,
     mapped: usize,
+    in_window: bool,
 }
 
 const LEAD: u64 = 2 << 16;
@@ -2276,9 +2277,15 @@ impl Shadow {
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let host = host()?;
-        let mapped = crate::heapfeed::direct_wanted()
-            .then(|| host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size, LEAD))
+        let window = crate::heapfeed::window_wanted()
+            .then(|| host.uav_buffer_in_window(crate::hostmem::Pool::FedHeap, size, LEAD))
             .flatten();
+        let in_window = window.is_some();
+        let mapped = window.or_else(|| {
+            crate::heapfeed::direct_wanted()
+                .then(|| host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size, LEAD))
+                .flatten()
+        });
         let (buffer, heap, mapped) = match mapped {
             Some((buffer, heap, data)) => (buffer, heap, data as usize),
             None => {
@@ -2287,12 +2294,13 @@ impl Shadow {
             }
         };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
+        crate::carduploads::open(host);
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
-        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()), mapped });
+        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()), mapped, in_window });
         Some(shadow)
     }
 
@@ -2303,6 +2311,10 @@ impl Shadow {
 
     pub(crate) fn fed_mapping(&self) -> Option<*mut u8> {
         self.lines.as_ref().map(|l| l.mapped).filter(|&m| m != 0).map(|m| m as *mut u8)
+    }
+
+    pub(crate) fn fed_in_window(&self) -> bool {
+        self.lines.as_ref().is_some_and(|l| l.in_window)
     }
 
     pub(crate) fn has_grids(&self) -> bool {
@@ -3672,6 +3684,7 @@ pub(crate) struct OwnedSend {
     pub(crate) tail: u64,
     arena: Option<usize>,
     own_bytes: u64,
+    pub(crate) lease: Option<crate::carduploads::Lease>,
 }
 
 impl OwnedSend {
@@ -3956,7 +3969,7 @@ fn taken_upload_runs(shadow: &Arc<Shadow>, direct: Option<*mut u8>, runs: &[(usi
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         match sends.staging.cut_from(dirty as u64, &mut made) {
             Ok(piece) => {
-                let crate::staging::Piece { buffer: upload, offset, data, arena, own_bytes } = piece;
+                let crate::staging::Piece { buffer: upload, offset, data, arena, own_bytes, lease } = piece;
                 let into = unsafe { std::slice::from_raw_parts_mut(data, dirty) };
                 let mut done = 0;
                 let mut parts = Vec::with_capacity(runs.len());
@@ -3972,6 +3985,7 @@ fn taken_upload_runs(shadow: &Arc<Shadow>, direct: Option<*mut u8>, runs: &[(usi
                     tail: 0,
                     arena,
                     own_bytes,
+                    lease,
                 });
                 OWNED_WAITING.store(true, Ordering::Release);
                 drop(sends);
@@ -3995,6 +4009,15 @@ fn owned_upload_whole(shadow: &Arc<Shadow>, why: Upload, direct: Option<*mut u8>
         let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         let readable = owned_upload_held(sends, None, shadow, why);
         return (shadow.len, readable);
+    }
+    if shadow.uploaded.is_none()
+        && shadow.readback.is_none()
+        && let Some(place) = crate::carduploads::cut(shadow.len)
+    {
+        let crate::carduploads::Place { buffer, offset, data, lease } = place;
+        let piece = crate::staging::Piece { buffer, offset, data, arena: None, own_bytes: 0, lease: Some(lease) };
+        let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        return (shadow.len, owned_upload_held(sends, Some(piece), shadow, why));
     }
     let mut made: Option<crate::staging::Made> = None;
     loop {
@@ -4222,7 +4245,7 @@ fn owned_upload_bufobj_lean(
             let Sends { sends: queued, staging, .. } = &mut *sends;
             match staging.cut_from(dirty_len as u64, &mut made) {
                 Ok(piece) => {
-                    let crate::staging::Piece { buffer: upload, offset, data, arena, own_bytes } = piece;
+                    let crate::staging::Piece { buffer: upload, offset, data, arena, own_bytes, lease } = piece;
                     let into = unsafe { std::slice::from_raw_parts_mut(data, dirty_len) };
                     let mut cursor = 0usize;
                     for &(a, b) in spans.iter() {
@@ -4244,7 +4267,7 @@ fn owned_upload_bufobj_lean(
                     crate::bufobj::sent_partial(object, &[], dirty_len as u64);
                     let first = shadow.unzeroed && !shadow.tail_zeroed.swap(true, Ordering::Relaxed);
                     let tail = if first { unfilled_tail(shadow.host_shape().0, shadow.len) } else { 0 };
-                    queued.push(OwnedSend { copy: shadow.clone(), upload, spans: owned_spans, tail, arena, own_bytes });
+                    queued.push(OwnedSend { copy: shadow.clone(), upload, spans: owned_spans, tail, arena, own_bytes, lease });
                     OWNED_WAITING.store(true, Ordering::Release);
                     drop(mirror);
                     drop(sends);
@@ -4360,7 +4383,7 @@ fn owned_upload_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj:
             }
             let dirty_len: usize = spans.iter().map(|&(a, b)| b - a).sum();
             let piece = staging.cut_from(dirty_len as u64, &mut made)?;
-            let crate::staging::Piece { buffer: upload, offset, data, arena, own_bytes } = piece;
+            let crate::staging::Piece { buffer: upload, offset, data, arena, own_bytes, lease } = piece;
             let into = unsafe { std::slice::from_raw_parts_mut(data, dirty_len) };
             let mut cursor = 0usize;
             if readable {
@@ -4405,6 +4428,7 @@ fn owned_upload_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj:
                 tail,
                 arena,
                 own_bytes,
+                lease,
             });
             OWNED_WAITING.store(true, Ordering::Release);
             Ok(dirty_len as u64)
@@ -4504,8 +4528,8 @@ fn owned_upload_held(
     let mut readable = true;
     let len = shadow.len;
     let (data, send) = match piece {
-        Some(crate::staging::Piece { buffer, offset, data, arena, own_bytes }) => {
-            (data, Some((buffer, offset, arena, own_bytes)))
+        Some(crate::staging::Piece { buffer, offset, data, arena, own_bytes, lease }) => {
+            (data, Some((buffer, offset, arena, own_bytes, lease)))
         }
         None => match direct_ptr(shadow) {
             Some(ptr) => (ptr, None),
@@ -4563,7 +4587,7 @@ fn owned_upload_held(
             }
         }
     }
-    let Some((upload, offset, arena, own_bytes)) = send else {
+    let Some((upload, offset, arena, own_bytes, lease)) = send else {
         std::sync::atomic::fence(Ordering::SeqCst);
         DIRECT_UPLOADS[usize::from(shadow.uploaded.is_none())].fetch_add(len, Ordering::Relaxed);
         OWNED_WAITING.store(true, Ordering::Release);
@@ -4579,6 +4603,7 @@ fn owned_upload_held(
         tail,
         arena,
         own_bytes,
+        lease,
     });
     OWNED_WAITING.store(true, Ordering::Release);
     readable

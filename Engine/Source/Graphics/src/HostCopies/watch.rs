@@ -70,6 +70,7 @@ fn small_kept() -> bool {
     *KEPT.get_or_init(|| {
         leila_core::switch::on("LEILA_COMPARE_WATCH")
             || leila_core::switch::on("LEILA_TAKEN_WATCH")
+            || crate::storagelean::held::may()
             || crate::flip::switches(crate::flip::COMPARE_WATCH | crate::flip::TAKEN_WATCH)
     })
 }
@@ -84,6 +85,12 @@ fn small_told(at: usize, len: usize) {
         return;
     }
     journal_write().small.note(kernel_pages(at, len));
+}
+
+pub(crate) fn emptied(at: usize, len: usize) {
+    if len != 0 && small_kept() {
+        journal_write().small.note(kernel_pages(at, len));
+    }
 }
 
 pub fn kernel_writes_later(at: usize, len: usize) {

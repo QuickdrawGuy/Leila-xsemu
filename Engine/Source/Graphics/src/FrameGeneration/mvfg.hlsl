@@ -30,10 +30,15 @@ Texture2D<float4> depthB : register(t2);
 Texture2D<float4> mvB : register(t3);
 Texture2D<float4> depthA : register(t4);
 Texture2D<float4> mvA : register(t5);
+#if PASS == 8
+RWTexture2D<float2> outMotion : register(u0);
+RWTexture2D<float> outDepth : register(u9);
+#else
 RWTexture2D<float4> dil : register(u0);
+RWTexture2D<float4> outImg : register(u9);
+#endif
 RWBuffer<uint> keys : register(u1);
 RWTexture2D<float4> lvl[7] : register(u2);
-RWTexture2D<float4> outImg : register(u9);
 SamplerState linearClamp : register(s0);
 
 float rz_of(float d) { return (flags & F_DEPTH_INVERTED) != 0u ? d : 1.0 - d; }
@@ -468,5 +473,17 @@ bool near_edge(bool inA_, int2 q, float zP)
     w = saturate(w * 64.0);
     if (w > 0.0)
         outImg[p] = lerp(outImg[p], shown, w);
+}
+#elif PASS == 8
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
+{
+    const int2 o = int2(id.xy);
+    if (o.x >= int(rsz.x) || o.y >= int(rsz.y))
+        return;
+    float4 v = lvl[0][o];
+    if (v.w < 0.5)
+        v = float4(mB(o), rzB(o), 1.0);
+    outMotion[o] = v.xy * t;
+    outDepth[o] = (flags & F_DEPTH_INVERTED) != 0u ? v.z : 1.0 - v.z;
 }
 #endif

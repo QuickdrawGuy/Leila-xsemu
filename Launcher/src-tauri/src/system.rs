@@ -1,6 +1,8 @@
 use std::path::Path;
+use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
+use windows::core::Interface;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::{
     GetLogicalProcessorInformationEx, GlobalMemoryStatusEx, RelationProcessorCore, MEMORYSTATUSEX,
@@ -436,6 +438,9 @@ fn cpu_features(threads: usize, name: &str) -> (usize, bool, bool, bool) {
 #[serde(rename_all = "camelCase")]
 pub struct Report {
     pub specs: Specs,
+    pub xess_frames: bool,
+    pub rtx: u32,
+    pub cards: Vec<(String, String)>,
 }
 
 fn cpu_name() -> String {
@@ -544,17 +549,38 @@ pub fn is_integrated(name: &str, vendor_id: u32, device_id: u32) -> bool {
     }
 }
 
-fn adapters() -> Option<(Gpu, IDXGIAdapter1, bool)> {
-    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
-    let mut best: Option<(Gpu, IDXGIAdapter1)> = None;
-    let mut hardware = 0u32;
+static CARD: Mutex<String> = Mutex::new(String::new());
+
+pub fn follow_card(data: &std::path::Path) -> bool {
+    let wanted = crate::one_setting::menu_value(data, "graphics_card").unwrap_or_default();
+    let mut now = CARD.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = *now != wanted;
+    *now = wanted;
+    changed
+}
+
+fn wanted_card() -> String {
+    CARD.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn card_id(gpu: &Gpu, vendor: u32) -> String {
+    format!("{vendor:04x}:{:04x}", gpu.device_id)
+}
+
+fn every_adapter() -> Vec<(String, Gpu, IDXGIAdapter1)> {
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else { return Vec::new() };
+    let best_first: Option<IDXGIFactory6> = factory.cast().ok();
+    let next = |i: u32| match &best_first {
+        Some(f) => unsafe { f.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) }.ok(),
+        None => unsafe { factory.EnumAdapters1(i) }.ok(),
+    };
+    let mut out = Vec::new();
     for i in 0.. {
-        let Ok(adapter) = (unsafe { factory.EnumAdapters1(i) }) else { break };
+        let Some(adapter) = next(i) else { break };
         let Ok(desc) = (unsafe { adapter.GetDesc1() }) else { continue };
         if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
             continue;
         }
-        hardware += 1;
         let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         let name = String::from_utf16_lossy(&desc.Description[..len]).trim().to_string();
         let vendor = match desc.VendorId {
@@ -573,13 +599,37 @@ fn adapters() -> Option<(Gpu, IDXGIAdapter1, bool)> {
             shared_mb: desc.SharedSystemMemory as u64 / (1024 * 1024),
             integrated,
         };
-        if best.as_ref().is_none_or(|(b, _)| {
-            (b.integrated && !gpu.integrated) || (b.integrated == gpu.integrated && gpu.vram_mb > b.vram_mb)
-        }) {
-            best = Some((gpu, adapter));
+        out.push((card_id(&gpu, desc.VendorId), gpu, adapter));
+    }
+    out
+}
+
+pub fn cards() -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (id, gpu, _) in every_adapter() {
+        if !out.iter().any(|(known, _)| *known == id) {
+            out.push((id, gpu.name));
         }
     }
-    Some(best?).map(|(gpu, adapter)| (gpu, adapter, hardware > 1))
+    out
+}
+
+pub fn used_card() -> String {
+    let all = every_adapter();
+    let wanted = wanted_card();
+    all.iter().find(|(id, ..)| *id == wanted).or(all.first()).map(|(id, ..)| id.clone()).unwrap_or_default()
+}
+
+fn adapters() -> Option<(Gpu, IDXGIAdapter1, bool)> {
+    let mut all = every_adapter();
+    let several = all.len() > 1;
+    let wanted = wanted_card();
+    let at = all.iter().position(|(id, ..)| *id == wanted).unwrap_or(0);
+    if all.is_empty() {
+        return None;
+    }
+    let (_, gpu, adapter) = all.swap_remove(at);
+    Some((gpu, adapter, several))
 }
 
 fn adapter() -> Option<(Gpu, IDXGIAdapter1)> {
@@ -619,8 +669,14 @@ pub fn lacks_enhanced_barriers(gpu: &Gpu) -> bool {
 
 fn probe() -> Option<(Gpu, Features)> {
     use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_11_0, Direct3D12::*};
-    static RESULT: std::sync::OnceLock<Option<(Gpu, Features)>> = std::sync::OnceLock::new();
-    RESULT.get_or_init(|| {
+    type Known = Option<(String, Option<(Gpu, Features)>)>;
+    static RESULT: Mutex<Known> = Mutex::new(None);
+    let wanted = wanted_card();
+    let mut known = RESULT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, result)) = known.as_ref().filter(|(card, _)| *card == wanted) {
+        return result.clone();
+    }
+    let look = || {
         let (gpu, adapter) = adapter()?;
         let mut device: Option<ID3D12Device> = None;
         unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device) }.ok()?;
@@ -646,7 +702,10 @@ fn probe() -> Option<(Gpu, Features)> {
                 std::ptr::from_mut(&mut ray).cast(), size_of_val(&ray) as u32)
         }.is_ok().then_some(ray.RaytracingTier.0 as u32);
         Some((gpu, Features { vrs, upload, enhanced_barriers, raytracing_tier }))
-    }).clone()
+    };
+    let result = look();
+    *known = Some((wanted, result.clone()));
+    result
 }
 
 pub fn features(specs: &Specs) -> Features {

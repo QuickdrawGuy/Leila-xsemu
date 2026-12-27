@@ -1,10 +1,10 @@
 <p align="center">
-  <img src="Docs/Media/banner.png" width="100%" alt="Leila v2.3">
+  <img src="Docs/Media/banner.png" width="100%" alt="Leila v2.4">
 </p>
 
-<h1 align="center">Leila v2.3</h1>
+<h1 align="center">Leila v2.4</h1>
 
-<h2 align="center">Close to the console picture on your PC, for NVIDIA, AMD and Intel</h2>
+<h2 align="center">VI on your PC, for NVIDIA, AMD and Intel</h2>
 
 <p align="center">
   <b>Your game on PC with one click.</b><br>
@@ -12,49 +12,51 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/tshadofr/Leila/releases/latest"><img src="https://img.shields.io/badge/Download-Leila%20V2.3-111111?style=for-the-badge&logo=windows&logoColor=white" alt="Download"></a>
+  <a href="https://github.com/tshadofr/Leila/releases/latest"><img src="https://img.shields.io/badge/Download-Leila%20V2.4-111111?style=for-the-badge&logo=windows&logoColor=white" alt="Download"></a>
   <a href="https://discord.gg/leilamod"><img src="https://img.shields.io/badge/Discord-Join%20the%20Leila%20server-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord"></a>
 </p>
 
-## What is new in v2.3
+## What is new in v2.4
 
 **Speed**
 
-- **Faster in our tests.** The engine moves less data around for every frame.
-- **Better use of mixed processors.** On processors with fast and slow cores, the game's work is shared out better.
+- **Faster in our tests.** 3D models and game data reach your graphics card with less work.
+- **Resizable BAR** is used by itself where your PC allows it, now with a check at every start. NVIDIA cards without it get Leila's own way.
 
-**A much bigger mod menu (F4)**
+**Sets itself up**
 
-- **Vehicles.** More than 300 to spawn, by kind or by name. Repair, flip, wash, refuel, add nitro or make your vehicle indestructible.
-- **Weapons.** More than 100 weapons and items, with ammo you can refill or keep full.
-- **Teleport.** Go to your waypoint, jump ahead, undo it, or save your own spots.
-- **World.** Game speed, gravity, traffic and people, next to time and weather.
-- **Player.** Stamina, running speed, breath, money and more, next to health and stars.
+- **One question.** Pick Performance, Balanced or Better picture, and Leila sets the rest for your PC.
+- **"How did it run?"** After you play for a while, Leila asks. If it was too slow or could look better, one click changes the settings. **Undo** takes it back.
+- **A new Play page** with what matters most: upscaler, frame generation, Resizable BAR and what your PC still needs.
+- **One search for everything.** Press Ctrl+F.
+- **12 languages** for the launcher and the F1 menu.
 
-**Presets**
+**Frame generation**
 
-- **12 presets with clear names,** in three groups: More speed, Like the console and Better picture.
-- **Each one is honest.** It says who it is for and what it gives up, and warns you if it may be too much for your card.
-- **Your settings stay.** Some names changed: High is now Quality Light, Medium is 6 GB Cards, Low is 4 GB Cards and Slower processor is Older Processor. If you used Ultra, pick it again to get its new, finer version.
+- **Intel XeSS** now adds frames too, and its files come with the launcher.
+- **AMD FSR 4x** as an experiment, on any card.
+- **All kinds in one place,** from 2x to 6x. Leila shows what your card can use, and why not if it can't.
 
 **Picture**
 
-- **Intel XeSS** as a new upscaler choice, next to DLSS and FSR.
-- **People, Traffic and Draw distance** as options of their own.
-- **New extras,** off unless you choose them or the Maximum preset (rain is always your choice): 16x anisotropic filtering for sharper roads and walls, steadier light, leaf-shaped tree shadows, cleaner glass reflections and real rain (game version 1.0.2.1 only).
-- **More levels to choose from** for light, shadows, mirrors, water, fog, hair and trees.
+- **A PS5 Pro preset.** It is Leila's own mix in the style of that console.
+- **More extras to pick from,** off unless you choose them: sharper textures at speed, clearer sparks and smoke with DLSS, and cleaner fast camera turns.
+- **No black bars in cutscenes** as a switch of its own (game version 1.0.2.1 only).
+- **More screen shapes and sizes** for wide screens.
 
-**Fixes**
+**Controllers and photos**
 
-- **Cleaner water,** with the fixes for specks, blue outlines and foam rings now on by default.
-- **No small squares in reflections** on NVIDIA and Intel cards, also on by default.
-- **One switch to try for flicker or crackling sound.** It turns off all of the newest speed-ups together.
+- **Sound from the controller.** Calls, police radio and small sounds can come out of a DualSense on a USB cable.
+- **Lights** on other controllers with coloured lights (Windows 11).
+- **Save photos** from Photo Mode to your Pictures folder, if you turn it on.
+
+**Good to know:** the presets Performance and Balanced are now called High FPS and More FPS.
 
 The full list is under [Features](#features).
 
 ## How to use
 
-1. Download Leila from [Releases](https://github.com/tshadofr/Leila/releases/latest). Only get it there, and check its SHA-256 (see [Check your download](#check-your-download)).
+1. Download **leila.exe** from [Releases](https://github.com/tshadofr/Leila/releases/latest). Only get it there, and check its SHA-256 (see [Check your download](#check-your-download)).
 2. Open it. In **Library**, choose **Add your build** and pick your game folder.
 3. Press **Launch**.
 
@@ -72,8 +74,8 @@ Leila marks the one it suggests for your PC, but the choice is yours. Quality is
 |---|---|---|
 | **More speed** | | |
 | Max FPS | The most speed, 8 GB of video memory or more | A lot of sharpness, some texture detail, half of the draw distance, more than half of the people and traffic |
-| Performance | More speed, 8 GB or more | Some sharpness and draw distance, half of the people and traffic |
-| Balanced | A little more speed, 8 GB or more | A little draw distance, a quarter of the people and traffic |
+| High FPS | More speed, 8 GB or more | Some sharpness and draw distance, half of the people and traffic |
+| More FPS | A little more speed, 8 GB or more | A little draw distance, a quarter of the people and traffic |
 | 6 GB Cards | Cards with about 6 GB | A lot of sharpness and texture detail, some grass, reflections and shadows, and frame generation |
 | 4 GB Cards | Cards with 4 GB or less, built-in graphics, or less than 12 GB of memory | A lot of sharpness and texture detail, draw distance, most of the grass, some reflections and shadows, and frame generation |
 | Older Processor | Older processors, or 4 cores or fewer, 8 GB or more | Some texture detail, draw distance, most of the grass, some reflections and shadows, and any frame rate above 30 |
@@ -81,6 +83,7 @@ Leila marks the one it suggests for your PC, but the choice is yours. Quality is
 | Quality | Most gaming PCs, 8 GB or more | Nothing. The detail of the Series S with full textures |
 | Quality Light | 8 GB or more, and 16 GB of memory | Some texture detail, grass, reflections and shadows |
 | Ultra (Series X) | Strong PCs, 10 GB or more, and 32 GB of memory | Speed and video memory |
+| PS5 Pro | Strong PCs, 8 GB or more. Leila's own mix in the style of that console, for the picture only | Speed and some texture detail |
 | **Better picture** | | |
 | Extra Sharp | PCs that run Quality with room to spare, 8 GB or more | Some speed |
 | Cinematic | Strong PCs, 12 GB or more, for slow and beautiful play | Speed, video memory, and any frame rate above 30 |
@@ -93,37 +96,51 @@ Leila marks the one it suggests for your PC, but the choice is yours. Quality is
 - **One portable exe.** No installer, nothing to set up.
 - **A suggestion for your PC,** worked out from its graphics card, memory and processor.
 - **Every option explained** in plain words, with the recommended choice marked.
-- **Quick settings on the Play page:** preset, upscaling, frame generation and more.
+- **One question at the first start,** and "How did it run?" after you play.
+- **Quick settings on the Play page:** preset, upscaling, frame generation, Resizable BAR and more.
+- **Search** with Ctrl+F for settings, fixes, help and keys.
+- **Twelve languages.** Leila follows Windows, or you pick one.
 - **Fixes page** with one switch per known problem, and a shortcut to it on the Play page.
 - **PC check:** Visual C++ runtime, drivers, memory, page file and free space, with one-click fixes where possible.
-- **Safe updates.** Each version keeps its own engine files. Your saves and settings come with you.
+- **Safe updates.** Each version keeps its own engine files. Your saves and settings come with you. Older Leila files on your Desktop, in Downloads or next to the new one go to the Recycle Bin by themselves.
 - **Save tools.** Automatic backups, import from other installs, and export as a ZIP or folder.
 - **Controls screen.** Change any key or button, swap the sticks or invert a stick direction.
 
 ### Picture
 
-- **Upscaling:** NVIDIA DLSS on RTX cards, AMD FSR on any card, Intel XeSS, or the game's own. Auto picks DLSS on RTX cards and FSR on others. The Intel files are downloaded only if you choose XeSS (about 80 MB).
-- **Frame generation:** AMD FSR at 2x on any card. NVIDIA DLSS on RTX 40 and 50, and on RTX 30 as an experiment. Controls still react at the normal speed.
+- **Upscaling:** NVIDIA DLSS on RTX cards, AMD FSR on any card, Intel XeSS, or the game's own. Auto picks DLSS on RTX cards and FSR on others. The Intel files come with the launcher.
+- **Frame generation,** from 2x to 6x. Controls still react at the normal speed.
+  - NVIDIA DLSS on RTX 40 and 50, and on RTX 30 as an experiment.
+  - AMD FSR at 2x on any card, and at 4x as an experiment.
+  - Intel XeSS at 2x on cards that support it, and more on Intel Arc.
+  - MVFG at 2x to 6x on any card. 5x and 6x are experiments.
+  - DittoSR at 2x, with files you add yourself.
+- **NVIDIA DLSS 5,** made for RTX 50 cards. It needs a file from NVIDIA that you add yourself, changes the look and costs a lot of speed.
 - **NVIDIA Ray Reconstruction,** and **AMD FSR Ray Regeneration** on Radeon RX 9000.
 - **World:** draw distance, people, traffic, grass, trees and small things far away.
 - **Light and shadows:** sun, lamps, ray-traced shadows, long shadows and shadows from smoke and fire.
 - **Reflections and water:** mirrors, glass, water detail and water reflections.
 - **Fog, particles, hair, skin and textures,** each with its own level.
-- **Resolution** up to 4K, very wide screens, fullscreen or window, HDR and brightness.
+- **Resolution** up to 4K, wide screens in 21:9, 32:9 and 32:10, fullscreen or window, HDR and brightness.
+- **No black bars in cutscenes,** if you want (game version 1.0.2.1 only).
+- **Save photos** from Photo Mode as PNG files in your Pictures folder, if you turn it on.
 - **Foveated rendering** for very wide screens. It softens the far sides to save work.
 - **Motion blur and sharpening** you can set.
 
 ### Speed and smoothness
 
 - **NVIDIA Reflex** and **AMD Anti-Lag 2** for less input delay on supported cards.
-- **Frame rate limit** from 20 to 120, or none.
+- **NVIDIA Reflex 2 (Frame Warp)** as an experiment. It needs a file from NVIDIA that you add yourself.
+- **Frame rate limit** from 20 to 300, or none.
+- **Resizable BAR** used by itself where your PC allows it, with a check at every start.
 - **Memory limits** for textures and video memory.
 
 ### Controllers
 
 - **Xbox controllers,** as on the console.
 - **DualSense, DualSense Edge and DualShock 4,** over USB and Bluetooth. Nothing else to install.
-- **DualSense extras:** adaptive triggers and the light bar.
+- **DualSense extras:** adaptive triggers, the light bar, and sound from its speaker over USB.
+- **Lights** on other controllers with coloured lights (Windows 11).
 - **Switch Pro, 8BitDo and other USB or Bluetooth pads.**
 - **The right button pictures** for the pad in your hands, or set by hand.
 - **Plug in while playing.** A pad connected after the start is picked up.
@@ -147,10 +164,10 @@ Leila marks the one it suggests for your PC, but the choice is yours. Quality is
 
 - **Settings menu** with more than a hundred options, two styles, and a background you can make see-through.
 - **Export and import your settings** as one file to share or keep.
-- **Mod menu** with a music player. It can be switched off in the launcher.
+- **Mod menu** with vehicles, weapons, teleport, world and player options, and a music player. It can be switched off in the launcher.
 - **FPS counter** with frame time, 1% low and 0.1% low, in any corner.
 - **Interface text size:** small, medium, large or extra large.
-- **Eleven languages** for Leila's own text in the game: English, German, Spanish, French, Italian, Polish, Brazilian Portuguese, Russian, Turkish, Simplified Chinese and Traditional Chinese.
+- **Twelve languages** for Leila's own text in the game: English, German, Spanish, French, Italian, Polish, Brazilian Portuguese, European Portuguese, Russian, Turkish, Simplified Chinese and Traditional Chinese.
 - **Mods folder.** Only use mods you trust, because they run as programs on your PC.
 - **Discord status,** which can be turned off.
 
@@ -170,8 +187,8 @@ Radeon RX 5000 and older cards will probably not start the game.
 |---|---|
 | `Engine` | The engine: its source and tools |
 | `Launcher` | The launcher: its screens and the program behind them |
-| `Shaders` | A shared file for the replacement shaders |
-| `Content` | In-game text in eleven languages |
+| `Shaders` | Shared files for the replacement shaders |
+| `Content` | In-game text in twelve languages |
 | `Docs` | An example controls file, pictures and licences |
 
 Players do not need any of this. Just download the launcher.
@@ -191,7 +208,7 @@ Downloaded or bundled, each under its own licence: NVIDIA DLSS (Streamline), AMD
 Each release's notes give the SHA-256 of its file. In PowerShell, in the folder you downloaded it to:
 
 ```powershell
-Get-FileHash .\Leila*.exe -Algorithm SHA256
+Get-FileHash .\leila.exe -Algorithm SHA256
 ```
 
 If the hash is not the one in the release notes, do not run the file. Leila is only released on its own releases page.
@@ -202,9 +219,12 @@ Only needed if you build Leila yourself.
 
 You need Windows, Git, [Rust](https://rustup.rs), [Node.js](https://nodejs.org) 20.19 or newer, and the Visual Studio Build Tools with "Desktop development with C++" and a Windows SDK.
 
+The launcher also packs three Intel files. Get the XeSS SDK 3.0.2 from [Intel](https://github.com/intel/xess/releases/tag/v3.0.2), unpack it, and put the path of its `bin` folder in the third line below.
+
 ```powershell
 git clone https://github.com/tshadofr/Leila
 cd Leila
+node Launcher\scripts\xess.mjs "C:\path\to\XeSS\bin"
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 

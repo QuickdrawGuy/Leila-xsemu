@@ -46,6 +46,8 @@ const SCOPED: &[&str] = &[
     "emit/sites/plan.rs",
     "emit/tuned.rs",
     "emit/uniform_joins.rs",
+    "emit/lower/rr_raw.rs",
+    "emit/raw_sites.rs",
 ];
 const AUX: &[&str] = &[
     "emit/bitcode/opt/licm/tests.rs",
@@ -54,6 +56,7 @@ const AUX: &[&str] = &[
     "emit/bitcode/opt/wide/tests.rs",
     "emit/buffer_tests.rs",
     "emit/host.rs",
+    "emit/lean/drawing.rs",
     "emit/partial_wave_tests.rs",
     "emit/rect.rs",
     "emit/validator.rs",
@@ -303,6 +306,9 @@ const UNHASHED_SWITCHES: &[(&str, &str)] = &[
     ("LEILA_D3D12_DEBUG", "host test runner"),
     ("LEILA_TEST_GBV", "host test runner"),
     ("LEILA_TEST_CATALOG", "ignored catalog test"),
+    ("LEILA_RR_RAW", "keyed per program by the water rules through rules_for"),
+    ("LEILA_CORPUS_DXBC_DIR", "test of the raw reflection programs"),
+    ("LEILA_RR_RAW_REQUIRE", "test of the raw reflection programs"),
     ("LEILA_HOST_FLOAT", "hashed through host_float_bits"),
     ("LEILA_HOST_BARYCENTRICS", "hashed through host_barycentrics"),
     ("LEILA_SOFTWARE_RT", "hashed through host_ray_queries"),

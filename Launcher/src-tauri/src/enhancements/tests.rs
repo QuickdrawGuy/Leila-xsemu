@@ -64,6 +64,7 @@ fn picture_toggles_write_one_menu_value_and_map_to_exact_play_flags() {
     for (f, specs, ini_key, flag) in [
         (RtQuality, &nv, "rt_quality", "LEILA_RT_QUALITY"),
         (RayReconstruction, &nv, "ray_reconstruction", "LEILA_RAY_RECONSTRUCTION"),
+        (RawReflections, &nv, "raw_reflections", "LEILA_RR_RAW"),
         (FrameWarp, &nv, "frame_warp", "LEILA_FRAME_WARP"),
         (RayRegen, &amd, "fsr_ray_regeneration", "LEILA_FSR_RAY_REGEN"),
         (Foveation, &amd, "foveation", "LEILA_FOVEATION"),
@@ -80,13 +81,9 @@ fn picture_toggles_write_one_menu_value_and_map_to_exact_play_flags() {
         assert_eq!(ini.matches(ini_key).count(), 1);
         assert!(ini.contains("reflex = boost"));
         assert!(selected(&ini, ini_key));
-        let mut expected = vec![(flag.into(), "1".into())];
-        if f == RtQuality {
-            expected.push(("LEILA_RAY_RECONSTRUCTION".into(), "1".into()));
-        }
-        assert_eq!(opt_in_flags(&cfg, &full().blocked(&cfg, specs)), expected);
+        assert!(kept_off(&cfg, &full().blocked(&cfg, specs)).is_empty());
         let blocked = Blocked::from([(f, "missing")]);
-        assert!(opt_in_flags(&cfg, &blocked).contains(&(flag.into(), "0".into())));
+        assert_eq!(kept_off(&cfg, &blocked), [(flag.to_string(), "0".to_string())]);
         settings(&cfg, specs).apply(&mut cfg, Change::Preset(Preset::Default)).unwrap();
         assert!(cfg.managed_picture.is_empty());
         assert!(switches(&cfg, specs).is_empty());
@@ -153,21 +150,60 @@ fn existing_ini_stays_live_and_ultra_quality_reuses_the_upscaler() {
     assert_eq!(full().blocked(&cfg, &nv)[&Foveation], "belowNative");
     settings(&cfg, &nv).apply(&mut cfg, Change::Toggle(UltraQuality, true)).unwrap();
     assert!(!full().blocked(&cfg, &nv).contains_key(&Foveation));
-    assert!(launch::switches(&cfg, &nv).contains(&("LEILA_UPSCALER_SCALE".into(), "0.77".into())));
+    assert!(crate::one_setting::whole(&cfg, &nv).contains(&("LEILA_UPSCALER_SCALE".into(), "0.77".into())));
     download::fake_streamline(&cfg.nvidia_dir());
     settings(&cfg, &nv).apply(&mut cfg, Change::Preset(Preset::Nvidia)).unwrap();
     let rr =
-        |cfg: &Config| launch::switches(cfg, &nv).into_iter().find(|(k, _)| k == "LEILA_RAY_RECONSTRUCTION").unwrap().1;
-    assert_eq!(rr(&cfg), "0");
+        |cfg: &Config| launch::switches(cfg, &nv).into_iter().find(|(k, _)| k == "LEILA_RAY_RECONSTRUCTION").map(|(_, v)| v);
+    assert_eq!(rr(&cfg).as_deref(), Some("0"));
     download::fake_ray_reconstruction(&cfg.nvidia_dir());
-    assert_eq!(rr(&cfg), "1");
+    assert_eq!(rr(&cfg), None);
+    assert!(look(&cfg).contains(&RayReconstruction));
     assert_eq!(cfg.options.dlss, "ultraquality");
-    let grid = |cfg: &Config| launch::environment(cfg, &nv).into_iter().filter(|(k, v)| k == "LEILA_ALPHA_RESOLVE_GRID" && v == "1").count();
-    let mut both = cfg.clone();
-    both.options.graphics.extras.insert("clean-glass".into());
-    assert_eq!((grid(&cfg), grid(&both)), (1, 1));
-    both.options.fixes.insert("LEILA_SAFE_PICTURE".into(), true);
-    assert_eq!(grid(&both), 1);
+    std::fs::remove_dir_all(&cfg.install_dir).unwrap();
+}
+
+#[test]
+fn a_choice_made_in_the_menu_shows_in_the_launcher_and_can_be_turned_off_there() {
+    let mut cfg = config("menu");
+    let nv = pc("NVIDIA", "RTX 5080");
+    engine_ini::write(&cfg.data_dir(), &[("picture", "ray_reconstruction", "on".into()), ("picture", "frame_warp", "native".into()), ("picture", "raw_reflections", "on".into())]).unwrap();
+    assert_eq!(settings(&cfg, &nv).enabled, Selection::from([RayReconstruction, RawReflections, FrameWarp]));
+    settings(&cfg, &nv).apply(&mut cfg, Change::Toggle(RayReconstruction, false)).unwrap();
+    settings(&cfg, &nv).apply(&mut cfg, Change::Toggle(FrameWarp, false)).unwrap();
+    let ini = engine_ini::read(&cfg.data_dir()).unwrap();
+    for key in ["ray_reconstruction", "frame_warp", "raw_reflections"] {
+        assert_eq!(engine_ini::value_in(&ini, key).as_deref(), Some("off"), "{key}");
+    }
+    let alone = Panel::new(&cfg, &nv, "[picture]\nraw_reflections = on\n", full());
+    assert!(alone.enabled.is_empty());
+    std::fs::remove_dir_all(&cfg.install_dir).unwrap();
+}
+
+#[test]
+fn full_detail_reflections_come_and_go_with_ray_reconstruction() {
+    let mut cfg = config("raw");
+    let nv = pc("NVIDIA", "RTX 5080");
+    assert_eq!(settings(&cfg, &pc("AMD", "Radeon RX 9070 XT")).blocked[&RawReflections], "rtx");
+    assert_eq!(Support::default().blocked(&cfg, &nv)[&RawReflections], "dlss");
+    settings(&cfg, &nv).apply(&mut cfg, Change::Preset(Preset::Nvidia)).unwrap();
+    assert!(!look(&cfg).contains(&RawReflections));
+    settings(&cfg, &nv).apply(&mut cfg, Change::Preset(Preset::Default)).unwrap();
+    settings(&cfg, &nv).apply(&mut cfg, Change::Toggle(RawReflections, true)).unwrap();
+    assert_eq!(look(&cfg), Selection::from([RayReconstruction, RawReflections]));
+    assert_eq!(settings(&cfg, &nv).current, None);
+    let raw = |cfg: &Config| {
+        let blocked = Support::default().blocked(cfg, &nv);
+        kept_off(cfg, &blocked).into_iter().find(|(k, _)| k == "LEILA_RR_RAW").map(|(_, v)| v)
+    };
+    assert!(!kept_off(&cfg, &full().blocked(&cfg, &nv)).iter().any(|(k, _)| k == "LEILA_RR_RAW"));
+    assert_eq!(raw(&cfg).as_deref(), Some("0"));
+    engine_ini::write(&cfg.data_dir(), &[("picture", "ray_reconstruction", "off".into())]).unwrap();
+    assert_eq!(raw(&cfg), None);
+    engine_ini::write(&cfg.data_dir(), &[("picture", "ray_reconstruction", "on".into())]).unwrap();
+    settings(&cfg, &nv).apply(&mut cfg, Change::Toggle(RayReconstruction, false)).unwrap();
+    assert!(look(&cfg).is_empty());
+    assert_eq!(raw(&cfg), None);
     std::fs::remove_dir_all(&cfg.install_dir).unwrap();
 }
 

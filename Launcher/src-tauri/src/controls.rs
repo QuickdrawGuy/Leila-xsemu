@@ -134,6 +134,24 @@ fn input(cfg: &Config, args: &[&str], capture: Option<u64>) -> Result<Value, Str
     Ok(result)
 }
 
+pub const AIM_SPEED: &str = "ads_sensitivity";
+
+pub fn aim_speed(cfg: &Config) -> Option<String> {
+    ini::aim_speed(&launch::controls_ini(cfg))
+}
+
+pub fn set_aim_speed(cfg: &Config, value: &str) -> Result<(), String> {
+    ini::set_aim_speed(&launch::controls_ini(cfg), value)
+}
+
+pub fn value(cfg: &Config, key: &str) -> Option<String> {
+    ini::value(&launch::controls_ini(cfg), key)
+}
+
+pub fn set_value(cfg: &Config, key: &str, value: Option<&str>) -> Result<(), String> {
+    ini::set_value(&launch::controls_ini(cfg), key, value)
+}
+
 fn fallback(cfg: &Config) -> Catalog {
     let controls_file = launch::controls_ini(cfg);
     Catalog {

@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub enum Feature {
     RtQuality,
     RayReconstruction,
+    RawReflections,
     FrameWarp,
     RayRegen,
     Foveation,
@@ -18,9 +19,10 @@ pub enum Feature {
 }
 use Feature::*;
 
-const PICTURE: [(Feature, &str, &str); 5] = [
+const PICTURE: [(Feature, &str, &str); 6] = [
     (RtQuality, "rt_quality", "LEILA_RT_QUALITY"),
     (RayReconstruction, "ray_reconstruction", "LEILA_RAY_RECONSTRUCTION"),
+    (RawReflections, "raw_reflections", "LEILA_RR_RAW"),
     (FrameWarp, "frame_warp", "LEILA_FRAME_WARP"),
     (RayRegen, "fsr_ray_regeneration", "LEILA_FSR_RAY_REGEN"),
     (Foveation, "foveation", "LEILA_FOVEATION"),
@@ -60,13 +62,6 @@ struct Support {
     dlss_ready: bool,
 }
 
-fn streamline(cfg: &Config, specs: &Specs) -> bool {
-    let rtx = specs.gpu.as_ref().and_then(system::rtx_series);
-    launch::wants_dlss(cfg, specs)
-        && cfg.options.frame_gen == "dlss"
-        && (rtx == Some(3) || (rtx >= Some(4) && cfg.options.frame_pacing != "leila"))
-}
-
 impl Support {
     fn detect(cfg: &Config, specs: &Specs, preparing: bool) -> Self {
         let gpu = specs.gpu.as_ref();
@@ -87,8 +82,8 @@ impl Support {
         let gpu = specs.gpu.as_ref();
         let rtx = gpu.and_then(system::rtx_series);
         let dlss = launch::wants_dlss(cfg, specs);
-        let streamline = streamline(cfg, specs);
-        for f in [RtQuality, RayReconstruction] {
+        let streamline = launch::nvidia_timing(cfg, specs);
+        for f in [RtQuality, RayReconstruction, RawReflections] {
             if rtx.is_none() {
                 b.insert(f, "rtx");
             } else if !dlss || !self.dlss_ready {
@@ -103,6 +98,8 @@ impl Support {
             b.insert(FrameWarp, "upscaler");
         } else if streamline {
             b.insert(FrameWarp, "streamline");
+        } else if launch::loads_xess_frames(cfg, specs) {
+            b.insert(FrameWarp, "xessFrames");
         }
 
         if !gpu.is_some_and(|g| {
@@ -116,7 +113,8 @@ impl Support {
         if o.upscaler == "off" {
             b.insert(UltraQuality, "upscaler");
         }
-        if !matches!(launch::resolution(&o.resolution), "3440x1440" | "5120x1440") {
+        let size = launch::resolution(&o.resolution).split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+        if !size.is_some_and(launch::wide_screen) {
             b.insert(Foveation, "wide");
         } else if !self.device.vrs {
             b.insert(Foveation, "vrs");
@@ -128,7 +126,7 @@ impl Support {
 }
 
 fn selected(ini: &str, key: &str) -> bool {
-    matches!(engine_ini::value_in(ini, key).as_deref(), Some("on" | "1" | "true" | "yes" | "path-traced-like"))
+    matches!(engine_ini::value_in(ini, key).as_deref(), Some("on" | "1" | "true" | "yes" | "path-traced-like" | "native"))
 }
 
 impl Panel {
@@ -140,6 +138,9 @@ impl Panel {
             if selected(ini, key) {
                 enabled.insert(f);
             }
+        }
+        if !enabled.contains(&RayReconstruction) && !enabled.contains(&RtQuality) {
+            enabled.remove(&RawReflections);
         }
         if o.dlss == "ultraquality" {
             enabled.insert(UltraQuality);
@@ -178,11 +179,12 @@ impl Panel {
                 } else {
                     next.remove(&f);
                 }
-                if f == RtQuality && on {
+                if matches!(f, RtQuality | RawReflections) && on {
                     next.insert(RayReconstruction);
                 }
                 if f == RayReconstruction && !on {
                     next.remove(&RtQuality);
+                    next.remove(&RawReflections);
                 }
             }
         }
@@ -220,7 +222,7 @@ impl Panel {
     }
 }
 
-const LOOK: [Feature; 4] = [RtQuality, RayReconstruction, RayRegen, Foveation];
+const LOOK: [Feature; 5] = [RtQuality, RayReconstruction, RawReflections, RayRegen, Foveation];
 
 pub fn look(cfg: &Config) -> BTreeSet<Feature> {
     let ini = engine_ini::read(&cfg.data_dir()).unwrap_or_default();
@@ -262,35 +264,19 @@ pub fn switches(cfg: &Config, specs: &Specs) -> Vec<(String, String)> {
     if cfg.managed_picture.is_empty() {
         return Vec::new();
     }
-    let blocked = Support::detect(cfg, specs, false).blocked(cfg, specs);
-    let mut flags = opt_in_flags(cfg, &blocked);
-    if flags.iter().any(|(k, v)| k == "LEILA_RAY_RECONSTRUCTION" && v == "1") {
-        flags.extend(CLEAN_LIGHT.iter().map(|k| (k.to_string(), "1".to_string())));
-    }
-    flags
+    kept_off(cfg, &Support::detect(cfg, specs, false).blocked(cfg, specs))
 }
 
-const CLEAN_LIGHT: [&str; 6] = [
-    "LEILA_RR_PASS_MATCH",
-    "LEILA_RR_GUIDE_DECODE",
-    "LEILA_RR_GLASS_MASK",
-    "LEILA_DLSS_SANITIZE",
-    "LEILA_RR_REACTIVE_FALLBACK",
-    "LEILA_ALPHA_RESOLVE_GRID",
-];
-
-fn opt_in_flags(cfg: &Config, blocked: &Blocked) -> Vec<(String, String)> {
-    let mut flags = Vec::new();
-    if !cfg.managed_picture.is_empty() {
-        let ini = engine_ini::read(&cfg.data_dir()).unwrap_or_default();
-        flags.extend(
-            PICTURE
-                .into_iter()
-                .filter(|(f, key, _)| cfg.managed_picture.contains(f) && selected(&ini, key))
-                .map(|(f, _, flag)| (flag.into(), if blocked.contains_key(&f) { "0" } else { "1" }.into())),
-        );
-    }
-    flags
+fn kept_off(cfg: &Config, blocked: &Blocked) -> Vec<(String, String)> {
+    let ini = engine_ini::read(&cfg.data_dir()).unwrap_or_default();
+    let cleaned = selected(&ini, "ray_reconstruction");
+    let native = engine_ini::value_in(&ini, "frame_warp").as_deref() == Some("native");
+    PICTURE
+        .into_iter()
+        .filter(|(f, key, _)| cfg.managed_picture.contains(f) && selected(&ini, key) && blocked.contains_key(f))
+        .filter(|(f, ..)| (*f != RawReflections || cleaned) && !(*f == FrameWarp && native))
+        .map(|(_, _, flag)| (flag.into(), "0".into()))
+        .collect()
 }
 
 #[cfg(test)]

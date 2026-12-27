@@ -11,6 +11,16 @@ export const FIX_GROUPS: { id: string; name: string; hint: string; fixes: Record
         text: "Turns off Leila's newest speed-ups all together. They are not meant to change what you see or hear, so try this if something flickers, looks wrong for a moment, or the sound crackles.",
         cost: "The game can run slower. Turn it off again if it did not help.",
       },
+      LEILA_MESH_LEAN: {
+        title: "Shapes flicker or go missing",
+        text: "Turns off the lighter way of drawing the world. Try this if parts of buildings, cars or plants flicker or are missing.",
+        cost: "The game can run slower. Turn it off again if it did not help.",
+      },
+      LEILA_WINDOW_FENCE: {
+        title: "Lights in distant windows flicker",
+        text: "Makes your card wait a moment before it draws the lights in distant windows. Worth a try only if you see them flicker.",
+        cost: "May cost a little speed.",
+      },
       LEILA_DOF: {
         title: "Blurry flickering",
         text: "Turns off depth of field, the blur of things that are out of focus. May help if the whole picture goes blurry for a moment while you play.",
@@ -70,7 +80,7 @@ export const FIX_GROUPS: { id: string; name: string; hint: string; fixes: Record
       LEILA_SAFE_PICTURE: {
         title: "Grainy water or strange lighting",
         text: "May help if water, reflections or lighting look grainy or wrong. It turns off Leila's own speed-ups for the picture, and the newest speed-ups too.",
-        cost: "Lower FPS, and the first start after turning it on takes much longer.",
+        cost: "Lower FPS, and the first start after turning it on takes much longer. Some picture options, like 16x texture filtering, stay off while this is on. Your choices are kept.",
       },
     },
   },
@@ -113,10 +123,10 @@ export const FIX_GROUPS: { id: string; name: string; hint: string; fixes: Record
         title: "Low video memory",
         text: "Saves video memory on cards with 4 to 6 GB.",
       },
-      LEILA_CVV: {
-        title: "NVIDIA cards with Resizable BAR",
-        text: "Sends small pieces of data straight to the graphics card, which may help speed. It does nothing when Resizable BAR is off.",
-        cost: "Uses a little video memory.",
+      LEILA_CARD_WINDOW: {
+        title: "Stutter or flicker from direct card memory",
+        text: "The same as Off in the row Resizable BAR / direct card memory under Performance. The processor stops writing straight into the graphics card's memory.",
+        cost: "The game can run slower. Turn it off again if it did not help.",
       },
     },
   },

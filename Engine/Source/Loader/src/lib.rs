@@ -4,6 +4,8 @@ mod console_insn;
 mod crash;
 #[path = "Patching/detour.rs"]
 mod detour;
+#[path = "Gameplay/gone_objects.rs"]
+mod gone_objects;
 #[path = "Patching/hooks.rs"]
 mod hooks;
 #[path = "Image/prepare.rs"]
@@ -33,11 +35,14 @@ mod tls;
 #[cfg(feature = "diagnostics")]
 #[path = "Diagnostics/tls_watch.rs"]
 mod tls_watch;
+#[path = "Gameplay/title_waits.rs"]
+mod title_waits;
 #[path = "Gameplay/vehicle_notch.rs"]
 pub mod vehicle_notch;
 #[path = "Image/windows.rs"]
 mod windows;
 
+pub use console_insn::zero_loops_fault;
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
@@ -51,6 +56,8 @@ pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use stacks::{dump_stacks, dump_stacks_on_schedule, profile_on_schedule};
 pub use threads::disable_thread_calls;
 pub use thunks::UnimplementedPolicy;
+pub use gone_objects::answer_gone_objects;
+pub use title_waits::wait_at_title_breaks;
 pub use tls::title_tls_index;
 #[cfg(feature = "diagnostics")]
 pub use tls_watch::{TlsWatchCounts, tls_watch_counts};

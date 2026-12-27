@@ -9,7 +9,7 @@ pub const MFG_UNLOCKER_VERSION: &str = "v1.7.2";
 pub const MFG_UNLOCKER_DLL: &str = "MFGUnlocker.dll";
 pub const XESS_TAG: &str = "v3.0.2";
 pub const XESS_DLL: &str = "libxess.dll";
-const XESS_DLL_SIZE: u64 = 77_795_704;
+pub const XESS_FRAME_FILES: [&str; 2] = ["libxess_fg.dll", "libxell.dll"];
 const XESS_ZIP_SHA256: &str = "88b8a373f30e33f3558a77a93e634f11b8132fc3047ea1a8edeead32b8471990";
 const MFG_UNLOCKER_ZIP_SHA256: &str = "e002d624e3e7ba5cedab7211043c096fe8f555c30ff43500235a0686c7893f22";
 const MFG_UNLOCKER_DLL_SHA256: &str = "a9b1c01727fa72763bef8f604e44ec165ce1c98272de00719572b766a11cf28f";
@@ -399,7 +399,11 @@ pub fn mfg_unlocker(dir: &Path, report: &mut dyn FnMut(u64, u64) -> bool) -> Res
 }
 
 pub fn xess_ready(dir: &Path) -> bool {
-    std::fs::metadata(dir.join(XESS_DLL)).is_ok_and(|m| m.len() == XESS_DLL_SIZE)
+    crate::xess::whole(dir, XESS_DLL)
+}
+
+pub fn xess_frames_ready(dir: &Path) -> bool {
+    XESS_FRAME_FILES.iter().all(|name| crate::xess::whole(dir, name))
 }
 
 fn xess_wanted(name: &str) -> Option<&'static str> {
@@ -407,11 +411,19 @@ fn xess_wanted(name: &str) -> Option<&'static str> {
     if lower == "bin/libxess.dll" || lower.ends_with("/bin/libxess.dll") {
         return Some(XESS_DLL);
     }
+    for file in XESS_FRAME_FILES {
+        if lower == format!("bin/{file}") || lower.ends_with(&format!("/bin/{file}")) {
+            return Some(file);
+        }
+    }
+    if lower.rsplit('/').next() == Some("third-party-programs.txt") && lower.matches('/').count() <= 1 {
+        return Some("xess.third-party-programs.txt");
+    }
     (lower.rsplit('/').next() == Some("license.txt") && lower.matches('/').count() <= 1).then_some("xess.license.txt")
 }
 
-pub fn xess(dir: &Path, report: &mut dyn FnMut(u64, u64) -> bool) -> Result<(), String> {
-    if xess_ready(dir) {
+pub fn xess(dir: &Path, frames: bool, report: &mut dyn FnMut(u64, u64) -> bool) -> Result<(), String> {
+    if xess_ready(dir) && (!frames || xess_frames_ready(dir)) {
         return Ok(());
     }
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -436,7 +448,13 @@ pub fn xess(dir: &Path, report: &mut dyn FnMut(u64, u64) -> bool) -> Result<(), 
             let _ = std::fs::remove_file(&to);
             std::fs::rename(&part, &to).map_err(|e| e.to_string())?;
         }
-        if xess_ready(dir) { Ok(()) } else { Err(format!("{XESS_DLL} is not in the release")) }
+        if !xess_ready(dir) {
+            return Err(format!("{XESS_DLL} is not in the release"));
+        }
+        if frames && !xess_frames_ready(dir) {
+            return Err("the frame generation files are not in the release".into());
+        }
+        Ok(())
     })();
     let _ = std::fs::remove_file(&zip_path);
     checked
@@ -445,7 +463,15 @@ pub fn xess(dir: &Path, report: &mut dyn FnMut(u64, u64) -> bool) -> Result<(), 
 #[cfg(test)]
 pub fn fake_xess(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
-    std::fs::File::create(dir.join(XESS_DLL)).unwrap().set_len(XESS_DLL_SIZE).unwrap();
+    std::fs::File::create(dir.join(XESS_DLL)).unwrap().set_len(crate::xess::size(XESS_DLL).unwrap()).unwrap();
+}
+
+#[cfg(test)]
+pub fn fake_xess_frames(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    for name in XESS_FRAME_FILES {
+        std::fs::File::create(dir.join(name)).unwrap().set_len(crate::xess::size(name).unwrap()).unwrap();
+    }
 }
 
 pub fn file(url: &str, to: &Path, report: &mut dyn FnMut(u64, u64) -> bool) -> Result<(), String> {
@@ -502,8 +528,33 @@ mod tests {
         assert_eq!(xess_wanted("XeSS_SDK_3.0.2/bin/libxess.dll"), Some(XESS_DLL));
         assert_eq!(xess_wanted("bin\\libxess.dll"), Some(XESS_DLL));
         assert_eq!(xess_wanted("LICENSE.txt"), Some("xess.license.txt"));
+        assert_eq!(xess_wanted("XeSS_SDK_3.0.2/bin/libxess_fg.dll"), Some("libxess_fg.dll"));
+        assert_eq!(xess_wanted("bin\\libxell.dll"), Some("libxell.dll"));
+        assert_eq!(xess_wanted("XeSS_SDK_3.0.2/third-party-programs.txt"), Some("xess.third-party-programs.txt"));
+        assert_eq!(xess_wanted("lib/libxess_fg.dll"), None);
         assert_eq!(xess_wanted("bin/libxess_dx11.dll"), None);
         assert_eq!(xess_wanted("samples/third/LICENSE.txt"), None);
+    }
+
+    #[test]
+    fn xess_frames_need_both_files_whole() {
+        let dir = std::env::temp_dir().join(format!("leila-xess-frames-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        fake_xess(&dir);
+        assert!(xess_ready(&dir) && !xess_frames_ready(&dir));
+        fake_xess_frames(&dir);
+        assert!(xess_frames_ready(&dir));
+        assert!(xess(&dir, true, &mut |_, _| false).is_ok());
+        let right = crate::xess::size("libxell.dll").unwrap();
+        for size in [0, right - 1, right + 1] {
+            std::fs::File::create(dir.join("libxell.dll")).unwrap().set_len(size).unwrap();
+            assert!(!xess_frames_ready(&dir), "{size}");
+        }
+        std::fs::File::create(dir.join("libxell.dll")).unwrap().set_len(right).unwrap();
+        assert!(xess_frames_ready(&dir));
+        std::fs::remove_file(dir.join("libxess_fg.dll")).unwrap();
+        assert!(!xess_frames_ready(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

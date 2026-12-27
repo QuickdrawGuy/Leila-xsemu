@@ -1,5 +1,5 @@
 use crate::config::{Config, GAME_EXE};
-use crate::launch::{emit_progress, streamline_dir};
+use crate::launch::{emit_progress, streamline_dir, wants_xess_frames};
 use crate::{download, engine, shell, system};
 use serde::Serialize;
 use std::os::windows::ffi::OsStrExt;
@@ -37,6 +37,15 @@ fn vc_runtime() -> Option<String> {
         }
     }
     None
+}
+
+fn newer_than_14_40(version: &str) -> bool {
+    let mut parts = version.trim_start_matches(['v', 'V']).split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= (14, 40)
+}
+
+pub fn runs_xess_frames() -> bool {
+    cfg!(test) || vc_runtime().is_some_and(|v| newer_than_14_40(&v))
 }
 
 const PAGE_FILE_MB: u64 = 24 * 1024;
@@ -199,12 +208,17 @@ pub fn checks() -> Vec<Check> {
     }
 
     let vc = vc_runtime();
+    let old = wants_xess_frames(&cfg, &specs) && vc.as_deref().is_some_and(|v| !newer_than_14_40(v));
     out.push(check(
         "vcredist",
         "Microsoft Visual C++ Runtime",
-        vc.is_some(),
-        true,
-        vc.unwrap_or_else(|| "Not installed".into()),
+        vc.is_some() && !old,
+        !old,
+        if old {
+            "XeSS frame generation needs a newer version. FSR is used until you install it.".into()
+        } else {
+            vc.unwrap_or_else(|| "Not installed".into())
+        },
         Some("vcredist"),
     ));
 

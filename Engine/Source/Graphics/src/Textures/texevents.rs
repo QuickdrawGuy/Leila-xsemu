@@ -306,6 +306,7 @@ pub(crate) struct Hosted {
     desc: D3D12_RESOURCE_DESC,
     title: [u32; 14],
     made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    heap: std::sync::atomic::AtomicUsize,
     kind: usize,
     ready: AtomicBool,
     sent: AtomicU64,
@@ -536,6 +537,7 @@ impl Hosted {
             desc,
             title: shape.desc,
             made: OnceLock::new(),
+            heap: Default::default(),
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -655,6 +657,7 @@ impl Hosted {
                  footprints were worked out from (said once; counted)"
             );
         }
+        self.heap.store(crate::texheap::heap_of(&texture), Relaxed);
         ALIVE[0].fetch_add(1, Relaxed);
         ALIVE[1].fetch_add(bytes, Relaxed);
         let sized = &ALIVE_BY[size_class(bytes)];
@@ -663,6 +666,33 @@ impl Hosted {
         MADE[self.kind].fetch_add(1, Relaxed);
         MADE_BY[by as usize].fetch_add(1, Relaxed);
         Some((texture, bytes))
+    }
+
+    pub(crate) fn twin_elsewhere(&self) -> Option<Arc<Hosted>> {
+        let twin = Hosted {
+            desc: self.desc,
+            title: self.title,
+            made: OnceLock::new(),
+            heap: Default::default(),
+            kind: self.kind,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            early: Early::new(),
+            early_state: Default::default(),
+            rest: self.rest,
+            #[cfg(feature = "diagnostics")]
+            present: std::sync::atomic::AtomicU32::new(self.present.load(Relaxed)),
+        };
+        let made = crate::texheap::with_no_new_heap(|| twin.make_texture(Maker::Drain))?;
+        let _ = twin.made.set(Some(made));
+        Some(Arc::new(twin))
+    }
+
+    pub(crate) fn heap(&self) -> usize {
+        self.heap.load(Relaxed)
     }
 
     pub(crate) fn made(&self) -> Option<&ID3D12Resource> {
@@ -698,7 +728,7 @@ impl Hosted {
         self.ready.store(true, Relaxed);
     }
 
-    fn copied_before_any_reader(&self) -> bool {
+    pub(crate) fn copied_before_any_reader(&self) -> bool {
         let sent = self.sent.load(Relaxed);
         sent != 0 && crate::host::finished() + 1 >= sent
     }
@@ -909,6 +939,7 @@ mod registry_meeting_tests {
                 desc: unsafe { std::mem::zeroed() },
                 title: [0; 14],
                 made: OnceLock::new(),
+                heap: Default::default(),
                 kind: NEW,
                 ready: AtomicBool::new(false),
                 sent: AtomicU64::new(0),
@@ -2703,6 +2734,9 @@ pub(crate) struct ObjectUpload {
     pub(crate) host: Arc<crate::resource::HostTexture>,
     pub(crate) buffer: ID3D12Resource,
     pub(crate) copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    pub(crate) at: u64,
+    pub(crate) len: u64,
+    pub(crate) lease: Option<crate::carduploads::Lease>,
 }
 unsafe impl Send for ObjectUpload {}
 
@@ -3163,7 +3197,11 @@ fn feed_made(
             hash = Some(hash_runs(tiled, &runs));
         }
         for (resource, kind, host, layout, f, _) in jobs {
-            let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
+            let (cut, lease) = match crate::carduploads::cut(f.total) {
+                Some(p) => (Some((p.buffer, p.offset, p.data)), Some(p.lease)),
+                None => (upload_then(f.total, |_| true, |_, cut| cut), None),
+            };
+            let Some((buffer, offset, data)) = cut else {
                 add(if host.fed() { EVENT_LOST } else { counts.left + kind }, 1);
                 continue;
             };
@@ -3189,7 +3227,7 @@ fn feed_made(
             if video {
                 crate::traffic::add(crate::traffic::VIDEO_UP, f.total);
             }
-            with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies }));
+            with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies, at: offset, len: f.total, lease }));
             fed.push((resource, host));
         }
     };

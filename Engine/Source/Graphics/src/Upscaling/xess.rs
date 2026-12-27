@@ -124,25 +124,29 @@ static SKIPPED: AtomicU64 = AtomicU64::new(0);
 const LIBRARY: &str = "libxess.dll";
 
 fn library_path() -> Result<String, String> {
+    file_in_folder(LIBRARY)
+}
+
+pub(crate) fn file_in_folder(name: &str) -> Result<String, String> {
     if let Some(folder) = std::env::var("LEILA_XESS_PATH").ok().filter(|p| !p.trim().is_empty()) {
-        let file = Path::new(folder.trim()).join(LIBRARY);
+        let file = Path::new(folder.trim()).join(name);
         return if file.is_file() {
             Ok(file.display().to_string())
         } else {
-            Err(format!("no {LIBRARY} in LEILA_XESS_PATH ({})", file.display()))
+            Err(format!("no {name} in LEILA_XESS_PATH ({})", file.display()))
         };
     }
     let program = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
     [program.as_ref().map(|p| p.join("xess")), program]
         .into_iter()
         .flatten()
-        .map(|folder| folder.join(LIBRARY))
+        .map(|folder| folder.join(name))
         .find(|file| file.is_file())
         .map(|file| file.display().to_string())
-        .ok_or_else(|| format!("no {LIBRARY} in xess\\ beside leila.exe or beside leila.exe, and LEILA_XESS_PATH unset"))
+        .ok_or_else(|| format!("no {name} in xess\\ beside leila.exe or beside leila.exe, and LEILA_XESS_PATH unset"))
 }
 
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
@@ -154,11 +158,11 @@ fn export(module: isize, name: &std::ffi::CStr) -> Result<usize, String> {
     }
 }
 
-fn verify_wanted() -> bool {
+pub(crate) fn verify_wanted() -> bool {
     !std::env::var("LEILA_XESS_VERIFY").is_ok_and(|v| v.trim() == "0")
 }
 
-fn verify_signature(path: &Path) -> Result<(), String> {
+pub(crate) fn verify_signature(path: &Path) -> Result<(), String> {
     use windows_sys::Win32::Security::WinTrust::*;
     let file = wide(&path.display().to_string());
     let mut info = WINTRUST_FILE_INFO {

@@ -111,22 +111,14 @@ fn detect_arch_dxgi() -> Arch {
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, CreateDXGIFactory2, DXGI_ADAPTER_FLAG_REMOTE,
         DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
-        DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
+        IDXGIFactory1, IDXGIFactory6,
     };
 
     let skip_flags = (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32;
     let mut fallback: Option<Arch> = None;
 
     if let Ok(factory6) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
-        for index in 0..32 {
-            let Ok(adapter) = (unsafe {
-                factory6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
-                    index,
-                    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-                )
-            }) else {
-                break;
-            };
+        for adapter in crate::cardpick::cards(&factory6) {
             let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
                 continue;
             };

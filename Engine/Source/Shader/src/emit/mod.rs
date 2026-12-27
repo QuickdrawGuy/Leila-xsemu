@@ -6,6 +6,7 @@ mod buffer_tests;
 mod partial_wave_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, enable_auto_lane_pairs, rules_for};
+pub use by_hash::{RR_RAW, RrRaw, rr_raw};
 pub mod sites;
 mod container;
 mod counted;
@@ -15,6 +16,7 @@ mod uniform_joins;
 mod tuned;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
+pub mod lean;
 mod lower;
 pub use lower::promote;
 use lower::branch_gradients;
@@ -216,6 +218,14 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
         }
     }
     first
+}
+
+pub fn with_raw_reflections<R>(raw: RrRaw, f: impl FnOnce() -> R) -> R {
+    by_hash::with_rr_raw(raw, f)
+}
+
+pub fn translate_rr_raw(container: &[u8], raw: RrRaw) -> Result<HostShader, ShaderError> {
+    with_raw_reflections(raw, || translate(container))
 }
 
 fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {

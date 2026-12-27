@@ -113,13 +113,72 @@ fn sdl(out: &Path, work: &Path) -> Result<()> {
     Ok(())
 }
 
+fn xess(root: &Path, downloads: &Path) -> Result<()> {
+    // Match v2.4.0's Get-Xess in build.ps1, including Intel's SDK archive
+    // checksum and every original file size/checksum from xess.json.
+    let manifest: Vec<serde_json::Value> = serde_json::from_slice(&fs::read(
+        root.join("Launcher/src-tauri/xess.json"),
+    )?)?;
+    let out = root.join("Launcher/src-tauri/resources/xess");
+    if manifest.len() != 3 {
+        return Err("Leila's XeSS file manifest changed; verify its packaging first".into());
+    }
+    let mut expected = Vec::new();
+    for file in &manifest {
+        let name = file["name"].as_str().ok_or("XeSS file name missing")?;
+        if !matches!(name, "libxess.dll" | "libxess_fg.dll" | "libxell.dll") {
+            return Err("Unexpected file in Leila's XeSS manifest".into());
+        }
+        let size = file["size"].as_u64().ok_or("XeSS file size missing")?;
+        let sha = file["sha256"].as_str().ok_or("XeSS file checksum missing")?;
+        expected.push((name, size, sha));
+    }
+    if expected.iter().all(|(name, size, sha)| {
+        fs::read(out.join(name))
+            .ok()
+            .is_some_and(|bytes| bytes.len() as u64 == *size && digest(&bytes) == *sha)
+    }) {
+        return Ok(());
+    }
+    const SDK_SHA: &str = "88b8a373f30e33f3558a77a93e634f11b8132fc3047ea1a8edeead32b8471990";
+    let sdk = downloads.join("XeSS_SDK_3.0.2.zip");
+    let bytes = match fs::read(&sdk) {
+        Ok(bytes) if digest(&bytes) == SDK_SHA => bytes,
+        _ => {
+            println!("cargo:warning=Fetching Leila's original Intel XeSS SDK 3.0.2");
+            let bytes = ureq::get("https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip")
+                .call()?.body_mut().with_config().limit(128 * 1024 * 1024).read_to_vec()?;
+            if digest(&bytes) != SDK_SHA {
+                return Err("XeSS SDK does not match Leila's pinned SHA-256".into());
+            }
+            fs::write(sdk, &bytes)?;
+            bytes
+        }
+    };
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
+    fs::create_dir_all(&out)?;
+    for (name, size, sha) in expected {
+        let mut file = archive.by_name(&format!("bin/{name}"))?;
+        if file.size() != size {
+            return Err(format!("XeSS SDK file {name} has the wrong size").into());
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes)?;
+        if bytes.len() as u64 != size || digest(&bytes) != sha {
+            return Err(format!("XeSS SDK file {name} does not match Leila's checksum").into());
+        }
+        fs::write(out.join(name), bytes)?;
+    }
+    Ok(())
+}
+
 fn release_shaders(out: &Path, downloads: &Path) -> Result<()> {
     use crate::release_assets::{RELEASE_BYTES, RELEASE_SHA256, RELEASE_URL};
-    let archive = downloads.join("Leila.V2.3.exe");
+    let archive = downloads.join("Leila.V2.4.exe");
     let bytes = match fs::read(&archive) {
         Ok(bytes) if bytes.len() == RELEASE_BYTES && digest(&bytes) == RELEASE_SHA256 => bytes,
         _ => {
-            println!("cargo:warning=Fetching the pinned official Leila v2.3.0 shader assets");
+            println!("cargo:warning=Fetching the pinned official Leila v2.4.0 shader assets");
             let bytes = ureq::get(RELEASE_URL)
                 .call()?
                 .body_mut()
@@ -127,7 +186,7 @@ fn release_shaders(out: &Path, downloads: &Path) -> Result<()> {
                 .limit((RELEASE_BYTES + 1) as u64)
                 .read_to_vec()?;
             if bytes.len() != RELEASE_BYTES || digest(&bytes) != RELEASE_SHA256 {
-                return Err("Official Leila v2.3.0 does not match its pinned SHA-256; refusing to bundle shader assets".into());
+                return Err("Official Leila v2.4.0 does not match its pinned SHA-256; refusing to bundle shader assets".into());
             }
             fs::write(&archive, &bytes)?;
             bytes
@@ -149,7 +208,7 @@ fn release_shaders(out: &Path, downloads: &Path) -> Result<()> {
         fs::write(path, data)?;
     }
     println!(
-        "cargo:warning=Bundled {} original v2.3.0 shader assets ({} DXIL programs)",
+        "cargo:warning=Bundled {} original v2.4.0 shader assets ({} DXIL programs)",
         files.len(),
         crate::release_assets::DXIL_FILES
     );
@@ -174,11 +233,12 @@ pub fn run(root: &Path) -> Result<()> {
         "LICENSE",
         "apps/victory/frontend",
         "apps/victory/release_assets.rs",
+        "Launcher/src-tauri/xess.json",
     ] {
         println!("cargo:rerun-if-changed={}", root.join(input).display());
     }
     println!("cargo:rerun-if-env-changed=DXC");
-    println!("cargo:warning=Preparing Leila v2.3.0's original engine and launcher");
+    println!("cargo:warning=Preparing Leila v2.4.0's original engine and launcher");
     let engine = root.join("Engine");
     let target_dir = engine.join("target");
     // Match upstream build.ps1: separate workspace/lockfile/release profile,
@@ -235,6 +295,7 @@ pub fn run(root: &Path) -> Result<()> {
     release_shaders(&out, &downloads)?;
     sdl(&out, &downloads)?;
     fidelityfx(&out)?;
+    xess(root, &downloads)?;
     let engine_hash = digest(&fs::read(out.join("leila.exe"))?);
     fs::write(
         out.join("engine.txt"),

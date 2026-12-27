@@ -526,6 +526,10 @@ impl FileId {
             time: meta.last_write_time(),
         })
     }
+
+    pub(super) fn leaf(&self) -> &str {
+        self.path.rsplit(['\\', '/']).next().unwrap_or_default()
+    }
 }
 
 fn fnv(bytes: &[u8]) -> u64 {

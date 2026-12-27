@@ -2904,6 +2904,16 @@ impl Module {
         }
     }
 
+    pub(crate) fn defined_anywhere(&self, i: u32) -> bool {
+        let inst = &self.insts[i as usize];
+        match (&inst.op, self.int_bits(inst.ty)) {
+            (Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, ..), Some(_)) => false,
+            (Op::Bin(Bin::Shl | Bin::LShr | Bin::AShr, _, by), Some(bits)) => self.shift_below(*by, bits),
+            (Op::Load(_), _) => false,
+            _ => true,
+        }
+    }
+
     fn handle_sig(
         &self,
         v: V,
@@ -4512,7 +4522,7 @@ impl Module {
         }
     }
 
-    fn drop_dead_insts(&mut self, effects: &[Effect]) -> Vec<bool> {
+    pub(super) fn drop_dead_insts(&mut self, effects: &[Effect]) -> Vec<bool> {
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
@@ -4920,6 +4930,80 @@ impl Module {
                 *v = renumber(*v);
             }
         }
+    }
+
+    pub(crate) fn value_columns(&self, codes: &[i64], n: usize) -> Option<Vec<u8>> {
+        let mut out = vec![0u8; n];
+        for &i in self.blocks.iter().flat_map(|b| &b.body) {
+            let Op::Call(_, args) = &self.insts[i as usize].op else { continue };
+            if !args.first().and_then(|&a| self.int_value(a)).is_some_and(|c| codes.contains(&c)) || args.len() < 4 {
+                continue;
+            }
+            let (id, col) = (self.int_value(args[1])?, self.int_value(args[3])?);
+            *out.get_mut(usize::try_from(id).ok()?)? |= 1u8.checked_shl(u32::try_from(col).ok()?)?;
+        }
+        Some(out)
+    }
+
+    pub(crate) fn renumber_values(&mut self, codes: &[i64], map: &[super::super::lean::Kept]) {
+        for b in 0..self.blocks.len() {
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut kept = Vec::with_capacity(body.len());
+            for i in body {
+                if let Op::Call(_, args) = &self.insts[i as usize].op
+                    && args.len() >= 4
+                    && self.int_value(args[0]).is_some_and(|c| codes.contains(&c))
+                    && let (Some(id), Some(col)) = (self.int_value(args[1]), self.int_value(args[3]))
+                {
+                    let place = map.get(id as usize).copied().flatten();
+                    let Some((id, from, _)) = place.filter(|&(_, from, to)| (i64::from(from)..i64::from(to)).contains(&col))
+                    else {
+                        continue;
+                    };
+                    let (id, col) = (self.i32(id), self.i8(col as u8 - from));
+                    if let Op::Call(_, args) = &mut self.insts[i as usize].op {
+                        (args[1], args[3]) = (id, col);
+                    }
+                }
+                kept.push(i);
+            }
+            self.blocks[b].body = kept;
+        }
+    }
+
+    pub(crate) fn drop_dead(&mut self) {
+        let effects = self.effects();
+        self.drop_dead_insts(&effects);
+        self.drop_unused_functions();
+        self.drop_unused_tables();
+    }
+
+    pub(crate) fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    pub(crate) fn take_block(&mut self, b: usize) -> Vec<u32> {
+        std::mem::take(&mut self.blocks[b].body)
+    }
+
+    pub(crate) fn keep(&mut self, b: usize, inst: u32) {
+        self.blocks[b].body.push(inst);
+    }
+
+    pub(crate) fn call_of(&self, inst: V, code: i64) -> Option<&[V]> {
+        let V::Inst(i) = inst else { return None };
+        match &self.insts[i as usize].op {
+            Op::Call(_, args) if args.first().and_then(|&a| self.int_value(a)) == Some(code) => Some(args),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn read_instead(&mut self, swaps: &[(u32, V)]) {
+        let mut repl = vec![None; self.insts.len()];
+        for &(i, v) in swaps {
+            repl[i as usize] = Some(v);
+        }
+        self.rewrite_values(&repl);
     }
 
     pub(crate) fn drop_unused_functions(&mut self) {

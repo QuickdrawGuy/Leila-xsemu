@@ -1,4 +1,4 @@
 export function versionName(version?: string) {
-  const short = version ? version.split(".").slice(0, 2).join(".") : "2.3";
+  const short = version ? version.split(".").slice(0, 2).join(".") : "2.4";
   return `Leila v${short}`;
 }

@@ -96,6 +96,17 @@ fn validate_zip_sizes(entries: &[(&str, usize)]) -> Result<()> {
 }
 
 fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
+    write_zip_as(dest, entries, false)
+}
+
+fn deflated(data: &[u8]) -> Option<Vec<u8>> {
+    let mut room = vec![0u8; zlib_rs::compress_bound(data.len())];
+    let (packed, rc) = zlib_rs::compress_slice(&mut room, data, zlib_rs::DeflateConfig::new(6));
+    (rc == zlib_rs::ReturnCode::Ok && packed.len() > 6 && packed.len() - 6 < data.len())
+        .then(|| packed[2..packed.len() - 4].to_vec())
+}
+
+fn write_zip_as(dest: &Path, entries: &[(String, Vec<u8>)], pack: bool) -> Result<()> {
     let sizes: Vec<(&str, usize)> = entries.iter().map(|(n, d)| (n.as_str(), d.len())).collect();
     validate_zip_sizes(&sizes)?;
     let mut f = OpenOptions::new()
@@ -110,17 +121,21 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
         let name_bytes = name.as_bytes();
         let crc = crc32(data);
         let size = u32::try_from(data.len()).expect("entry size validated before writing");
+        let packed = if pack { deflated(data) } else { None };
+        let method: u16 = if packed.is_some() { 8 } else { 0 };
+        let data = packed.as_deref().unwrap_or(data);
+        let stored = u32::try_from(data.len()).expect("no larger than the entry");
 
         let mut local = Vec::with_capacity(30 + name_bytes.len());
         local.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
         local.extend_from_slice(&20u16.to_le_bytes());
         const UTF8_NAMES: u16 = 1 << 11;
         local.extend_from_slice(&UTF8_NAMES.to_le_bytes());
-        local.extend_from_slice(&0u16.to_le_bytes());
+        local.extend_from_slice(&method.to_le_bytes());
         local.extend_from_slice(&0u16.to_le_bytes());
         local.extend_from_slice(&0u16.to_le_bytes());
         local.extend_from_slice(&crc.to_le_bytes());
-        local.extend_from_slice(&size.to_le_bytes());
+        local.extend_from_slice(&stored.to_le_bytes());
         local.extend_from_slice(&size.to_le_bytes());
         local.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         local.extend_from_slice(&0u16.to_le_bytes());
@@ -133,11 +148,11 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
         central.extend_from_slice(&20u16.to_le_bytes());
         central.extend_from_slice(&20u16.to_le_bytes());
         central.extend_from_slice(&UTF8_NAMES.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&method.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
         central.extend_from_slice(&crc.to_le_bytes());
-        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&stored.to_le_bytes());
         central.extend_from_slice(&size.to_le_bytes());
         central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
@@ -258,26 +273,56 @@ fn add_logs(entries: &mut Vec<(String, Vec<u8>)>, root: &Path, bin_dir: &Path) {
         (root.join("logs"), "logs"),
         (bin_dir.join("logs"), "bin/logs"),
     ] {
-        if let Ok(rd) = fs::read_dir(&dir) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p.is_file() && is_log_text(&p) {
-                    if let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
-                        add_text_file(entries, format!("{prefix}/{name}"), &p);
-                    }
+        add_folder(entries, &dir, prefix);
+    }
+}
+
+fn add_folder(entries: &mut Vec<(String, Vec<u8>)>, dir: &Path, prefix: &str) {
+    if let Ok(rd) = fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_file() && is_log_text(&p) {
+                if let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                    add_text_file(entries, format!("{prefix}/{name}"), &p);
                 }
             }
         }
     }
 }
 
-pub fn run() -> Result<()> {
+fn add_newest_logs(entries: &mut Vec<(String, Vec<u8>)>, root: &Path, bin_dir: &Path, folders: &[PathBuf]) {
+    let mut places = vec![(root.join("logs"), "logs".to_owned()), (bin_dir.join("logs"), "bin/logs".to_owned())];
+    for (i, folder) in folders.iter().enumerate() {
+        let same = |known: &Path| known == folder || fs::canonicalize(known).is_ok_and(|k| fs::canonicalize(folder).is_ok_and(|f| f == k));
+        if !places.iter().any(|(known, _)| same(known)) {
+            places.push((folder.clone(), if i == 0 { "launcher".to_owned() } else { format!("launcher-{}", i + 1) }));
+        }
+    }
+    let of = |dir: &Path| -> Vec<PathBuf> {
+        fs::read_dir(dir).map_or_else(|_| Vec::new(), |rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_file() && is_log_text(p)).collect())
+    };
+    for path in crate::support::newest(places.iter().flat_map(|(dir, _)| of(dir)).collect()) {
+        let prefix = places.iter().find(|(dir, _)| path.parent() == Some(dir)).map_or("logs", |(_, p)| p);
+        if let (Some(name), Ok(bytes)) = (path.file_name(), crate::support::read(&path)) {
+            entries.push((format!("{prefix}/{}", name.to_string_lossy()), decode_text(&bytes).into_bytes()));
+        }
+    }
+}
+
+pub fn run(support: bool, folders: &[PathBuf], out: Option<&Path>) -> Result<()> {
     let exe = std::env::current_exe().context("locating leila.exe")?;
     let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
     let root = bin_dir.parent().unwrap_or(bin_dir);
 
     let mut entries = Vec::new();
-    add_logs(&mut entries, root, bin_dir);
+    if support {
+        add_newest_logs(&mut entries, root, bin_dir, folders);
+    } else {
+        add_logs(&mut entries, root, bin_dir);
+        for (i, folder) in folders.iter().enumerate() {
+            add_folder(&mut entries, folder, &format!("launcher-{}", i + 1));
+        }
+    }
     let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, zip_name, path);
 
     for name in ["options.ini", "BUILD.txt"] {
@@ -317,12 +362,22 @@ pub fn run() -> Result<()> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let out_dir = if root.join("logs").is_dir() {
+    if support {
+        let names = crate::support::names();
+        for (name, data) in &mut entries {
+            *data = crate::support::clean(&String::from_utf8_lossy(data), &names).into_bytes();
+            *name = crate::support::clean(name, &names).replace(['<', '>'], "");
+        }
+    }
+    let out_dir = if let Some(out) = out {
+        fs::create_dir_all(out).with_context(|| format!("making {}", out.display()))?;
+        out.to_path_buf()
+    } else if root.join("logs").is_dir() {
         root.join("logs")
     } else {
         root.to_path_buf()
     };
-    let zip_path = write_zip_unique(&out_dir, stamp, &entries)?;
+    let zip_path = write_zip_unique_with(&out_dir, stamp, &entries, |dest, entries| write_zip_as(dest, entries, support))?;
 
     for (name, _) in &entries {
         println!("in the zip: {name}");
@@ -333,8 +388,8 @@ pub fn run() -> Result<()> {
     let kb = fs::metadata(&zip_path)
         .map_or(0, |m| m.len())
         .div_ceil(1024);
-    println!("Logs zipped ({kb} KB): {}", zip_path.display());
     println!("Review the ZIP before sharing. File names and other personal information may remain.");
+    println!("Logs zipped ({kb} KB): {}", zip_path.display());
     Ok(())
 }
 
@@ -412,6 +467,35 @@ mod zip_path_tests {
         want.extend_from_slice(&77u32.to_le_bytes());
         want.extend_from_slice(&0u16.to_le_bytes());
         assert_eq!(zip, want, "the zip bytes for valid entries are unchanged");
+    }
+
+    #[test]
+    fn a_support_zip_is_compressed() {
+        let text = "the same line again\n".repeat(500).into_bytes();
+        let packed = super::deflated(&text).expect("smaller");
+        assert!(packed.len() < text.len() / 10);
+        assert!(super::deflated(b"x").is_none());
+        let mut whole = vec![0x78, 0x9C];
+        whole.extend(&packed);
+        let (a, b) = text.iter().fold((1u32, 0u32), |(a, b), &c| {
+            let a = (a + u32::from(c)) % 65521;
+            (a, (b + a) % 65521)
+        });
+        whole.extend((b << 16 | a).to_be_bytes());
+        let mut out = vec![0u8; text.len()];
+        let (back, rc) = zlib_rs::decompress_slice(&mut out, &whole, zlib_rs::InflateConfig::default());
+        assert!(rc == zlib_rs::ReturnCode::Ok && back == text);
+
+        let dir = std::env::temp_dir().join(format!("leila-zip-packed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("a.zip");
+        super::write_zip_as(&dest, &[("a.log".to_owned(), text.clone())], true).unwrap();
+        let zip = std::fs::read(&dest).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let at = |i: usize| u32::from_le_bytes(zip[i..i + 4].try_into().unwrap());
+        assert_eq!((zip[8], at(18), at(22)), (8, packed.len() as u32, text.len() as u32));
+        assert_eq!(&zip[35..35 + packed.len()], packed);
     }
 
     #[test]

@@ -1,11 +1,14 @@
 {
   "name": "leila",
   "private": true,
-  "version": "2.3.0",
+  "version": "2.4.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "texts": "node scripts/texts.mjs",
+    "test": "node --test \"tests/*.test.mjs\"",
+    "xess": "node scripts/xess.mjs",
     "tauri": "tauri",
     "app": "tauri dev",
     "release": "tauri build --no-bundle"

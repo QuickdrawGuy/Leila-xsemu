@@ -47,7 +47,40 @@ fn entry(section: &'static str, key: &str, value: impl Into<String>) -> Entry {
 }
 
 fn not_kept(key: &str) -> bool {
-    matches!(key, "graphics_preset" | "panel_shown")
+    matches!(
+        key,
+        "graphics_preset"
+            | "panel_shown"
+            | "weather"
+            | "memory_back"
+            | "memory_ease"
+            | "whole_world"
+            | "light_shapes"
+            | "straight_to_card"
+            | "graphics_card"
+            | "cores_fit"
+            | "card_uploads"
+            | "upload_order"
+            | "storage_held"
+            | "lists_ahead"
+            | "late_unmap"
+            | "volume_alias"
+            | "card_tables"
+            | "async_compute"
+            | "fg_own_queue"
+            | "native_draws"
+            | "compare"
+            | "fsr_multi"
+            | "kept_textures"
+            | "hdr"
+            | "hdr_brightness"
+            | "display_mode"
+            | "fg_backend"
+            | "discord"
+            | "long_loads"
+            | "effect_wait"
+            | "processor"
+    )
 }
 
 pub(super) fn snapshot(s: &State) -> Vec<Entry> {
@@ -64,13 +97,14 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     }
     for (i, start) in STARTS.iter().enumerate() {
         if start.store == Store::Menu && !not_kept(start.key) {
-            out.push(entry(MENU_SECTION, start.key, start.values[extra::current(s, i)].0));
+            out.push(entry(MENU_SECTION, start.key, start.all()[extra::current(s, i)].0));
         }
     }
     let profile = mouse::profile();
     out.push(entry(CONTROLS_SECTION, "profile", profile.as_str()));
     out.push(entry(CONTROLS_SECTION, "enabled", if mouse::live_enabled() { "1" } else { "0" }));
     out.push(entry(CONTROLS_SECTION, "sensitivity", format!("{:.2}", mouse::look_sensitivity())));
+    out.push(entry(CONTROLS_SECTION, "ads_sensitivity", mouse::ads_sensitivity().to_string()));
     out.push(entry(CONTROLS_SECTION, "invert_y", if mouse::look_invert_y() { "1" } else { "0" }));
     out.push(entry(CONTROLS_SECTION, "wheel_invert", if mouse::wheel_invert() { "1" } else { "0" }));
     out.push(entry(CONTROLS_SECTION, "vehicle_auto_center", mouse::vehicle_auto_center_mode().ini_value()));
@@ -188,6 +222,15 @@ fn last_line_wins(lines: &[Line]) -> Vec<&Line> {
 }
 
 pub(super) fn plan(lines: &[Line]) -> Plan {
+    plan_for(lines, look::from_launcher())
+}
+
+fn launcher_keeps(key: &str, value: &str) -> bool {
+    let sent = menu::own_default(key, true).is_some() || matches!(key, "frame_generation" | "frame_generator");
+    matches!(key, "resolution" | "upscaler") || (sent && value.eq_ignore_ascii_case("default"))
+}
+
+fn plan_for(lines: &[Line], launcher: bool) -> Plan {
     let mut plan = Plan::default();
     for l in last_line_wins(lines) {
         if l.section == HEADER {
@@ -206,6 +249,7 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
         match l.section.as_str() {
             SETTINGS_SECTION => match SETTINGS.iter().position(|d| d.key == leila_game::settings::renamed_key(&l.key).unwrap_or(&l.key)) {
                 None => plan.ignored.push(name),
+                Some(i) if launcher && launcher_keeps(SETTINGS[i].key, &l.value) => plan.ignored.push(name),
                 Some(i) => match parse_choice(&SETTINGS[i], &l.value) {
                     Some(pick) => plan.settings.push((i, pick)),
                     None => bad(&mut plan),
@@ -232,7 +276,7 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                 },
                 key => match STARTS.iter().position(|st| st.key == key && st.store == Store::Menu && !not_kept(key)) {
                     None => plan.ignored.push(name),
-                    Some(i) => match STARTS[i].values.iter().position(|v| v.0.eq_ignore_ascii_case(&l.value)) {
+                    Some(i) => match STARTS[i].all().iter().position(|v| v.0.eq_ignore_ascii_case(&l.value)) {
                         Some(v) => plan.starts.push((i, v)),
                         None => bad(&mut plan),
                     },
@@ -257,6 +301,10 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                 },
                 "sensitivity" => match l.value.parse::<f32>().ok().filter(|v| (mouse::MIN_SENS..=mouse::MAX_SENS).contains(v)) {
                     Some(v) => plan.controls.sensitivity = Some(v),
+                    None => bad(&mut plan),
+                },
+                "ads_sensitivity" => match l.value.parse::<f32>().ok().filter(|v| (0.1..=2.0).contains(v)) {
+                    Some(v) => plan.controls.ads_sensitivity = Some(v),
                     None => bad(&mut plan),
                 },
                 "keyboard_driving" => match flag(&l.value) {
@@ -424,6 +472,83 @@ pub(super) fn import_file(s: &mut State, path: &Path) -> String {
 }
 
 pub(super) const PENDING_NAME: &str = "leila-settings-pending.ini";
+
+pub(super) fn write_waiting(settings: &Path) {
+    let read = |path: &Path| std::fs::read(path).map(|bytes| mouse::decode_controls(&bytes));
+    let pending = settings.with_file_name(PENDING_NAME);
+    if std::fs::metadata(&pending).is_ok_and(|m| m.len() > MAX_BYTES) {
+        return;
+    }
+    let Some(lines) = read(&pending).ok().and_then(|text| parse(&text).ok()) else { return };
+    let plan = plan(&lines);
+    let before = match super::read_text(settings) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => super::file::default_text(),
+        Err(_) => return,
+    };
+    let after = with_settings(&before, &plan.settings);
+    let menu_before = super::menu_values(settings);
+    let menu_after = with_starts(menu_before.clone(), &plan.starts, extra::fixed);
+    if after != before && let Err(e) = save(settings, &after) {
+        leila_core::say!("settings       import: {} not written ({e})", settings.display());
+    }
+    if menu_after != menu_before {
+        let text: String = menu_after.iter().map(|(k, v)| format!("{k} = {v}\n")).collect();
+        if let Err(e) = save(&super::menu_path(settings), &text) {
+            leila_core::say!("settings       import: the menu's file not written ({e})");
+        }
+    }
+}
+
+fn with_settings(text: &str, picks: &[(usize, Pick)]) -> String {
+    let mut file = super::file::File::parse(text);
+    let mut changed = false;
+    for &(i, pick) in picks {
+        let def = &SETTINGS[i];
+        if super::env(def).is_some() || in_file(&file, def.key) == Some(pick) {
+            continue;
+        }
+        let choice = pick.map(|p| def.choices[p].text);
+        file.set(def.key, choice.unwrap_or("default"), def.page);
+        changed = true;
+        let on = |key: &str| {
+            let Some(other) = SETTINGS.iter().find(|d| d.key == key) else { return false };
+            let value = super::env(other).map(|(_, v)| v);
+            value.or_else(|| in_file(&file, key).flatten().map(|p| other.choices[p].value)).is_some_and(|v| v != 0.0)
+        };
+        if let Some((key, value)) = menu::goes_with(def.key, choice, on)
+            && let Some(other) = SETTINGS.iter().find(|d| d.key == key && super::env(d).is_none())
+        {
+            file.set(key, value, other.page);
+        }
+    }
+    if changed { file.text() } else { text.to_owned() }
+}
+
+fn in_file(file: &super::file::File, key: &str) -> Option<Pick> {
+    let def = SETTINGS.iter().find(|d| d.key == key)?;
+    file.entries().filter(|e| e.key == key).filter_map(|e| parse_choice(def, e.value)).last()
+}
+
+fn with_starts(
+    mut menu: std::collections::BTreeMap<String, String>,
+    starts: &[(usize, usize)],
+    fixed: impl Fn(usize) -> bool,
+) -> std::collections::BTreeMap<String, String> {
+    for &(i, v) in starts {
+        let start = &STARTS[i];
+        if fixed(i) || start.key.starts_with("panel_") {
+            continue;
+        }
+        let value = start.all()[v].0;
+        if v == extra::default_of(start) || value.is_empty() {
+            menu.remove(start.key);
+        } else {
+            menu.insert(start.key.to_owned(), value.to_owned());
+        }
+    }
+    menu
+}
 
 pub(super) fn apply_pending(s: &mut State) -> bool {
     let pending = s.path.with_file_name(PENDING_NAME);
@@ -711,6 +836,67 @@ mod tests {
                 assert_eq!(pick, n.checked_sub(1), "{} = {text}", def.key);
             }
         }
+    }
+
+    const OLD_EXPORT: &str = "[leila-settings]\nversion = 1\n[settings]\nresolution = 3840x2160\nupscaler = default\n\
+        upscaler_mode = default\nupscaler_sharpening = default\nreflex = default\nframe_rate = default\ntexture_detail = default\n\
+        frame_generation = default\nframe_generator = default\ngamma = default\n\
+        [menu]\ndisplay_mode = windowed\nfg_backend = ngx\nrain = 1\n";
+
+    #[test]
+    fn an_older_export_lowers_nothing_in_a_run_of_the_launcher() {
+        let lines = parse(OLD_EXPORT).unwrap();
+        let settings = |plan: &Plan| plan.settings.iter().map(|&(i, _)| SETTINGS[i].key).collect::<Vec<_>>();
+        let plan = plan_for(&lines, true);
+        assert_eq!(settings(&plan), ["gamma"]);
+        assert_eq!(
+            plan.ignored,
+            [
+                "settings.resolution",
+                "settings.upscaler",
+                "settings.upscaler_mode",
+                "settings.upscaler_sharpening",
+                "settings.reflex",
+                "settings.frame_rate",
+                "settings.texture_detail",
+                "settings.frame_generation",
+                "settings.frame_generator",
+                "menu.display_mode",
+                "menu.fg_backend",
+            ]
+        );
+        assert_eq!(plan.starts.iter().map(|&(i, _)| STARTS[i].key).collect::<Vec<_>>(), ["rain"]);
+        assert!(plan.skipped.is_empty());
+        let chosen = parse("[leila-settings]\nversion = 1\n[settings]\nupscaler_mode = quality\nreflex = off\n").unwrap();
+        assert_eq!(settings(&plan_for(&chosen, true)), ["upscaler_mode", "reflex"]);
+        let alone = plan_for(&lines, false);
+        assert_eq!(alone.settings.len(), 10);
+        assert_eq!(alone.ignored, ["menu.display_mode", "menu.fg_backend"]);
+    }
+
+    #[test]
+    fn a_waiting_import_is_in_the_files_before_the_start_reads_them() {
+        let dir = std::env::temp_dir().join(format!("leila-waiting-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let settings = dir.join("settings.ini");
+        let pending = dir.join(PENDING_NAME);
+        write_waiting(&settings);
+        assert!(!settings.exists(), "nothing waits, nothing is written");
+        std::fs::write(&settings, "[picture]\nray_reconstruction = off\ngamma = 9\n").unwrap();
+        std::fs::write(dir.join("menu_style.ini"), "rain = 1\ntext = large\n").unwrap();
+        std::fs::write(
+            &pending,
+            "[leila-settings]\nversion = 1\n[settings]\nraw_reflections = on\n[menu]\nrain = 0\nsharp_angles = 1\npanel_scale = 90\n[controls]\ninvert_y = 1\n",
+        )
+        .unwrap();
+        write_waiting(&settings);
+        let text = std::fs::read_to_string(&settings).unwrap();
+        let menu = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap();
+        let waits = pending.is_file();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(text.contains("raw_reflections = on") && text.contains("ray_reconstruction = on") && text.contains("gamma = 9"), "{text}");
+        assert_eq!(menu, "sharp_angles = 1\ntext = large\n");
+        assert!(waits, "the rest of it is imported later");
     }
 
     #[test]

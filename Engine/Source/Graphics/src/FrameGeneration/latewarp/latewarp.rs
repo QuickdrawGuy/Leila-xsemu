@@ -66,6 +66,10 @@ pub(crate) fn ready() -> bool {
     NGX_PATH_READY.load(Relaxed) && runtime::ready() && REFUSED.get().is_none()
 }
 
+pub fn file_found() -> bool {
+    runtime::found()
+}
+
 pub(crate) fn status() -> &'static str {
     if let Some(why) = REFUSED.get().map(String::as_str).or_else(runtime::status) {
         why

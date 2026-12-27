@@ -113,7 +113,68 @@ fn last_error() -> HRESULT {
     (0x8007_0000 | (code & 0xffff)) as i32
 }
 
-extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
+#[repr(C)]
+struct Screenshot {
+    name: [u8; 250],
+    kinds: u16,
+}
+
+const _: () = assert!(size_of::<Screenshot>() == 252);
+
+impl Screenshot {
+    fn new(name: &str) -> Self {
+        let mut all = [0; 250];
+        let used = name.len().min(249);
+        all[..used].copy_from_slice(&name.as_bytes()[..used]);
+        Screenshot { name: all, kinds: 1 }
+    }
+}
+
+fn photos_kept() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| leila_core::switch::on("LEILA_PHOTO_FOLDER"))
+}
+
+#[cfg(windows)]
+fn photo_folder() -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    let known = unsafe {
+        SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None).ok().and_then(|raw| {
+            let path = raw.to_string().ok().map(std::path::PathBuf::from);
+            CoTaskMemFree(Some(raw.0.cast()));
+            path
+        })
+    };
+    let own = || Some(std::path::PathBuf::from(std::env::var_os("USERPROFILE")?).join("Pictures"));
+    known.or_else(own).map(|p| p.join("Leila"))
+}
+
+#[cfg(windows)]
+fn photo_name() -> String {
+    let t = unsafe {
+        let mut t = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t);
+        t
+    };
+    format!(
+        "{:04}-{:02}-{:02} {:02}-{:02}-{:02}-{:03}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
+    )
+}
+
+extern "system" fn take_screenshot(_: This, _user: *const c_void, result: *mut c_void) -> HRESULT {
+    #[cfg(windows)]
+    if photos_kept()
+        && !result.is_null()
+        && let Some(folder) = photo_folder()
+    {
+        let name = photo_name();
+        leila_gpu::photo::ask(folder.join(format!("{name}.png")));
+        unsafe { result.cast::<Screenshot>().write_unaligned(Screenshot::new(&name)) };
+        return 0;
+    }
+    let _ = result;
     tracing::debug!("screenshot: not taken");
     NOT_SUPPORTED
 }
@@ -135,11 +196,46 @@ static SHELL_VTABLE: Methods<6> = Methods([
     close_deferral as *const (),
 ]);
 
-static CAPTURE_VTABLE: Methods<6> = Methods([
+static CAPTURE_VTABLE: Methods<14> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
     missing::<3> as *const (),
     missing::<4> as *const (),
     take_screenshot as *const (),
+    missing::<6> as *const (),
+    missing::<7> as *const (),
+    missing::<8> as *const (),
+    missing::<9> as *const (),
+    missing::<10> as *const (),
+    missing::<11> as *const (),
+    missing::<12> as *const (),
+    missing::<13> as *const (),
 ]);
+
+#[cfg(test)]
+mod photo_tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_is_named_within_the_titles_room() {
+        let one = Screenshot::new("2026-01-02 03-04-05-678");
+        assert_eq!((&one.name[..24], one.kinds), (&b"2026-01-02 03-04-05-678\0"[..], 1));
+        let long = Screenshot::new(&"x".repeat(400));
+        assert_eq!((long.name[248], long.name[249]), (b'x', 0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_name_has_no_sign_a_file_cannot_have_and_the_folder_is_ours() {
+        assert!(photo_name().chars().all(|c| c.is_ascii_digit() || c == '-' || c == ' '));
+        assert!(photo_folder().is_some_and(|p| p.ends_with("Leila")));
+    }
+
+    #[test]
+    fn without_the_switch_no_picture_is_taken() {
+        let mut room = [7u8; 252];
+        assert_eq!(take_screenshot(&CAPTURE_OBJECT, std::ptr::null(), room.as_mut_ptr().cast()), NOT_SUPPORTED);
+        assert_eq!(room, [7; 252]);
+    }
+}

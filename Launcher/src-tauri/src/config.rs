@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -106,6 +107,11 @@ impl Graphics {
                 Graphics { levels, ..base }
             }
             "series-x" => Graphics { levels: crate::picture::levels(crate::picture::SERIES_X), ..base },
+            "ps5-pro" => {
+                let mut levels = crate::picture::levels(crate::picture::SERIES_S);
+                levels.extend(crate::picture::levels(crate::picture::PS5_PRO));
+                Graphics { levels, extras: crate::picture::extras(crate::picture::PS5_PRO_EXTRAS), ..base }
+            }
             "maximum" => Graphics {
                 levels: crate::picture::levels(crate::picture::MAXIMUM),
                 extras: crate::picture::extras(crate::picture::MAXIMUM_EXTRAS),
@@ -136,6 +142,8 @@ pub struct Options {
     pub frame_pacing: String,
     pub fps_cap: u32,
     pub texture_detail: u32,
+    pub texture_auto: bool,
+    pub texture_near: bool,
     pub sharpening: f32,
     pub reflex: String,
     pub watchdog_off: bool,
@@ -159,6 +167,8 @@ pub struct Options {
     pub skip_intro: bool,
     pub kept_mips_mb: Option<u32>,
     pub hudless: bool,
+    pub fsr_multi: bool,
+    pub even_steps: bool,
     pub paper_white: u32,
     pub stretch: bool,
     pub dlss_log: bool,
@@ -179,6 +189,8 @@ impl Default for Options {
             frame_pacing: "streamline".into(),
             fps_cap: 0,
             texture_detail: 1,
+            texture_auto: false,
+            texture_near: false,
             sharpening: 0.3,
             reflex: "boost".into(),
             watchdog_off: false,
@@ -202,6 +214,8 @@ impl Default for Options {
             skip_intro: false,
             kept_mips_mb: None,
             hudless: true,
+            fsr_multi: false,
+            even_steps: false,
             paper_white: 150,
             stretch: false,
             dlss_log: false,
@@ -223,8 +237,11 @@ pub enum Theme {
 #[serde(rename_all = "camelCase", default)]
 pub struct Config {
     pub theme: Theme,
+    pub language: String,
     pub my_pc: Option<crate::hardware::Pc>,
     pub show_picker: bool,
+    pub ask_wish: bool,
+    pub run_asked: u32,
     pub game_dir: Option<PathBuf>,
     pub install_dir: PathBuf,
     pub options: Options,
@@ -236,18 +253,45 @@ pub struct Config {
     pub dismissed: Vec<String>,
     pub offer_import: bool,
     pub logs_folder: Option<PathBuf>,
+    pub warp_file: Option<PathBuf>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { my_pc: None, show_picker: false, theme: Theme::default(), game_dir: None, install_dir: default_install_dir(), options: Options::default(), managed_picture: Default::default(), presets: Default::default(), settings_version: SETTINGS_VERSION, dismissed: Vec::new(), offer_import: false, logs_folder: None }
+        Config { my_pc: None, show_picker: false, ask_wish: false, run_asked: 0, theme: Theme::default(), language: "auto".into(), game_dir: None, install_dir: default_install_dir(), options: Options::default(), managed_picture: Default::default(), presets: Default::default(), settings_version: SETTINGS_VERSION, dismissed: Vec::new(), offer_import: false, logs_folder: None, warp_file: None }
     }
 }
 pub const CHANNEL: &str = env!("LEILA_BUILD_CHANNEL");
 pub const PRODUCT: &str = env!("LEILA_PRODUCT");
 pub const TITLE: &str = env!("LEILA_TITLE");
 pub const RELEASE_PRODUCT: &str = "Leila";
-pub const SETTINGS_VERSION: u32 = 22;
+pub const SETTINGS_VERSION: u32 = 24;
+
+pub fn laid_over(shown: &Options, sent: Options, now: &Options) -> Options {
+    let value = |o: &Options| serde_json::to_value(o).ok();
+    let (Some(shown), Some(theirs), Some(now)) = (value(shown), value(&sent), value(now)) else { return sent };
+    let next = laid(Some(&shown), Some(&theirs), Some(&now));
+    next.and_then(|v| serde_json::from_value::<Options>(v).ok()).filter(|o| o.validate().is_ok()).unwrap_or(sent)
+}
+
+fn laid(shown: Option<&Value>, sent: Option<&Value>, now: Option<&Value>) -> Option<Value> {
+    if sent == shown {
+        return now.cloned();
+    }
+    match (shown, sent, now) {
+        (Some(Value::Object(shown)), Some(Value::Object(sent)), Some(Value::Object(now))) => {
+            let keys: std::collections::BTreeSet<&String> = shown.keys().chain(sent.keys()).chain(now.keys()).collect();
+            let next = keys.into_iter().filter_map(|k| Some((k.clone(), laid(shown.get(k), sent.get(k), now.get(k))?)));
+            Some(Value::Object(next.collect()))
+        }
+        (Some(Value::Array(shown)), Some(Value::Array(sent)), Some(Value::Array(now))) => {
+            let kept = now.iter().filter(|v| sent.contains(v) || !shown.contains(v));
+            let added = sent.iter().filter(|v| !shown.contains(v) && !now.contains(v));
+            Some(Value::Array(kept.chain(added).cloned().collect()))
+        }
+        _ => sent.cloned(),
+    }
+}
 
 fn base(var: &str) -> PathBuf {
     std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
@@ -451,14 +495,14 @@ impl Options {
     pub fn validate(&self) -> Result<(), String> {
         let g = &self.graphics;
         for (field, value, allowed) in [
-            ("preset", &self.preset, "max low medium high series-s series-x cinematic maximum custom"),
+            ("preset", &self.preset, "max low medium high series-s series-x cinematic maximum custom ps5-pro"),
             ("console", &self.console, "series-s series-x"),
-            ("resolution", &self.resolution, "auto 720 1080 1080to1440 1440 3440x1440 5120x1440 4k"),
+            ("resolution", &self.resolution, "auto 720 936 1080 1080to1440 1440 1920x800 2560x1080 3840x1080 3840x1200 3840x1600 3440x1440 5120x1440 4k"),
             ("upscaler", &self.upscaler, "auto off fsr dlss xess"),
             ("quality", &self.dlss, "console dlaa ultraquality quality balanced performance ultraperformance"),
             ("reflex", &self.reflex, "off on boost"),
             ("model", &self.dlss_model, "classic newest J K L M"),
-            ("frame generation", &self.frame_gen, "off fsr dlss"),
+            ("frame generation", &self.frame_gen, "off fsr dlss xess mvfg ditto"),
             ("pacing", &self.frame_pacing, "leila streamline"),
             ("overlay", &self.overlay, "off mini medium"),
             ("prompts", &self.prompts, "auto keys xbox playstation"),
@@ -474,8 +518,8 @@ impl Options {
         if !(0.0..=1.0).contains(&self.sharpening)
             || !matches!(self.stream_budget_mb, None | Some(0 | 2000 | 2500 | 3000 | 4000 | 5000 | 6000))
             || !matches!(self.kept_mips_mb, None | Some(128 | 256 | 512))
-            || !(2..=4).contains(&self.frame_gen_x) || self.texture_detail > 2
-            || !matches!(self.fps_cap, 0 | 20..=240) || self.pipeline_wait > 16
+            || !(2..=6).contains(&self.frame_gen_x) || self.texture_detail > 2
+            || !matches!(self.fps_cap, 0 | 20..=300) || self.pipeline_wait > 16
             || !(80..=500).contains(&self.paper_white) || !(0.25..=3.0).contains(&self.mouse_sensitivity)
             || !(0.3..=1.2).contains(&g.detail_distance) || !(0.0..=1.0).contains(&g.grass)
             || !(0.5..=3.0).contains(&g.small_objects) || g.decorations > 3
@@ -493,6 +537,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_what_was_changed_in_the_window_goes_over_the_choices_made_in_the_game() {
+        let set = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect();
+        let mut shown = Options::default();
+        shown.graphics.extras = set(&["rain", "sharp-angles"]);
+        shown.fixes.insert("LEILA_DOF".into(), true);
+        let mut now = shown.clone();
+        now.resolution = "1440".into();
+        now.graphics.gamma = 21;
+        now.graphics.extras = set(&["sharp-angles", "steady-light"]);
+        now.graphics.levels.insert("mirror_quality".into(), "ultra".into());
+        let mut sent = shown.clone();
+        sent.overlay = "mini".into();
+        sent.graphics.extras = set(&["rain", "menu-edges"]);
+        sent.fixes.remove("LEILA_DOF");
+        let got = laid_over(&shown, sent.clone(), &now);
+        assert_eq!((got.resolution.as_str(), got.graphics.gamma, got.overlay.as_str()), ("1440", 21, "mini"));
+        assert_eq!(got.graphics.extras, set(&["steady-light", "menu-edges"]));
+        assert_eq!(got.graphics.levels.get("mirror_quality").map(String::as_str), Some("ultra"));
+        assert!(!got.fixes.contains_key("LEILA_DOF"));
+        let text = |o: &Options| serde_json::to_string(o).unwrap();
+        assert_eq!(text(&laid_over(&shown, sent.clone(), &shown)), text(&sent));
+        assert_eq!(text(&laid_over(&shown, shown.clone(), &now)), text(&now));
+        sent.resolution = "4k".into();
+        assert_eq!(laid_over(&shown, sent, &now).resolution, "4k");
+    }
+
+    #[test]
     fn old_settings_get_safe_defaults() {
         let cfg: Config = serde_json::from_str(r#"{"options":{"graphics":{"depthOfField":false},"preset":"low","englishKeyboard":true,"rootSrv":true,"preloadThreads":8}}"#).unwrap();
         assert_eq!(cfg.theme, Theme::Dark);
@@ -500,6 +571,11 @@ mod tests {
         assert_eq!(cfg.settings_version, 0);
         cfg.options.validate().unwrap();
         assert!(!cfg.offer_import);
+        let mut newer = cfg.options.clone();
+        newer.graphics.extras.extend(["hair-shadows".into(), "small-text".into()]);
+        newer.validate().unwrap();
+        let back: Options = serde_json::from_str(&serde_json::to_string(&newer).unwrap()).unwrap();
+        assert_eq!(back.graphics.extras, newer.graphics.extras);
     }
 
     #[test]

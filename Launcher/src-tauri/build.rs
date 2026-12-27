@@ -1,3 +1,5 @@
+use sha2::{Digest, Sha256};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 fn collect(dir: &Path, root: &Path, out: &mut Vec<(String, PathBuf)>) {
@@ -11,6 +13,44 @@ fn collect(dir: &Path, root: &Path, out: &mut Vec<(String, PathBuf)>) {
             out.push((rel, path));
         }
     }
+}
+
+fn xess(manifest: &Path, out: &Path, must: bool) {
+    let list = manifest.join("xess.json");
+    let dir = manifest.join("resources").join("xess");
+    println!("cargo:rerun-if-changed={}", list.display());
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let list: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(&list).unwrap()).unwrap();
+    let mut code = String::from("pub const FILES: &[(&str, u64, &str)] = &[\n");
+    for f in &list {
+        code.push_str(&format!("    ({:?}, {}, {:?}),\n", f["name"].as_str().unwrap(), f["size"].as_u64().unwrap(), f["sha256"].as_str().unwrap()));
+    }
+    code.push_str("];\n");
+    let names: Vec<&str> = list.iter().map(|f| f["name"].as_str().unwrap()).collect();
+    let there = names.iter().filter(|n| dir.join(n).is_file()).count();
+    if there < names.len() {
+        if there > 0 || must {
+            panic!("the Intel XeSS files are missing in {}, run: npm run xess -- <bin folder of Intel's XeSS SDK>", dir.display());
+        }
+        println!("cargo:warning=built without the Intel XeSS files, they are downloaded when needed");
+        code.push_str("pub const PACK: Option<&[u8]> = None;\n");
+    } else {
+        let pack = out.join("xess.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&pack).unwrap());
+        for f in &list {
+            let name = f["name"].as_str().unwrap();
+            let path = dir.join(name);
+            println!("cargo:rerun-if-changed={}", path.display());
+            let bytes = std::fs::read(&path).unwrap();
+            let sha256 = format!("{:x}", Sha256::digest(&bytes));
+            assert_eq!(Some(sha256.as_str()), f["sha256"].as_str(), "{name} is not Intel's own file");
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(&bytes).unwrap();
+        }
+        zip.finish().unwrap();
+        code.push_str(&format!("pub const PACK: Option<&[u8]> = Some(include_bytes!({:?}));\n", pack.display().to_string()));
+    }
+    std::fs::write(out.join("xess_files.rs"), code).unwrap();
 }
 
 fn main() {
@@ -32,7 +72,8 @@ fn main() {
         std::env::set_var("TAURI_CONFIG", &config);
         println!("cargo:rustc-env=TAURI_CONFIG={config}");
     }
-    let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("resources").join("engine");
+    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let root = manifest.join("resources").join("engine");
     println!("cargo:rerun-if-changed={}", root.display());
     println!("cargo:rerun-if-changed=icons");
     println!("cargo:rerun-if-changed=tauri.conf.json");
@@ -45,7 +86,8 @@ fn main() {
         code.push_str(&format!("    ({rel:?}, include_bytes!({:?})),\n", path.display().to_string()));
     }
     code.push_str("];\n");
-    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("engine_files.rs");
-    std::fs::write(out, code).unwrap();
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    std::fs::write(out.join("engine_files.rs"), code).unwrap();
+    xess(&manifest, &out, channel == "release" && files.iter().any(|(rel, _)| rel == "leila.exe"));
     tauri_build::build()
 }

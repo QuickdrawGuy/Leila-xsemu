@@ -304,6 +304,26 @@ fn write(path: &Path, before: &str, after: &str) -> Result<(), String> {
         .map_err(|e| format!("Could not save {}. {e}", path.display()))
 }
 
+pub(super) fn aim_speed(file: &Path) -> Option<String> {
+    parse(&read_file(file).ok()?, false).get("")?.get(super::AIM_SPEED).cloned()
+}
+
+pub(super) fn set_aim_speed(file: &Path, value: &str) -> Result<(), String> {
+    let speed = value.parse::<f32>().ok().filter(|v| (0.1..=2.0).contains(v)).ok_or("Choose a valid aiming speed.")?;
+    let before = read_file(file)?;
+    let line = (speed != 1.0).then(|| speed.to_string());
+    write(file, &before, &patch(&before, None, BTreeMap::from([(super::AIM_SPEED.to_owned(), line)])))
+}
+
+pub(super) fn value(file: &Path, key: &str) -> Option<String> {
+    parse(&read_file(file).ok()?, false).get("")?.get(key).cloned()
+}
+
+pub(super) fn set_value(file: &Path, key: &str, value: Option<&str>) -> Result<(), String> {
+    let before = read_file(file)?;
+    write(file, &before, &patch(&before, None, BTreeMap::from([(key.to_owned(), value.map(str::to_owned))])))
+}
+
 pub(super) fn files(c: &Catalog, edit: Option<Edit>) -> Result<(Bindings, Profiles, Option<String>), String> {
     let kb = read_file(&c.controls_file)?;
     let pad = read_file(&c.controller_file)?;

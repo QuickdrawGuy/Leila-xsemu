@@ -185,6 +185,11 @@ impl Ring {
 }
 
 static RING_STATE: Mutex<Option<Ring>> = Mutex::new(None);
+static SPEAKER_RING: Mutex<Option<Ring>> = Mutex::new(None);
+
+fn speaker_lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
+    SPEAKER_RING.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
     RING_STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -198,6 +203,17 @@ fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) 
     for (frame, o) in frames.iter().zip(out.chunks_exact_mut(channels)) {
         o[2] = (frame[0] * gain).clamp(-1.0, 1.0);
         o[3] = (frame[1] * gain).clamp(-1.0, 1.0);
+    }
+}
+
+fn add_speaker(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) {
+    if channels < 4 {
+        return;
+    }
+    for (frame, o) in frames.iter().zip(out.chunks_exact_mut(channels)) {
+        let one = ((frame[0] + frame[1]) * gain).clamp(-1.0, 1.0);
+        o[0] = one;
+        o[1] = one;
     }
 }
 
@@ -238,15 +254,18 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
         let base = IMAGE.load(Ordering::Relaxed);
         unsafe {
             if pad_haptics_group(base) == Some(group) {
-                take(group);
+                take(group, &RING_STATE);
             }
         }
+    }
+    if super::speaker::on() && super::speaker::is_group(group) {
+        unsafe { take(group, &SPEAKER_RING) };
     }
     let original = TRAMPOLINE.load(Ordering::Relaxed);
     unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> usize>(original)(group) }
 }
 
-unsafe fn take(group: usize) {
+unsafe fn take(group: usize, ring: &Mutex<Option<Ring>>) {
     unsafe {
         let channels = std::ptr::read_volatile((group + GROUP_CHANNELS) as *const u32) as usize;
         let buffers = (group + GROUP_BUFFERS) as *const *const f32;
@@ -272,7 +291,7 @@ unsafe fn take(group: usize) {
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
-        if let Some(ring) = lock().as_mut() {
+        if let Some(ring) = ring.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             ring.push(left, right);
         }
     }
@@ -284,7 +303,10 @@ fn start_player() {
         return;
     }
     *lock() = Some(Ring::new(RING));
-    ACTIVE.store(true, Ordering::Release);
+    if super::speaker::on() {
+        *speaker_lock() = Some(Ring::new(RING));
+    }
+    ACTIVE.store(!LIVE_DISABLED.load(Ordering::Acquire), Ordering::Release);
     if let Err(e) = std::thread::Builder::new()
         .name("leila-haptics".into())
         .spawn(player::run)
@@ -339,7 +361,7 @@ fn wait_for_retry(since_seq: u64, timeout: std::time::Duration) {
 pub(super) fn on_playstation_connected() {
     if HOOKED.load(Ordering::Acquire)
         && !STOPPING.load(Ordering::Acquire)
-        && !LIVE_DISABLED.load(Ordering::Acquire)
+        && (!LIVE_DISABLED.load(Ordering::Acquire) || super::speaker::on())
     {
         start_player();
         wake_player();
@@ -426,10 +448,11 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
     };
     let setting = parse_haptics_setting(std::env::var("LEILA_DS_HAPTICS").ok().as_deref());
     match setting {
-        HapticsSetting::Off => {
+        HapticsSetting::Off if !super::speaker::asked() || super::playstation::mode() == super::playstation::Mode::Off => {
             tracing::debug!("haptics: disabled by LEILA_DS_HAPTICS=0");
             return;
         }
+        HapticsSetting::Off => LIVE_DISABLED.store(true, Ordering::Release),
         HapticsSetting::Auto if super::playstation::mode() == super::playstation::Mode::Off => {
             tracing::debug!("haptics: skipped because LEILA_DUALSENSE=0");
             return;
@@ -497,6 +520,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
     }
     HOOKED.store(true, Ordering::Release);
+    unsafe { super::speaker::install(base, size) };
     if setting == HapticsSetting::ForceOn || super::playstation::present() {
         start_player();
     } else {
@@ -508,7 +532,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
 
 #[cfg(windows)]
 mod player {
-    use super::{BACKLOG, GAIN, LOG, RATE, STOPPING, interleave, lock};
+    use super::{BACKLOG, GAIN, LOG, RATE, STOPPING, add_speaker, interleave, lock, speaker_lock};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -561,8 +585,11 @@ mod player {
                 Ok(None) => {}
                 Err(e) => tracing::warn!(error = %e, "haptics: could not list audio endpoints"),
             }
-            if let Some(ring) = lock().as_mut() {
-                ring.clear();
+            super::super::speaker::set_playing(false);
+            for mut ring in [lock(), speaker_lock()] {
+                if let Some(ring) = ring.as_mut() {
+                    ring.clear();
+                }
             }
             if STOPPING.load(Ordering::Acquire) {
                 break;
@@ -689,6 +716,8 @@ mod player {
             let target = TARGET_FRAMES.min(size);
             let mut frames = vec![[0f32; 2]; size as usize];
             let mut mixed = vec![0f32; size as usize * channels];
+            let mut spoken = vec![[0f32; 2]; size as usize];
+            super::super::speaker::set_playing(channels >= 4);
             let mut logged = Instant::now();
             let (mut played, mut starved) = (0u64, 0u64);
             while !STOPPING.load(Ordering::Acquire) {
@@ -716,11 +745,22 @@ mod player {
                     }
                     (got, stats)
                 };
+                let said = speaker_lock().as_mut().map_or(0, |ring| {
+                    ring.trim(BACKLOG);
+                    ring.pop_into(&mut spoken[..want])
+                });
+                if got < said {
+                    frames[got..said].fill([0.0; 2]);
+                }
+                let got = got.max(said);
                 if got > 0 {
                     let data = render.GetBuffer(got as u32)?;
                     let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
                     let out = &mut mixed[..got * channels];
                     interleave(&frames[..got], gain, channels, out);
+                    if said > 0 {
+                        add_speaker(&spoken[..said], super::super::speaker::gain(), channels, out);
+                    }
                     if float {
                         std::ptr::copy_nonoverlapping(out.as_ptr(), data.cast::<f32>(), out.len());
                     } else {
@@ -770,6 +810,17 @@ pub(super) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_speaker_plays_beside_the_actuators() {
+        let mut out = [9.0f32; 12];
+        interleave(&[[0.5, -0.5], [0.0; 2], [0.0; 2]], 1.0, 4, &mut out);
+        add_speaker(&[[0.25, 0.25], [1.0, 1.0]], 1.0, 4, &mut out);
+        assert_eq!(out, [0.5, 0.5, 0.5, -0.5, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let mut stereo = [0.0f32; 4];
+        add_speaker(&[[1.0, 1.0]], 1.0, 2, &mut stereo);
+        assert_eq!(stereo, [0.0; 4]);
+    }
 
     #[test]
     fn ring_keeps_order_and_drops_oldest() {

@@ -102,6 +102,11 @@ fn zeroed_asked(value: Option<&str>) -> bool {
     matches!(said.as_str(), "1" | "on" | "true" | "yes")
 }
 
+fn new_heap_size(kind: Kind) -> u64 {
+    let size = heap_size(kind);
+    if kind.on_card_only() { crate::cardroom::buffer_heap(size, card_physical_vram()) } else { size }
+}
+
 fn piece_len_for(size: u64, most: u64) -> Option<u64> {
     let len = size.max(1).next_multiple_of(STEP);
     (len <= most).then_some(len)
@@ -142,6 +147,10 @@ impl Kind {
         }
     }
 
+    fn on_card_only(self) -> bool {
+        matches!(self, Kind::Card | Kind::Brief)
+    }
+
     fn heaps(self) -> Kind {
         if self == Kind::Brief {
             static SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -173,6 +182,20 @@ impl<T> Heap<T> {
 }
 
 const PC_EMPTY_HOLD: Duration = Duration::from_secs(60);
+
+const CARD_EMPTY_HOLD: Duration = Duration::from_secs(5);
+
+fn past_the_spare(empty: bool, spare: &mut bool) -> bool {
+    empty && std::mem::replace(spare, true)
+}
+
+fn card_expired(empty: bool, since: &mut Option<Instant>, now: Instant) -> bool {
+    if !empty {
+        *since = None;
+        return false;
+    }
+    now.saturating_duration_since(*since.get_or_insert(now)) >= CARD_EMPTY_HOLD
+}
 
 static MAKE_LOCK: [Mutex<()>; KINDS] = [
     const { Mutex::new(()) },
@@ -444,8 +467,8 @@ fn span_of(device: &ID3D12Device, heap: &ID3D12Heap, size: u64) -> Option<(ID3D1
 fn create(
     device: &ID3D12Device,
     kind: Kind,
+    size: u64,
 ) -> Result<(ID3D12Heap, Option<(ID3D12Resource, *mut u8)>), HRESULT> {
-    let size = heap_size(kind);
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: match kind {
@@ -597,7 +620,8 @@ fn take_mapped(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Hea
             None => return None,
         }
     };
-    let (heap, span) = match create(device, kind) {
+    let size = new_heap_size(kind);
+    let (heap, span) = match create(device, kind, size) {
         Ok(made) => made,
         Err(error) => {
             if retry {
@@ -609,7 +633,6 @@ fn take_mapped(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Hea
             return None;
         }
     };
-    let size = heap_size(kind);
     let data = span.as_ref().map(|(_, d)| *d);
     let made = Heap {
         span,
@@ -733,7 +756,7 @@ fn reserve_ahead(device: &ID3D12Device, kind: Kind, pool: &Pool) {
     let device = device.clone();
     let spawned = std::thread::Builder::new()
         .name("leila-upload-heap".into())
-        .spawn(move || make_ahead(|| create(&device, Kind::Upload).map(|(heap, _)| heap), retry));
+        .spawn(move || make_ahead(|| create(&device, Kind::Upload, heap_size(Kind::Upload)).map(|(heap, _)| heap), retry));
     if spawned.is_err() {
         AHEAD_BUSY.store(false, Ordering::Release);
     }
@@ -758,7 +781,9 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
                 h.empty_since = None;
             }
         }
-        let released: Vec<Heap> = if kind == Kind::Card as usize || !hold {
+        let released: Vec<Heap> = if KIND_OF[kind].on_card_only() && crate::cardroom::short() {
+            Vec::new()
+        } else if kind == Kind::Card as usize || !hold {
             let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
             if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
                 pool.heaps[heap].take().into_iter().collect()
@@ -787,6 +812,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
 }
 
 pub(crate) fn trim_idle() {
+    trim_card();
     if !crate::perf_flags::heap_hold() {
         return;
     }
@@ -804,6 +830,50 @@ pub(crate) fn trim_idle() {
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
+}
+
+fn trim_card() {
+    static HELD_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let short = crate::cardroom::short();
+    if !short && !HELD_BACK.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut released: Vec<Heap> = Vec::new();
+    {
+        let Ok(mut pools) = POOLS.try_lock() else { return };
+        HELD_BACK.store(short, Ordering::Relaxed);
+        let now = Instant::now();
+        for kind in [Kind::Card, Kind::Brief] {
+            let pool = &mut pools[kind as usize];
+            let before = released.len();
+            let mut spare = false;
+            for slot in &mut pool.heaps {
+                let gone = slot.as_mut().is_some_and(|h| {
+                    let empty = h.empty();
+                    let expired = card_expired(empty, &mut h.empty_since, now);
+                    if short { expired } else { past_the_spare(empty, &mut spare) }
+                });
+                if gone {
+                    released.extend(slot.take());
+                }
+            }
+            if released.len() != before {
+                pool.refused_at = None;
+            }
+        }
+    }
+    for h in released {
+        crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, h.size);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        crate::cardroom::given(h.size);
+        drop(h);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn card_heap_for_test(device: &ID3D12Device) -> ID3D12Resource {
+    let (state, flags) = (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAGS(0));
+    buffer(device, Kind::Card, crate::hostmem::POOLS[0], 4 << 20, state, flags).expect("a placed buffer")
 }
 
 #[repr(C)]
@@ -1323,6 +1393,83 @@ mod tests {
             assert_eq!(unsafe { again.GetGPUVirtualAddress() }, at, "the piece given back is taken again");
         }
         assert!(copy(MOST + STEP).is_none(), "past the largest piece: committed by the caller");
+    }
+
+    #[test]
+    fn a_card_heap_goes_back_only_after_it_stood_empty() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut since = None;
+        assert!(!card_expired(false, &mut since, at(0)));
+        assert!(!card_expired(true, &mut since, at(1)), "first seen empty");
+        assert!(!card_expired(true, &mut since, at(5)));
+        assert!(!card_expired(false, &mut since, at(6)), "used in between");
+        assert_eq!(since, None);
+        assert!(!card_expired(true, &mut since, at(7)));
+        assert!(!card_expired(true, &mut since, at(11)));
+        assert!(card_expired(true, &mut since, at(12)));
+    }
+
+    #[test]
+    fn after_a_shortage_one_empty_heap_stays() {
+        let mut spare = false;
+        let goes = [false, true, false, true, true].map(|empty| past_the_spare(empty, &mut spare));
+        assert_eq!(goes, [false, false, false, true, true]);
+    }
+
+    #[test]
+    fn a_small_card_heap_holds_every_piece() {
+        assert!(most_bytes(Kind::Card) <= crate::cardroom::BUFFER_HEAP);
+        assert!(most_bytes(Kind::Brief) <= crate::cardroom::BUFFER_HEAP);
+        for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::Zeroed] {
+            assert_eq!(new_heap_size(kind), heap_size(kind), "only the card's");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter; sets the budget, run alone, with and without LEILA_CARD_ROOM=1"]
+    fn a_short_card_gets_its_empty_heaps_back() {
+        let host = crate::host::host().expect("D3D12 host");
+        let make = || {
+            let (state, flags) = (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAGS(0));
+            buffer(&host.device, Kind::Card, crate::hostmem::POOLS[0], 4 << 20, state, flags).expect("a buffer")
+        };
+        let used = || host.video_memory().expect("figures")[1] >> 20;
+        let heaps = || crate::hostmem::card_buffer_heaps().map(|b| b >> 20);
+        let look = || {
+            std::thread::sleep(Duration::from_millis(60));
+            let _ = crate::cardmem::figures();
+            crate::cardroom::tick();
+            trim_idle();
+        };
+        let start = (heaps(), used());
+        crate::cardmem::ask(Some(1 << 20));
+        let mut all: Vec<_> = (0..160).map(|_| Some(make())).collect();
+        let full = (heaps(), used());
+        for (i, b) in all.iter_mut().enumerate() {
+            if i % 16 != 5 {
+                *b = None;
+            }
+        }
+        look();
+        let at_once = (heaps(), used());
+        std::thread::sleep(CARD_EMPTY_HOLD + Duration::from_millis(100));
+        look();
+        let later = (heaps(), used());
+        println!("[heaps, taken] MB and the card's use: {start:?}, {full:?} full, {at_once:?} let go, {later:?} later");
+        assert_eq!(later.0[1] - start.0[1], 40);
+        if crate::cardroom::on() {
+            assert!(crate::cardroom::short());
+            assert_eq!(later.0[0], start.0[0] + 10 * (crate::cardroom::BUFFER_HEAP >> 20));
+            assert!(at_once.1 - later.1 >= 32, "the spare one too");
+            drop(all);
+            look();
+            std::thread::sleep(CARD_EMPTY_HOLD + Duration::from_millis(100));
+            look();
+            println!("all let go: {:?}", (heaps(), used()));
+            assert!(heaps()[0] <= start.0[0]);
+        }
+        unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
     }
 
     #[test]

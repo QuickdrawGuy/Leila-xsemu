@@ -1,5 +1,5 @@
-use crate::config::{Config, GAME_EXE};
-use crate::{download, engine, front, game_settings, journal, paths, shell, switches, system};
+use crate::config::{Config, Options, GAME_EXE};
+use crate::{best, download, engine, front, game_settings, hdr, journal, one_setting, paths, prereqs, presets, shell, switches, system, xess};
 use regex::Regex;
 use serde::Serialize;
 use std::io::{BufRead, BufReader};
@@ -65,6 +65,10 @@ pub struct Shared {
     held: AtomicBool,
     saves_warned: AtomicBool,
     pub backup_failed: AtomicBool,
+    pub leaving: AtomicBool,
+    playing: AtomicBool,
+    pub ran: Mutex<Option<best::Wish>>,
+    pub changed: Mutex<Option<(best::Wish, String)>>,
 }
 
 impl Shared {
@@ -93,12 +97,36 @@ impl Shared {
         }
         self.cancelled.store(false, Ordering::SeqCst);
         *busy = true;
+        *self.ran.lock().unwrap() = None;
+        *self.changed.lock().unwrap() = None;
+        self.playing.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    pub fn close(self: &Arc<Self>, hdr_on: bool) -> Closing {
+        if !hdr_on || !self.playing.load(Ordering::SeqCst) {
+            return Closing::Now;
+        }
+        self.leaving.store(true, Ordering::SeqCst);
+        if !self.playing.load(Ordering::SeqCst) && self.leaving.swap(false, Ordering::SeqCst) {
+            return Closing::Now;
+        }
+        if self.engine.lock().unwrap().is_none() {
+            let shared = self.clone();
+            std::thread::spawn(move || stop(&shared));
+        }
+        Closing::AfterTheGame
     }
 
     fn check_cancelled(&self) -> Result<(), String> {
         if self.cancelled.load(Ordering::SeqCst) { Err(download::STOPPED.into()) } else { Ok(()) }
     }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Closing {
+    Now,
+    AfterTheGame,
 }
 
 pub struct Held(Arc<Shared>);
@@ -144,12 +172,24 @@ pub fn wants_dlss(cfg: &Config, specs: &system::Specs) -> bool {
     matches!(cfg.options.upscaler.as_str(), "auto" | "dlss") && rtx_series(specs).is_some()
 }
 
+pub fn wants_dlss_frames(cfg: &Config, specs: &system::Specs) -> bool {
+    let o = &cfg.options;
+    o.frame_gen == "dlss" && o.upscaler != "off" && rtx_series(specs).is_some_and(|s| s >= 4)
+}
+
+pub fn nvidia_timing(cfg: &Config, specs: &system::Specs) -> bool {
+    match rtx_series(specs) {
+        Some(3) => cfg.options.frame_gen == "dlss" && wants_dlss(cfg, specs),
+        _ => wants_dlss_frames(cfg, specs) && cfg.options.frame_pacing != "leila",
+    }
+}
+
 pub fn wants_mfg_unlocker(cfg: &Config, specs: &system::Specs) -> bool {
     let o = &cfg.options;
-    wants_dlss(cfg, specs)
-        && o.frame_gen == "dlss"
+    o.frame_gen == "dlss"
+        && o.upscaler != "off"
         && match rtx_series(specs) {
-            Some(3) => true,
+            Some(3) => wants_dlss(cfg, specs),
             Some(4) => o.frame_gen_x > 2 && o.frame_pacing != "leila",
             _ => false,
         }
@@ -159,8 +199,50 @@ pub fn wants_xess(cfg: &Config) -> bool {
     cfg.options.upscaler == "xess"
 }
 
+pub fn xess_frames_block(specs: &system::Specs) -> Option<&'static str> {
+    if !specs.gpu.as_ref().is_some_and(crate::hardware::xess_frames_card) {
+        Some("card")
+    } else if specs.os_build < 19043 {
+        Some("windows")
+    } else {
+        None
+    }
+}
+
+pub fn wants_xess_frames(cfg: &Config, specs: &system::Specs) -> bool {
+    let o = &cfg.options;
+    o.frame_gen == "xess" && o.upscaler != "off" && xess_frames_block(specs).is_none()
+}
+
+pub fn loads_xess_frames(cfg: &Config, specs: &system::Specs) -> bool {
+    wants_xess_frames(cfg, specs) && prereqs::runs_xess_frames()
+}
+
+fn after_game(before: &crate::config::Options, mut next: crate::config::Options, specs: &system::Specs) -> crate::config::Options {
+    let rtx = rtx_series(specs).is_some_and(|s| s >= 4);
+    if before.frame_gen != "dlss" && next.frame_gen == "dlss" && !rtx {
+        next.frame_gen = "fsr".into();
+    }
+    if next.frame_gen != before.frame_gen || next.frame_gen_x != before.frame_gen_x {
+        let intel = specs.gpu.as_ref().is_some_and(intel_arc);
+        next.frame_gen_x = match next.frame_gen.as_str() {
+            "fsr" if next.fsr_multi && next.frame_gen_x == 4 => 4,
+            "fsr" | "ditto" => 2,
+            "xess" => next.frame_gen_x.min(if intel { 4 } else { 2 }),
+            _ => next.frame_gen_x,
+        };
+    }
+    next
+}
+
 pub fn xess_dir(cfg: &Config) -> PathBuf {
     cfg.install_dir.join("xess")
+}
+
+const DITTO_DLL: &str = "amd_fidelityfx_dx12.dll";
+
+pub fn ditto_dir(cfg: &Config) -> Option<PathBuf> {
+    [cfg.install_dir.clone(), engine::dir(&cfg.install_dir)].into_iter().map(|d| d.join("dittosr")).find(|d| d.join(DITTO_DLL).is_file())
 }
 
 pub fn mfg_unlocker_dir(cfg: &Config) -> PathBuf {
@@ -168,7 +250,7 @@ pub fn mfg_unlocker_dir(cfg: &Config) -> PathBuf {
 }
 
 fn mfg_unlocker_dll(cfg: &Config, specs: &system::Specs) -> Option<PathBuf> {
-    if !wants_mfg_unlocker(cfg, specs) || upscaler(cfg, specs) != "dlss" {
+    if !wants_mfg_unlocker(cfg, specs) || !download::streamline_ready(&streamline_dir(cfg)) {
         return None;
     }
     download::mfg_unlocker_ready(&mfg_unlocker_dir(cfg))
@@ -178,7 +260,7 @@ pub fn upscaler(cfg: &Config, specs: &system::Specs) -> &'static str {
     match cfg.options.upscaler.as_str() {
         "off" => "off",
         "fsr" => "fsr",
-        "xess" if download::xess_ready(&xess_dir(cfg)) => "xess",
+        "xess" if xess::packaged() || download::xess_ready(&xess_dir(cfg)) => "xess",
         _ if wants_dlss(cfg, specs) && download::streamline_ready(&streamline_dir(cfg)) => "dlss",
         _ => "fsr",
     }
@@ -196,18 +278,46 @@ pub fn render_scale(mode: &str) -> &'static str {
     }
 }
 
+pub fn intel_arc(gpu: &system::Gpu) -> bool {
+    gpu.vendor == "Intel" && gpu.name.to_lowercase().contains("arc")
+}
+
 pub fn wide_screen(screen: (u32, u32)) -> bool {
     screen.0 > screen.1 * 2
 }
 
-fn screen_size(screen: (u32, u32)) -> &'static str {
+pub fn screen_size(screen: (u32, u32)) -> &'static str {
     let sizes: &[(u32, u32, &'static str)] = if wide_screen(screen) {
-        &[(5120, 1440, "5120x1440"), (3440, 1440, "3440x1440")]
+        &[
+            (5120, 1440, "5120x1440"),
+            (3840, 1600, "3840x1600"),
+            (3440, 1440, "3440x1440"),
+            (3840, 1200, "3840x1200"),
+            (3840, 1080, "3840x1080"),
+            (2560, 1080, "2560x1080"),
+            (1920, 800, "1920x800"),
+        ]
     } else {
         &[(3840, 2160, "3840x2160"), (2560, 1440, "2560x1440"), (1920, 1080, "1920x1080")]
     };
-    let smallest = if wide_screen(screen) { "1920x1080" } else { "1280x720" };
-    sizes.iter().find(|(w, h, _)| screen.0 >= *w && screen.1 >= *h).map_or(smallest, |s| s.2)
+    let shape = |w: u32, h: u32| (w * 20 + h / 2) / h;
+    let own = shape(screen.0, screen.1.max(1));
+    let fits = sizes.iter().filter(|(w, h, _)| screen.0 >= *w && screen.1 >= *h);
+    let best = fits.min_by_key(|(w, h, _)| (if wide_screen(screen) { shape(*w, *h).abs_diff(own).saturating_sub(1) } else { 0 }, u32::MAX - w * h));
+    best.map_or(if wide_screen(screen) { "1920x1080" } else { "1280x720" }, |s| s.2)
+}
+
+pub fn same_screen(o: &mut crate::config::Options, screen: (u32, u32)) {
+    if o.resolution != "auto" || !wide_screen(screen) {
+        return;
+    }
+    let before = [(5120, 1440, "5120x1440"), (3440, 1440, "3440x1440")]
+        .into_iter()
+        .find(|(w, h, _)| screen.0 >= *w && screen.1 >= *h)
+        .map_or("1080", |s| s.2);
+    if resolution(before) != screen_size(screen) {
+        o.resolution = before.into();
+    }
 }
 
 pub fn resolution(choice: &str) -> &'static str {
@@ -217,6 +327,12 @@ pub fn resolution(choice: &str) -> &'static str {
         "1440" | "1080to1440" => "2560x1440",
         "3440x1440" => "3440x1440",
         "5120x1440" => "5120x1440",
+        "3840x1200" => "3840x1200",
+        "3840x1600" => "3840x1600",
+        "3840x1080" => "3840x1080",
+        "2560x1080" => "2560x1080",
+        "1920x800" => "1920x800",
+        "936" => "1664x936",
         "4k" => "3840x2160",
         _ => "1920x1080",
     }
@@ -228,24 +344,46 @@ pub struct Mode {
     pub kind: &'static str,
     pub times: Option<u32>,
     pub pending: bool,
+    pub why: Option<&'static str>,
 }
 
 pub fn mode(cfg: &Config, specs: &system::Specs) -> Mode {
     let up = upscaler(cfg, specs);
     let o = &cfg.options;
     let unlocker = mfg_unlocker_dll(cfg, specs).is_some();
-    let pending = (wants_dlss(cfg, specs) && up != "dlss") || (wants_xess(cfg) && up != "xess") || (up == "dlss" && wants_mfg_unlocker(cfg, specs) && !unlocker);
+    let xess_frames = loads_xess_frames(cfg, specs);
+    let xess_files = xess::packaged() || download::xess_frames_ready(&xess_dir(cfg));
+    let nvidia_files = download::streamline_ready(&streamline_dir(cfg));
+    let dlss_frames = wants_dlss_frames(cfg, specs);
+    let ditto = o.frame_gen == "ditto" && ditto_dir(cfg).is_some();
+    let why = match o.frame_gen.as_str() {
+        _ if o.upscaler == "off" => None,
+        "xess" if !(xess_frames && xess_files) => xess_frames_block(specs).or(Some(if xess_frames { "files" } else { "runtime" })),
+        "ditto" if !ditto => Some("ditto"),
+        _ => None,
+    };
+    let pending = (xess_frames && !xess_files) || (dlss_frames && !nvidia_files) || (wants_dlss(cfg, specs) && up != "dlss") || (wants_xess(cfg) && up != "xess") || (nvidia_files && wants_mfg_unlocker(cfg, specs) && !unlocker);
     if up == "off" || o.frame_gen == "off" {
-        return Mode { up, kind: "off", times: None, pending };
+        return Mode { up, kind: "off", times: None, pending, why };
     }
-    if o.frame_gen == "dlss" && up == "dlss" && rtx_series(specs).is_some_and(|s| s >= 4) {
-        return Mode { up, kind: "dlss", times: Some(o.frame_gen_x.clamp(2, 4)), pending };
+    if xess_frames && xess_files {
+        let intel = specs.gpu.as_ref().is_some_and(intel_arc);
+        return Mode { up, kind: "xess", times: Some(if intel { o.frame_gen_x.clamp(2, 4) } else { 2 }), pending, why };
     }
-    if unlocker {
-        return Mode { up, kind: "dlss", times: Some(o.frame_gen_x.clamp(2, 4)), pending };
+    if (dlss_frames && nvidia_files) || unlocker {
+        return Mode { up, kind: "dlss", times: Some(o.frame_gen_x.clamp(2, 6)), pending, why };
     }
-    Mode { up, kind: "fsr", times: Some(2), pending }
+    if o.frame_gen == "mvfg" {
+        return Mode { up, kind: "mvfg", times: Some(o.frame_gen_x.clamp(2, 6)), pending, why };
+    }
+    if ditto {
+        return Mode { up, kind: "ditto", times: Some(2), pending, why };
+    }
+    let four = o.frame_gen == "fsr" && o.fsr_multi && o.frame_gen_x == 4;
+    Mode { up, kind: "fsr", times: Some(if four { 4 } else { 2 }), pending, why }
 }
+
+const CONTROLLERS: &str = "controller-remaps.ini";
 
 pub fn controls_ini(cfg: &Config) -> PathBuf {
     let data = cfg.data_dir().join("7952987A").join("controls.ini");
@@ -253,6 +391,22 @@ pub fn controls_ini(cfg: &Config) -> PathBuf {
         .into_iter()
         .find(|p| p.is_file())
         .unwrap_or(data)
+}
+
+pub fn keep_controls(cfg: &Config) {
+    let kept = controls_ini(cfg);
+    if kept.is_file() {
+        return;
+    }
+    let builds = std::fs::read_dir(cfg.install_dir.join("engines")).into_iter().flatten().flatten().map(|d| d.path().join("controls.ini"));
+    let newest = builds.filter(|p| p.is_file()).max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok());
+    let Some(found) = newest else { return };
+    let _ = kept.parent().map(std::fs::create_dir_all);
+    let pads = (found.with_file_name(CONTROLLERS), kept.with_file_name(CONTROLLERS));
+    if pads.0.is_file() && !pads.1.exists() {
+        let _ = std::fs::copy(&pads.0, &pads.1);
+    }
+    let _ = std::fs::copy(found, kept);
 }
 
 pub fn places(cfg: &Config, specs: &system::Specs) -> Vec<(String, String)> {
@@ -268,9 +422,15 @@ pub fn places(cfg: &Config, specs: &system::Specs) -> Vec<(String, String)> {
         env.push(("LEILA_DLSS_PATH".to_string(), path(sl.clone())));
         env.push(("LEILA_STREAMLINE_DIR".to_string(), path(sl)));
     }
+    if let Some(file) = crate::latewarp::chosen(cfg) {
+        env.push(("LEILA_FRAMEWARP_DLL".to_string(), path(file)));
+    }
     let xe = xess_dir(cfg);
-    if download::xess_ready(&xe) {
+    if download::xess_ready(&xe) || download::xess_frames_ready(&xe) {
         env.push(("LEILA_XESS_PATH".to_string(), path(xe)));
+    }
+    if let Some(ditto) = ditto_dir(cfg) {
+        env.push(("LEILA_DITTOSR_PATH".to_string(), path(ditto)));
     }
     if let Some(dll) = mfg_unlocker_dll(cfg, specs) {
         env.push(("LEILA_MFG_UNLOCKER_DLL".to_string(), path(dll)));
@@ -285,68 +445,12 @@ pub fn switches(cfg: &Config, specs: &system::Specs) -> Vec<(String, String)> {
     let o = &cfg.options;
     let mut out: Vec<(String, String)> = Vec::new();
     let mut set = |k: &str, v: String| out.push((k.to_string(), v));
-    let flag = |on: bool| if on { "1".to_string() } else { "0".to_string() };
     let active = mode(cfg, specs);
-    set("LEILA_RESOLUTION", resolution(&o.resolution).into());
-    set("LEILA_FRAME_RATE", if o.fps_cap == 0 { "1000".into() } else { o.fps_cap.clamp(20, 240).to_string() });
-    set("LEILA_UPSCALER", active.up.into());
-    if active.up != "off" {
-        set("LEILA_UPSCALER_SCALE", render_scale(&o.dlss).into());
-        let s = o.sharpening.clamp(0.0, 1.0);
-        set("LEILA_SHARPENING", if s < 0.05 { "off".into() } else { format!("{s:.1}") });
+    if active.up == "dlss" && o.dlss_log {
+        set("LEILA_DLSS_LOG", "1".into());
     }
-    if active.up == "dlss" {
-        if o.dlss_model == "classic" {
-            set("LEILA_DLSS_PRESET", "E".into());
-        } else if matches!(o.dlss_model.as_str(), "J" | "K" | "L" | "M") {
-            set("LEILA_DLSS_PRESET", o.dlss_model.clone());
-        }
-        if o.dlss_log {
-            set("LEILA_DLSS_LOG", "1".into());
-        }
-    }
-    match (active.kind, active.times) {
-        ("dlss", Some(n)) => {
-            set("LEILA_FG_BACKEND", if o.frame_pacing == "leila" && rtx_series(specs) != Some(3) { "ngx".into() } else { "streamline".into() });
-            if (n > 2 && rtx_series(specs) == Some(4)) || rtx_series(specs) == Some(3) {
-                set("LEILA_MFG_UNLOCKER", "1".into());
-            }
-            set("LEILA_FRAME_GENERATION", n.to_string());
-        }
-        (_, Some(n)) => {
-            set("LEILA_FRAME_GENERATOR", "fsr".into());
-            set("LEILA_FRAME_GENERATION", n.to_string());
-        }
-        _ => set("LEILA_FRAME_GENERATION", "0".into()),
-    }
-    set("LEILA_TEXTURE_DETAIL", o.texture_detail.min(2).to_string());
-    if nvidia(specs).is_some() && matches!(o.reflex.as_str(), "off" | "on" | "boost") {
-        set("LEILA_REFLEX", o.reflex.clone());
-    }
-    set("LEILA_MOD_MENU", flag(o.mod_menu));
-    set("LEILA_DISCORD", flag(o.discord));
-    if o.discord {
-        set("LEILA_DISCORD_APP_ID", DISCORD_APP.into());
-    }
-    if o.hdr {
-        set("LEILA_HDR", "1".into());
-        set("LEILA_HDR_PAPER_WHITE", o.paper_white.clamp(80, 500).to_string());
-    }
-    set("LEILA_DISPLAY_MODE", if o.fullscreen { "borderless" } else { "windowed" }.into());
-    if o.stretch {
-        set("LEILA_STRETCH", "1".into());
-    }
-    if matches!(o.overlay.as_str(), "mini" | "medium") {
-        set("LEILA_PERF_OVERLAY", o.overlay.clone());
-    }
-    if o.pipeline_wait > 0 {
-        set("LEILA_PIPELINE_WAIT_MS", o.pipeline_wait.min(16).to_string());
-    }
-    if o.skip_intro {
-        set("LEILA_SKIP_INTRO", "1".into());
-    }
-    if let Some(mb) = o.kept_mips_mb {
-        set("LEILA_KEPT_MIPS_MB", mb.to_string());
+    if active.kind == "dlss" && (rtx_series(specs) == Some(3) || (rtx_series(specs) == Some(4) && active.times > Some(2))) {
+        set("LEILA_MFG_UNLOCKER", "1".into());
     }
     if !o.mouse_keyboard {
         set("LEILA_CONTROLS", "pad".into());
@@ -358,28 +462,8 @@ pub fn switches(cfg: &Config, specs: &system::Specs) -> Vec<(String, String)> {
             set("LEILA_MOUSE_INVERT_Y", "1".into());
         }
     }
-    if matches!(o.prompts.as_str(), "playstation" | "xbox" | "keys") {
-        set("LEILA_PROMPTS", o.prompts.clone());
-    }
-    if matches!(o.haptics.as_str(), "0" | "1") {
-        set("LEILA_DS_HAPTICS", o.haptics.clone());
-    }
-    if matches!(o.touchpad.as_str(), "map" | "split" | "off") {
-        set("LEILA_DS_TOUCHPAD", o.touchpad.clone());
-    }
-    if !o.reverb {
-        set("LEILA_DSP_REVERB", "0".into());
-    }
-    if o.watchdog_off {
-        set("LEILA_TITLE_WATCHDOG", "0".into());
-    }
     let safe = o.fixes.get(switches::SAFE_PICTURE) == Some(&true);
     let left_out = |key: &str| safe && switches::SAFE_PICTURE_LEFT_OUT.contains(&key);
-    for (key, value) in crate::picture::switches(&o.graphics) {
-        if !left_out(key) {
-            set(key, value.into());
-        }
-    }
     for (key, value) in crate::enhancements::switches(cfg, specs) {
         if !out.iter().any(|(k, _)| *k == key) {
             out.push((key, value));
@@ -415,7 +499,11 @@ pub fn environment(cfg: &Config, specs: &system::Specs) -> Vec<(String, String)>
     let safe = on(switches::SAFE_PICTURE);
     let plain = safe || on(switches::PLAIN_SPEED);
     if plain {
-        env.retain(|(k, _)| k != switches::PLAIN_SPEED && !switches::PLAIN_SPEED_OFF.contains(&k.as_str()));
+        env.retain(|(k, _)| {
+            let k = k.as_str();
+            k != switches::PLAIN_SPEED && !switches::PLAIN_SPEED_OFF.contains(&k) && !switches::ON_IN_THE_ENGINE.contains(&k)
+        });
+        env.extend(switches::ON_IN_THE_ENGINE.iter().map(|k| (k.to_string(), "0".to_string())));
     }
     if safe {
         env.retain(|(k, _)| {
@@ -448,11 +536,46 @@ pub(crate) fn command(cfg: &Config, specs: &system::Specs, exe: &Path) -> Comman
     for (k, v) in environment(cfg, specs) {
         cmd.env(k, v);
     }
+    if let Some(card) = card_to_send(&system::used_card(), &system::cards()) {
+        cmd.env("LEILA_GRAPHICS_CARD", card);
+    }
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
 }
 
-const DISCORD_APP: &str = "1582344110738514103";
+fn card_to_send(used: &str, cards: &[(String, String)]) -> Option<String> {
+    (cards.len() > 1 && cards.iter().any(|(id, _)| id == used)).then(|| used.to_owned())
+}
+
+pub fn compared(cfg: &Config) -> Option<String> {
+    let data = cfg.data_dir();
+    let dir = crate::share::title_dir(&data).unwrap_or_else(|_| data.join("7952987A"));
+    compared_line(&std::fs::read_to_string(dir.join("compare.txt")).ok()?)
+}
+
+fn compared_line(text: &str) -> Option<String> {
+    let line = text.lines().next()?.trim();
+    (line.starts_with("Leila compare") && line.len() < 400).then(|| line.to_owned())
+}
+
+pub fn pack_logs(cfg: &Config, specs: &system::Specs) -> Result<String, String> {
+    let exe = engine::exe(&cfg.install_dir);
+    if !exe.is_file() {
+        return Err("Press Play once first. After that, Leila can pack the logs.".into());
+    }
+    let out = command(cfg, specs, &exe).args(["zip-logs", "--support", "--folder"]).arg(cfg.logs_dir()).arg("--out").arg(cfg.logs_dir()).output().map_err(|e| format!("Could not pack the logs. {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let file = text.lines().rev().find_map(packed).filter(|p| out.status.success() && Path::new(p).is_file());
+    let file = file.ok_or("Could not pack the logs. Open the logs folder and send the newest file instead.")?;
+    let _ = tauri_plugin_opener::reveal_item_in_dir(file);
+    Ok(file.to_owned())
+}
+
+fn packed(line: &str) -> Option<&str> {
+    line.trim().strip_prefix("Logs zipped (")?.split_once("): ").map(|(_, path)| path)
+}
+
+pub const DISCORD_APP: &str = "1582344110738514103";
 const LOGS_KEPT: usize = 8;
 
 fn log_kind(name: &str) -> Option<&str> {
@@ -503,20 +626,22 @@ fn log_file(cfg: &Config, kind: &str) -> Result<(std::path::PathBuf, std::fs::Fi
     Ok((path, file))
 }
 
-struct Hidden<'a>(&'a AppHandle);
+struct Hidden<'a>(&'a AppHandle, &'a Shared);
 
 impl<'a> Hidden<'a> {
-    fn new(app: &'a AppHandle) -> Self {
+    fn new(app: &'a AppHandle, shared: &'a Shared) -> Self {
         if let Some(w) = app.get_webview_window("main") {
             let _ = w.hide();
         }
-        Hidden(app)
+        Hidden(app, shared)
     }
 }
 
 impl Drop for Hidden<'_> {
     fn drop(&mut self) {
-        front::show(self.0);
+        if !self.1.leaving.load(Ordering::SeqCst) {
+            front::show(self.0);
+        }
     }
 }
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -796,6 +921,10 @@ pub fn engine_running(exe: &Path) -> bool {
     !engine_pids(exe).is_empty() || game_running()
 }
 
+pub fn runs(pid: u32, exe: &Path) -> bool {
+    engine_pids(exe).contains(&pid)
+}
+
 fn last_exit(exe: &Path) -> Option<i32> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE};
@@ -826,7 +955,15 @@ fn started(cfg: &Config) {
     }
 }
 
-fn play(app: &AppHandle, shared: &Shared, cfg: &Config, specs: &system::Specs, game_dir: &Path) -> Result<(), Failure> {
+pub(crate) fn worth_asking(exit: Option<i32>, ran: Duration) -> bool {
+    exit == Some(0) && ran >= Duration::from_secs(300)
+}
+
+pub(crate) fn may_ask(cfg: &Config, now: Option<best::Wish>, ran: Option<best::Wish>) -> bool {
+    ran.is_some() && ran == now && cfg.run_asked < best::QUESTIONS
+}
+
+fn play(app: &AppHandle, shared: &Shared, cfg: &Config, specs: &system::Specs, game_dir: &Path, unwritten: one_setting::Unwritten) -> Result<(), Failure> {
     let exe = engine::exe(&cfg.install_dir);
     let backup = crate::share::auto_backup(&cfg.data_dir());
     shared.backup_failed.store(backup.is_err(), Ordering::SeqCst);
@@ -839,7 +976,10 @@ fn play(app: &AppHandle, shared: &Shared, cfg: &Config, specs: &system::Specs, g
     let (game_log, log) = log_file(cfg, "game")?;
     let err = log.try_clone().map_err(|e| e.to_string())?;
     let mut cmd = command(cfg, specs, &exe);
-    cmd.args(args(cfg, &game_dir.join(GAME_EXE))).stdin(Stdio::null()).stdout(Stdio::from(log)).stderr(Stdio::from(err));
+    cmd.env("LEILA_DISCORD_APP_ID", DISCORD_APP);
+    cmd.envs(unwritten.variables);
+    cmd.args(args(cfg, &game_dir.join(GAME_EXE))).args(unwritten.args).stdin(Stdio::null()).stdout(Stdio::from(log)).stderr(Stdio::from(err));
+    let _hdr = cfg.options.hdr.then(|| hdr::turn_on(&Config::folder(), &exe));
     let mut slot = shared.child.lock().unwrap();
     shared.check_cancelled()?;
     let child = cmd.spawn().map_err(|e| {
@@ -849,7 +989,7 @@ fn play(app: &AppHandle, shared: &Shared, cfg: &Config, specs: &system::Specs, g
     *slot = Some(child);
     drop(slot);
     *shared.engine.lock().unwrap() = Some(exe.clone());
-    let _hidden = Hidden::new(app);
+    let _hidden = Hidden::new(app, shared);
     emit_status(app, "running", "Playing");
     let began = Instant::now();
     let mut marked = false;
@@ -889,7 +1029,10 @@ fn play(app: &AppHandle, shared: &Shared, cfg: &Config, specs: &system::Specs, g
     match exit {
         Some(EXIT_UNSUPPORTED_GPU) => Err(unsupported_gpu(specs, &game_log)),
         Some(code) if code != 0 => Err(closed(code, starting)),
-        _ => Ok(()),
+        _ => {
+            *shared.ran.lock().unwrap() = worth_asking(exit, ran).then(|| presets::status(cfg, specs).best).flatten();
+            Ok(())
+        }
     }
 }
 
@@ -906,6 +1049,13 @@ pub fn run(app: AppHandle, shared: Arc<Shared>) {
     }
     *shared.engine.lock().unwrap() = None;
     *shared.busy.lock().unwrap() = false;
+    shared.playing.store(false, Ordering::SeqCst);
+    if shared.leaving.swap(false, Ordering::SeqCst) {
+        if cancelled || result.is_ok() {
+            return app.exit(0);
+        }
+        front::show(&app);
+    }
     match result {
         _ if cancelled => emit_status(&app, "idle", "Cancelled"),
         Ok(()) => emit_status(&app, "idle", "Ready"),
@@ -950,17 +1100,50 @@ fn finish(cmd: &mut Command, shared: &Shared) -> Result<(bool, String), Failure>
     }
 }
 
+pub fn with_game_choices(sent: Options) -> Options {
+    let shown = Config::load().options;
+    let now = keep_picture().options;
+    crate::config::laid_over(&shown, sent, &now)
+}
+
+pub fn keep_after_the_game(app: &AppHandle) {
+    let mut ended = 0;
+    while ended < 2 {
+        std::thread::sleep(Duration::from_secs(2));
+        ended = if game_running() { 0 } else { ended + 1 };
+    }
+    keep_picture();
+    if !*app.state::<Arc<Shared>>().busy.lock().unwrap() {
+        emit_status(app, "idle", "Ready");
+    }
+}
+
+static KEEPING: Mutex<()> = Mutex::new(());
+
 pub fn keep_picture() -> Config {
+    let _one = KEEPING.lock().unwrap_or_else(|e| e.into_inner());
     let cfg = Config::load();
-    if game_settings::changed_in_game(&cfg.data_dir(), &cfg.options).is_none() {
+    let data = cfg.data_dir();
+    if one_setting::taken(&data, &cfg.options).is_none() && game_settings::changed_in_game(&data, &cfg.options).is_none() {
         return cfg;
     }
+    system::follow_card(&data);
+    let specs = system::specs();
+    let mut taken = None;
     let saved = Config::update(|c| {
-        if let Some(next) = game_settings::changed_in_game(&c.data_dir(), &c.options) {
+        if let Some(next) = game_settings::changed_in_game(&data, &c.options) {
             c.set_options(next);
+        }
+        taken = one_setting::taken(&data, &c.options);
+        if let Some(t) = &mut taken {
+            t.options = after_game(&c.options, t.options.clone(), &specs);
+            c.set_options(t.options.clone());
         }
     });
     let Ok(kept) = saved else { return cfg };
+    if let Some(t) = &taken {
+        let _ = one_setting::agree(&data, t);
+    }
     let _ = game_settings::apply(&kept.data_dir(), &kept.options);
     kept
 }
@@ -979,6 +1162,7 @@ fn steps(app: &AppHandle, shared: &Shared) -> Result<(), Failure> {
             Failure::new("running", "The game is already running.")
         });
     }
+    system::follow_card(&cfg.data_dir());
     let specs = system::specs();
     emit_status(app, "preparing", "Getting ready");
     prune_logs(&cfg);
@@ -989,6 +1173,7 @@ fn steps(app: &AppHandle, shared: &Shared) -> Result<(), Failure> {
             return Err(Failure::new("other", message));
         }
     }
+    let cfg = keep_picture();
 
     emit_progress(app, "engine", "Installing the game engine", String::new(), 0, 0);
     engine::unpack(&cfg.install_dir)?;
@@ -998,7 +1183,7 @@ fn steps(app: &AppHandle, shared: &Shared) -> Result<(), Failure> {
 
     shared.check_cancelled()?;
     let sl = streamline_dir(&cfg);
-    if wants_dlss(&cfg, &specs) && download::streamline_wanted(&sl) {
+    if (wants_dlss(&cfg, &specs) || wants_dlss_frames(&cfg, &specs)) && download::streamline_wanted(&sl) {
         emit_progress(app, "download", "Downloading NVIDIA DLSS files", "Connecting".into(), 0, 0);
         let mut report = |got: u64, total: u64| {
             emit_progress(app, "download", "Downloading NVIDIA DLSS files", format!("{} of {}", mb(got), mb(total)), got, total);
@@ -1039,16 +1224,25 @@ fn steps(app: &AppHandle, shared: &Shared) -> Result<(), Failure> {
     }
 
     let xe = xess_dir(&cfg);
-    if wants_xess(&cfg) && !download::xess_ready(&xe) {
+    let frames = loads_xess_frames(&cfg, &specs);
+    if let Err(e) = if wants_xess(&cfg) || frames { xess::place(&xe) } else { Ok(()) } {
+        journal::note(&logs, &format!("the XeSS files could not be unpacked: {e}"));
+    }
+    if (wants_xess(&cfg) && !download::xess_ready(&xe)) || (frames && !download::xess_frames_ready(&xe)) {
         emit_progress(app, "download", "Downloading Intel XeSS files", "Connecting".into(), 0, 0);
         let mut report = |got: u64, total: u64| {
             emit_progress(app, "download", "Downloading Intel XeSS files", format!("{} of {}", mb(got), mb(total)), got, total);
             !shared.cancelled.load(Ordering::SeqCst)
         };
-        if let Err(e) = download::xess(&xe, &mut report) {
+        if let Err(e) = download::xess(&xe, frames, &mut report) {
             shared.check_cancelled()?;
             journal::note(&logs, &format!("download failed, XeSS files: {e}"));
-            emit_progress(app, "download", "XeSS files could not be downloaded, so FSR is used this time", e, 0, 0);
+            let title = if frames && (!wants_xess(&cfg) || download::xess_ready(&xe)) {
+                "XeSS frame generation could not be downloaded, so FSR adds the frames this time"
+            } else {
+                "XeSS files could not be downloaded, so FSR is used this time"
+            };
+            emit_progress(app, "download", title, e, 0, 0);
         }
     }
 
@@ -1073,14 +1267,29 @@ fn steps(app: &AppHandle, shared: &Shared) -> Result<(), Failure> {
     if let Err(e) = game_settings::apply(&cfg.data_dir(), &cfg.options) {
         journal::note(&logs, &format!("game settings could not be written: {e}"));
     }
+    let run = one_setting::Run::of(&cfg, &specs);
+    let unwritten = match one_setting::write(&cfg.data_dir(), &cfg.options, Some(&run)) {
+        Ok(()) => one_setting::Unwritten::default(),
+        Err(e) => {
+            journal::note(&logs, &format!("the choices shared with the F1 menu could not be written, so they are sent for this run: {e}"));
+            one_setting::for_this_run(&cfg.data_dir(), &cfg.options, &run)
+        }
+    };
 
     shared.check_cancelled()?;
     let _ = app.emit("launch-mode", mode(&cfg, &specs));
     emit_progress(app, "game", "Starting the game", String::new(), 0, 0);
-    let played = play(app, shared, &cfg, &specs, &game_dir);
+    let played = play(app, shared, &cfg, &specs, &game_dir, unwritten);
     if !game_running() {
         let cfg = keep_picture();
         let _ = game_settings::apply(&cfg.data_dir(), &cfg.options);
+        let mut ran = shared.ran.lock().unwrap();
+        let ask = ran.is_some() && may_ask(&cfg, presets::status(&cfg, &specs).best, *ran);
+        if !ask || Config::update(|c| c.run_asked += 1).is_err() {
+            *ran = None;
+        }
+    } else {
+        *shared.ran.lock().unwrap() = None;
     }
     played
 }
@@ -1112,12 +1321,22 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
+    fn the_packed_file_is_read_from_the_last_line() {
+        assert_eq!(packed("Logs zipped (12 KB): C:/Leila/logs/a (1): b.zip\r"), Some("C:/Leila/logs/a (1): b.zip"));
+        assert_eq!(packed("nothing"), None);
+    }
+
+    #[test]
     fn my_screen_picks_a_size_the_screen_can_show() {
         for (screen, size) in [
             ((3440, 1440), "3440x1440"),
-            ((3840, 1600), "3440x1440"),
+            ((3840, 1600), "3840x1600"),
+            ((5120, 2160), "3840x1600"),
+            ((3840, 1080), "3840x1080"),
+            ((3840, 1200), "3840x1200"),
+            ((1920, 800), "1920x800"),
             ((5120, 1440), "5120x1440"),
-            ((2560, 1080), "1920x1080"),
+            ((2560, 1080), "2560x1080"),
             ((3840, 2160), "3840x2160"),
             ((2560, 1600), "2560x1440"),
             ((1920, 1200), "1920x1080"),
@@ -1298,7 +1517,7 @@ mod tests {
     }
 
     fn env(cfg: &Config, s: &system::Specs) -> HashMap<String, String> {
-        environment(cfg, s).into_iter().collect()
+        one_setting::whole(cfg, s).into_iter().collect()
     }
 
     fn nv_cfg(name: &str) -> Config {
@@ -1356,14 +1575,24 @@ mod tests {
             off.options.fixes.insert(switches::PLAIN_SPEED.into(), true);
             let mut wanted = usual.clone();
             wanted.retain(|k, _| !switches::PLAIN_SPEED_OFF.contains(&k.as_str()));
+            wanted.extend(switches::ON_IN_THE_ENGINE.iter().map(|k| (k.to_string(), "0".to_string())));
             assert_eq!(env(&off, &pc), wanted, "{card}");
+            off.options.fixes.insert("LEILA_MESH_LEAN".into(), true);
+            off.options.fixes.insert("LEILA_CARD_WINDOW".into(), true);
+            assert_eq!(env(&off, &pc), wanted, "{card}");
+            let mut sent: Vec<String> = environment(&off, &pc).into_iter().map(|(k, _)| k).collect();
+            let all = sent.len();
+            sent.sort();
+            sent.dedup();
+            assert_eq!(sent.len(), all, "{card}: a switch is sent twice");
             for both in [false, true] {
                 let mut safe = cfg.clone();
                 safe.options.fixes.insert(switches::SAFE_PICTURE.into(), true);
                 safe.options.fixes.insert(switches::PLAIN_SPEED.into(), both);
                 let safe = env(&safe, &pc);
                 assert!(!safe.contains_key(switches::PLAIN_SPEED) && !safe.contains_key(switches::SAFE_PICTURE));
-                assert!(switches::PLAIN_SPEED_OFF.iter().all(|k| !safe.contains_key(*k)), "{card}");
+                assert!(switches::PLAIN_SPEED_OFF.iter().all(|k| safe.get(*k).is_none_or(|v| v == "0")), "{card}");
+                assert!(switches::ON_IN_THE_ENGINE.iter().all(|k| safe.get(*k).is_some_and(|v| v == "0")), "{card}");
             }
         }
     }
@@ -1390,6 +1619,43 @@ mod tests {
             assert!(!e.contains_key(k), "{k}");
         }
         let _ = std::fs::remove_dir_all(&cfg.install_dir);
+    }
+
+    #[test]
+    fn a_frame_rate_limit_is_held_and_no_limit_sends_nothing_more() {
+        let mut cfg = nv_cfg("limit");
+        let pc = specs("NVIDIA GeForce RTX 2060 SUPER");
+        assert!(!env(&cfg, &pc).contains_key("LEILA_FRAME_CAP_PACE"));
+        for limit in [20, 30, 40, 45, 60, 90, 120] {
+            cfg.options.fps_cap = limit;
+            cfg.options.validate().unwrap();
+            let e = env(&cfg, &pc);
+            assert_eq!((e["LEILA_FRAME_RATE"].clone(), e["LEILA_FRAME_CAP_PACE"].as_str()), (limit.to_string(), "1"));
+        }
+    }
+
+    #[test]
+    fn automatic_texture_detail_goes_over_the_chosen_level() {
+        let mut cfg = nv_cfg("texture-auto");
+        let pc = specs("NVIDIA GeForce RTX 2060 SUPER");
+        cfg.options.texture_auto = true;
+        assert_eq!(env(&cfg, &pc)["LEILA_TEXTURE_DETAIL"], "auto");
+        cfg.options.texture_auto = false;
+        assert_eq!(env(&cfg, &pc)["LEILA_TEXTURE_DETAIL"], "1");
+        cfg.options.texture_near = true;
+        assert_eq!(env(&cfg, &pc)["LEILA_TEXTURE_DETAIL"], "full up close");
+    }
+
+    #[test]
+    fn options_shared_with_the_game_menu_are_never_sent() {
+        let mut cfg = nv_cfg("shared-options");
+        cfg.options.fps_cap = 40;
+        for card in ["NVIDIA GeForce RTX 2060 SUPER", "AMD Radeon RX 7800 XT"] {
+            let e = env(&cfg, &specs(card));
+            for key in ["LEILA_ANTILAG2", "LEILA_TURN_FIX", "LEILA_NO_LETTERBOX", "LEILA_GAME_LANGUAGE", "LEILA_ADS_SENS", "LEILA_FIRST_PERSON"] {
+                assert!(!e.contains_key(key), "{card} {key}");
+            }
+        }
     }
 
     #[test]
@@ -1452,6 +1718,22 @@ mod tests {
     }
 
     #[test]
+    fn the_used_card_is_sent_only_where_there_is_a_choice() {
+        let card = |id: &str| (id.to_string(), String::new());
+        assert_eq!(card_to_send("10de:1f06", &[card("10de:1f06")]), None);
+        assert_eq!(card_to_send("1002:73df", &[card("10de:1f06"), card("1002:73df")]).as_deref(), Some("1002:73df"));
+        assert_eq!(card_to_send("", &[card("10de:1f06"), card("1002:73df")]), None);
+    }
+
+    #[test]
+    fn only_a_line_of_the_comparison_is_shown() {
+        assert_eq!(compared_line("Leila compare | uploads\r\nmore\r\n").as_deref(), Some("Leila compare | uploads"));
+        assert_eq!(compared_line("something else"), None);
+        assert_eq!(compared_line(""), None);
+        assert_eq!(compared_line(&format!("Leila compare {}", "x".repeat(500))), None);
+    }
+
+    #[test]
     fn water_direct_uses_vendor_only() {
         let cfg = nv_cfg("water-vendor");
         for (name, integrated) in [
@@ -1478,7 +1760,7 @@ mod tests {
         cfg.options.upscaler = "xess".into();
         cfg.options.frame_gen = "dlss".into();
         assert!(cfg.options.validate().is_ok());
-        let card = specs("NVIDIA GeForce RTX 4070");
+        let card = specs("NVIDIA GeForce RTX 2060 SUPER");
         let _ = std::fs::remove_dir_all(xess_dir(&cfg));
         let e = env(&cfg, &card);
         assert_eq!(e["LEILA_UPSCALER"], "fsr");
@@ -1488,6 +1770,170 @@ mod tests {
         assert_eq!((e["LEILA_UPSCALER"].as_str(), e["LEILA_FRAME_GENERATOR"].as_str()), ("xess", "fsr"));
         assert!(e.contains_key("LEILA_XESS_PATH") && e.contains_key("LEILA_UPSCALER_SCALE"));
         assert!(!e.contains_key("LEILA_DLSS_PRESET") && !mode(&cfg, &card).pending);
+        std::fs::remove_dir_all(xess_dir(&cfg)).unwrap();
+    }
+
+    #[test]
+    fn xess_frames_start_once_their_files_are_there() {
+        let mut cfg = nv_cfg("xess-frames");
+        cfg.options.upscaler = "fsr".into();
+        cfg.options.frame_gen = "xess".into();
+        cfg.options.frame_gen_x = 4;
+        assert!(cfg.options.validate().is_ok());
+        let card = specs("NVIDIA GeForce RTX 2060 SUPER");
+        let _ = std::fs::remove_dir_all(xess_dir(&cfg));
+        let e = env(&cfg, &card);
+        assert_eq!((e["LEILA_FRAME_GENERATOR"].as_str(), e["LEILA_FRAME_GENERATION"].as_str()), ("fsr", "2"));
+        assert!(!e.contains_key("LEILA_XESS_PATH") && mode(&cfg, &card).pending);
+        assert_eq!(mode(&cfg, &card).why, Some("files"));
+        download::fake_xess_frames(&xess_dir(&cfg));
+        let e = env(&cfg, &card);
+        assert_eq!((e["LEILA_UPSCALER"].as_str(), e["LEILA_FRAME_GENERATOR"].as_str(), e["LEILA_FRAME_GENERATION"].as_str()), ("fsr", "xess", "2"));
+        assert!(e.contains_key("LEILA_XESS_PATH") && !e.contains_key("LEILA_FG_BACKEND") && !mode(&cfg, &card).pending);
+        assert_eq!(mode(&cfg, &card).why, None);
+        let mut arc = specs("Intel(R) Arc(TM) B580 Graphics");
+        arc.gpu.as_mut().unwrap().vendor = "Intel".into();
+        assert_eq!(env(&cfg, &arc)["LEILA_FRAME_GENERATION"], "4");
+        cfg.options.upscaler = "off".into();
+        assert!(!wants_xess_frames(&cfg, &card));
+        assert_eq!(env(&cfg, &card)["LEILA_FRAME_GENERATION"], "0");
+        std::fs::remove_dir_all(xess_dir(&cfg)).unwrap();
+    }
+
+    #[test]
+    fn a_kind_picked_in_the_game_becomes_one_this_card_has() {
+        let base = crate::config::Options { frame_gen: "off".into(), upscaler: "auto".into(), ..Default::default() };
+        let picked = |kind: &str| crate::config::Options { frame_gen: kind.into(), frame_gen_x: 4, ..base.clone() };
+        let kept = |kind: &str, card: &str| after_game(&base, picked(kind), &specs(card)).frame_gen;
+        assert_eq!(kept("dlss", "NVIDIA GeForce RTX 4070"), "dlss");
+        assert_eq!(kept("dlss", "NVIDIA GeForce RTX 2060 SUPER"), "fsr");
+        assert_eq!(kept("xess", "NVIDIA GeForce RTX 2060 SUPER"), "xess");
+        let count = |kind: &str, card: &system::Specs| after_game(&base, picked(kind), card).frame_gen_x;
+        let rtx = specs("NVIDIA GeForce RTX 4070");
+        assert_eq!((count("dlss", &rtx), count("xess", &rtx), count("fsr", &rtx)), (4, 2, 2));
+        let mut arc = specs("Intel(R) Arc(TM) B580 Graphics");
+        arc.gpu.as_mut().unwrap().vendor = "Intel".into();
+        assert_eq!(count("xess", &arc), 4);
+    }
+
+    #[test]
+    fn four_times_with_fsr_needs_its_own_switch() {
+        let mut cfg = nv_cfg("fsr-four");
+        cfg.options.upscaler = "fsr".into();
+        cfg.options.frame_gen = "fsr".into();
+        cfg.options.frame_gen_x = 4;
+        let card = specs("NVIDIA GeForce RTX 2060 SUPER");
+        let count = |cfg: &Config| env(cfg, &card)["LEILA_FRAME_GENERATION"].clone();
+        assert_eq!(count(&cfg), "2");
+        cfg.options.fsr_multi = true;
+        assert_eq!((count(&cfg).as_str(), env(&cfg, &card)["LEILA_FSR_MULTI"].as_str()), ("4", "1"));
+        assert_eq!(env(&cfg, &card)["LEILA_FSR_MULTI_BESIDE"], "1");
+        assert_eq!(after_game(&crate::config::Options::default(), cfg.options.clone(), &card).frame_gen_x, 4);
+        cfg.options.frame_gen_x = 3;
+        assert_eq!(count(&cfg), "2");
+    }
+
+    #[test]
+    fn my_screen_keeps_the_size_that_a_saved_setup_had() {
+        for (screen, kept) in [((2560, 1080), "1080"), ((3840, 1600), "3440x1440"), ((5120, 2160), "5120x1440"), ((3440, 1440), "auto"), ((2560, 1440), "auto")] {
+            let mut o = crate::config::Options { resolution: "auto".into(), ..Default::default() };
+            same_screen(&mut o, screen);
+            assert_eq!(o.resolution, kept, "{screen:?}");
+            o.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_frame_warp_file_that_is_gone_is_not_handed_on() {
+        let mut cfg = nv_cfg("warp-gone");
+        cfg.warp_file = Some(std::env::temp_dir().join("leila-no-such-file.dll"));
+        assert!(!env(&cfg, &specs("NVIDIA GeForce RTX 2060 SUPER")).contains_key("LEILA_FRAMEWARP_DLL"));
+    }
+
+    #[test]
+    fn every_kind_of_the_menu_starts_from_the_launcher_too() {
+        let mut cfg = nv_cfg("frame-kinds");
+        let _ = std::fs::remove_dir_all(&cfg.install_dir);
+        let mut amd = specs("AMD Radeon RX 7800 XT");
+        amd.gpu.as_mut().unwrap().vendor = "AMD".into();
+        let sent = |cfg: &Config, card: &system::Specs| {
+            let e = env(cfg, card);
+            assert!(!e.contains_key("LEILA_FG_BACKEND"));
+            (e["LEILA_FRAME_GENERATOR"].clone(), e["LEILA_FRAME_GENERATION"].clone())
+        };
+        let want = |kind: &str, times: &str| (kind.to_string(), times.to_string());
+        cfg.options.frame_gen = "mvfg".into();
+        cfg.options.frame_gen_x = 5;
+        cfg.options.validate().unwrap();
+        assert_eq!(sent(&cfg, &amd), want("mvfg", "5"));
+        cfg.options.frame_gen = "ditto".into();
+        cfg.options.validate().unwrap();
+        assert_eq!((sent(&cfg, &amd), mode(&cfg, &amd).why), (want("fsr", "2"), Some("ditto")));
+        let dir = cfg.install_dir.join("dittosr");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(DITTO_DLL), "x").unwrap();
+        assert_eq!((sent(&cfg, &amd), mode(&cfg, &amd).why), (want("ditto", "2"), None));
+        assert_eq!(env(&cfg, &amd)["LEILA_DITTOSR_PATH"], dir.to_string_lossy());
+        std::fs::remove_dir_all(&cfg.install_dir).unwrap();
+    }
+
+    #[test]
+    fn dlss_frames_go_with_another_upscaler_on_cards_that_have_them() {
+        let mut cfg = nv_cfg("dlss-frames-fsr");
+        let _ = std::fs::remove_dir_all(&cfg.install_dir);
+        cfg.options.upscaler = "fsr".into();
+        cfg.options.frame_gen = "dlss".into();
+        cfg.options.frame_gen_x = 3;
+        let card = specs("NVIDIA GeForce RTX 5070");
+        assert_eq!((mode(&cfg, &card).kind, mode(&cfg, &card).pending), ("fsr", true));
+        download::fake_streamline(&streamline_dir(&cfg));
+        let m = mode(&cfg, &card);
+        assert_eq!((m.up, m.kind, m.times, m.pending), ("fsr", "dlss", Some(3), false));
+        assert!(nvidia_timing(&cfg, &card));
+        for old in ["NVIDIA GeForce RTX 2060 SUPER", "NVIDIA GeForce RTX 3080"] {
+            assert_eq!((mode(&cfg, &specs(old)).kind, nvidia_timing(&cfg, &specs(old))), ("fsr", false), "{old}");
+        }
+        std::fs::remove_dir_all(&cfg.install_dir).unwrap();
+    }
+
+    #[test]
+    fn every_count_of_the_card_reaches_the_game() {
+        let mut cfg = nv_cfg("mfg-six");
+        cfg.options.frame_gen = "dlss".into();
+        cfg.options.frame_gen_x = 6;
+        assert!(cfg.options.validate().is_ok());
+        let mut card = specs("NVIDIA GeForce RTX 5070");
+        card.gpu.as_mut().unwrap().vram_mb = 12_000;
+        let sl = streamline_dir(&cfg);
+        let _ = std::fs::remove_dir_all(&sl);
+        assert_eq!((mode(&cfg, &card).kind, mode(&cfg, &card).times), ("fsr", Some(2)));
+        download::fake_streamline(&sl);
+        assert_eq!((mode(&cfg, &card).kind, env(&cfg, &card)["LEILA_FRAME_GENERATION"].as_str()), ("dlss", "6"));
+        std::fs::remove_dir_all(&sl).unwrap();
+        cfg.options.frame_gen_x = 7;
+        assert!(cfg.options.validate().is_err());
+    }
+
+    #[test]
+    fn cards_and_windows_without_xess_frames_get_fsr() {
+        let mut cfg = nv_cfg("xess-frames-not");
+        cfg.options.frame_gen = "xess".into();
+        download::fake_xess_frames(&xess_dir(&cfg));
+        for (name, id) in [("Intel(R) Iris(R) Xe Graphics", 0), ("Intel(R) UHD Graphics 770", 0), ("Intel(R) HD Graphics 630", 0), ("Intel(R) Graphics", 0xA7AC)] {
+            let mut old = specs(name);
+            let gpu = old.gpu.as_mut().unwrap();
+            (gpu.vendor, gpu.device_id) = ("Intel".into(), id);
+            assert_eq!(env(&cfg, &old)["LEILA_FRAME_GENERATOR"], "fsr", "{name}");
+            assert_eq!((mode(&cfg, &old).why, mode(&cfg, &old).pending), (Some("card"), false), "{name}");
+        }
+        let mut new = specs("Intel(R) Graphics");
+        let gpu = new.gpu.as_mut().unwrap();
+        (gpu.vendor, gpu.device_id) = ("Intel".into(), 0xB080);
+        assert_eq!(env(&cfg, &new)["LEILA_FRAME_GENERATOR"], "xess");
+        let mut windows = specs("NVIDIA GeForce RTX 4070");
+        windows.os_build = 19042;
+        assert_eq!(env(&cfg, &windows)["LEILA_FRAME_GENERATOR"], "fsr");
+        assert_eq!(mode(&cfg, &windows).why, Some("windows"));
         std::fs::remove_dir_all(xess_dir(&cfg)).unwrap();
     }
 
@@ -1523,6 +1969,27 @@ mod tests {
         *shared.busy.lock().unwrap() = false;
         shared.begin().unwrap();
         assert!(shared.check_cancelled().is_ok());
+    }
+
+    #[test]
+    fn closing_waits_for_the_game_only_while_hdr_is_on() {
+        let shared = Arc::new(Shared::default());
+        assert_eq!(shared.close(true), Closing::Now);
+        let held = shared.hold().unwrap();
+        assert_eq!(shared.close(true), Closing::Now);
+        drop(held);
+        shared.begin().unwrap();
+        assert_eq!(shared.close(false), Closing::Now);
+        *shared.engine.lock().unwrap() = Some(PathBuf::from("no such engine"));
+        assert_eq!(shared.close(true), Closing::AfterTheGame);
+        assert!(shared.leaving.load(Ordering::SeqCst) && shared.check_cancelled().is_ok());
+        *shared.engine.lock().unwrap() = None;
+        assert_eq!(shared.close(true), Closing::AfterTheGame);
+        let began = Instant::now();
+        while shared.check_cancelled().is_ok() {
+            assert!(began.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
@@ -1587,6 +2054,29 @@ mod tests {
         assert!(!is_own_game(&install, &other) && !is_own_game(&install, &beside));
         assert!(!is_own_game(&install, &install.join("engines").join("gone").join("leila.exe")));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn controls_saved_beside_an_older_engine_are_kept() {
+        let cfg = nv_cfg("kept-controls");
+        let _ = std::fs::remove_dir_all(&cfg.install_dir);
+        keep_controls(&cfg);
+        assert!(!cfg.install_dir.exists());
+        for (build, line) in [("k1", "invert_y = 1"), ("k2", "sensitivity = 2")] {
+            let dir = cfg.install_dir.join("engines").join(build);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("controls.ini"), line).unwrap();
+            std::fs::write(dir.join(CONTROLLERS), build).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let kept = cfg.data_dir().join("7952987A");
+        keep_controls(&cfg);
+        assert_eq!(std::fs::read_to_string(kept.join("controls.ini")).unwrap(), "sensitivity = 2");
+        assert_eq!(std::fs::read_to_string(kept.join(CONTROLLERS)).unwrap(), "k2");
+        std::fs::write(cfg.install_dir.join("engines").join("k1").join("controls.ini"), "later").unwrap();
+        keep_controls(&cfg);
+        assert_eq!(std::fs::read_to_string(controls_ini(&cfg)).unwrap(), "sensitivity = 2");
+        std::fs::remove_dir_all(&cfg.install_dir).unwrap();
     }
 
     #[test]

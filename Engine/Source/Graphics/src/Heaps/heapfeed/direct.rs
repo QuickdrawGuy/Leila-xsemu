@@ -5,9 +5,32 @@ const SPAN: usize = 64 << 10;
 
 const PENDING: u64 = u64::MAX;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ask {
+    Queue,
+    Stripes,
+    Window,
+}
+
+fn ask_of(text: Option<&str>) -> Ask {
+    match text.map(|t| t.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "auto" | "1" | "on" | "true" | "yes") => Ask::Stripes,
+        Some("2") => Ask::Window,
+        _ => Ask::Queue,
+    }
+}
+
+fn asked() -> Ask {
+    static ASKED: OnceLock<Ask> = OnceLock::new();
+    *ASKED.get_or_init(|| ask_of(std::env::var("LEILA_HEAP_DIRECT").ok().as_deref()))
+}
+
 pub(crate) fn wanted() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| leila_core::switch::on("LEILA_HEAP_DIRECT"))
+    asked() == Ask::Stripes && crate::cardwindow::asked() != crate::cardwindow::Ask::Off
+}
+
+pub(crate) fn by_window() -> bool {
+    asked() == Ask::Window
 }
 
 fn may_write(copy: u64, direct: u64, finished: u64, cut: u64) -> bool {
@@ -173,7 +196,7 @@ pub(super) fn line(frames: f64) {
     }
     let all = c[0] + c[2] + c[4];
     tracing::info!(
-        "the fed graphics heap written in place (LEILA_HEAP_DIRECT=1) per frame: {:.0} ranges ({:.2} MB); \
+        "the fed graphics heap written in place (LEILA_HEAP_DIRECT) per frame: {:.0} ranges ({:.2} MB); \
          queued instead, a copy into the stripe still pending {:.1} ({:.3} MB), \
          the stripe seen by a submission in flight {:.1} ({:.3} MB); {:.2} % in place",
         c[0] as f64 / frames,
@@ -188,7 +211,14 @@ pub(super) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Marks, PENDING, SPAN, Verdict, WRITE_ORDER, may_write, post_cut_at, write_order};
+    use super::{Ask, Marks, PENDING, SPAN, Verdict, WRITE_ORDER, ask_of, may_write, post_cut_at, write_order};
+
+    #[test]
+    fn unset_is_this_way_and_only_two_is_the_window() {
+        assert_eq!([None, Some(""), Some(" Auto "), Some("1"), Some("on")].map(ask_of), [Ask::Stripes; 5]);
+        assert_eq!(ask_of(Some(" 2 ")), Ask::Window);
+        assert_eq!([Some("0"), Some("off"), Some("3")].map(ask_of), [Ask::Queue; 3]);
+    }
 
     #[test]
     fn write_order_keeps_a_second_memcpy_out_until_the_first_drains() {

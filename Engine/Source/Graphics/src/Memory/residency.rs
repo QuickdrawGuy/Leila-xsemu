@@ -176,6 +176,15 @@ pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Prior
     }
 }
 
+pub(crate) fn rank_with_targets(device: &ID3D12Device, heap: &ID3D12Heap) {
+    if !SUPPORTED.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
+        set_pageable(device, &pageable, Priority::Critical);
+    }
+}
+
 fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) {
     let Ok(device1) = device.cast::<ID3D12Device1>() else {
         if SUPPORTED.swap(false, Ordering::Relaxed) {

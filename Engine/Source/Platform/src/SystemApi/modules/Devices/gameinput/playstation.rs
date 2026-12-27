@@ -598,7 +598,7 @@ unsafe extern "system" fn apply_hook(
     let original: unsafe extern "system" fn(*mut std::ffi::c_void, *const std::ffi::c_void) -> u8 =
         unsafe { std::mem::transmute(original) };
     let result = unsafe { original(pad, list) };
-    if enabled()
+    if (enabled() || super::lights::wanted())
         && !RELEASING.load(Ordering::Acquire)
         && let Some(base) = crate::runtime::main_image()
     {
@@ -836,7 +836,7 @@ pub(super) fn rumble_report_with_lightbar(
     triggers: Triggers,
     lightbar: Option<[u8; 3]>,
 ) -> Vec<u8> {
-    report(pad, bluetooth, length, low, high, triggers, lightbar, false, quiet_motor_flags())
+    report(pad, bluetooth, length, low, high, triggers, lightbar, false, quiet_motor_flags() || super::speaker::on())
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -487,10 +487,12 @@ fn card(gpu: &str, vram: u32, cpu: &str, ram: u32) -> Pc {
 }
 
 #[test]
-fn an_8_gb_card_gets_the_measured_console_setup() {
-    let p = planned(&card("RTX 4060", 8, "modern", 16));
+fn an_8_gb_card_gets_quality_light_with_finer_shadows() {
+    let p = planned(&card("RTX 2060 SUPER", 8, "modern", 16));
     assert_eq!(p.tier, "Quality Light");
-    assert_eq!(serde_json::to_value(&p.options).unwrap(), serde_json::to_value(Options::default()).unwrap());
+    let o = p.options;
+    assert_eq!((o.console.as_str(), o.dlss.as_str(), o.texture_detail, o.frame_gen.as_str()), ("series-s", "console", 1, "fsr"));
+    assert_eq!(o.graphics.levels.len(), 8);
 }
 
 #[test]
@@ -501,7 +503,7 @@ fn every_card_gets_the_recommended_preset_and_every_focus_is_valid() {
             for m in &c.memory {
                 let mut pc = card(&g.name, g.vram, &cpu.id, m.gb);
                 pc.laptop = g.laptop;
-                assert_eq!(planned(&pc).tier, presets::recommend(&facts(&pc)).0.name);
+                assert_eq!(planned(&pc).tier, crate::best::recommend(&facts(&pc)).0.name);
                 for focus in [Focus::Performance, Focus::Quality] {
                     pc.focus = focus;
                     let p = planned(&pc);
@@ -515,10 +517,16 @@ fn every_card_gets_the_recommended_preset_and_every_focus_is_valid() {
 }
 
 #[test]
-fn faster_and_sharper_go_one_step_from_quality() {
-    for (gpu, vram, ram, faster, sharper) in [("RTX 3060", 12, 32, "Performance", "Ultra (Series X)"), ("RTX 3060", 12, 16, "Performance", "Extra Sharp"), ("RTX 3080", 10, 32, "Performance", "Ultra (Series X)")] {
+fn faster_and_sharper_go_one_step_from_the_suggestion() {
+    for (gpu, vram, ram, faster, usual, sharper) in [
+        ("RTX 3060", 12, 16, "Quality", "Quality", "PS5 Pro"),
+        ("RTX 3080", 10, 32, "Quality", "PS5 Pro", "Ultra (Series X)"),
+        ("RTX 4090", 24, 32, "PS5 Pro", "Ultra (Series X)", "Ultra (Series X)"),
+        ("RTX 4090", 24, 16, "Quality", "PS5 Pro", "PS5 Pro"),
+        ("RTX 2060", 6, 16, "4 GB Cards", "6 GB Cards", "6 GB Cards"),
+    ] {
         let mut pc = card(gpu, vram, "modern", ram);
-        assert_eq!(planned(&pc).tier, "Quality");
+        assert_eq!(planned(&pc).tier, usual);
         pc.focus = Focus::Performance;
         assert_eq!(planned(&pc).tier, faster);
         pc.focus = Focus::Quality;
@@ -527,11 +535,11 @@ fn faster_and_sharper_go_one_step_from_quality() {
 }
 
 #[test]
-fn a_better_picture_on_8_gb_is_quality() {
+fn a_better_picture_on_8_gb_stays_inside_its_memory() {
     let mut pc = card("RTX 4060", 8, "modern", 16);
     pc.focus = Focus::Quality;
     let p = planned(&pc);
-    assert_eq!(p.tier, "Quality");
+    assert_eq!((p.tier, p.options.texture_detail), ("PS5 Pro", 1));
     assert!(!p.advice.iter().any(|a| a.contains("video memory")));
 }
 
@@ -539,7 +547,7 @@ fn a_better_picture_on_8_gb_is_quality() {
 fn the_picker_and_the_presets_agree() {
     for (name, vram) in [("NVIDIA GeForce RTX 2060", 6144), ("NVIDIA GeForce RTX 4060", 8192), ("NVIDIA GeForce RTX 5080", 16384)] {
         let s = gpu_pc(name, "NVIDIA", vram, 0, "AMD Ryzen 7 9800X3D", 8, 32700);
-        assert_eq!(presets::recommend(&facts_of(&s)).0.id, presets::recommend(&facts(&detect(&s))).0.id, "{name}");
+        assert_eq!(crate::best::recommend(&facts_of(&s)).0.id, crate::best::recommend(&facts(&detect(&s))).0.id, "{name}");
     }
 }
 

@@ -1,14 +1,16 @@
 import { art } from "../lib/art";
 import { modeLabel } from "../components/LaunchMode";
-import { ArrowUpRight, Check, CheckCircle2, CircleAlert, Cpu, Gauge, Gamepad2, ListChecks, Loader2, Square, Wrench } from "lucide-react";
+import { ArrowUpRight, Check, CheckCircle2, CircleAlert, Cpu, Gauge, Gamepad2, ListChecks, Loader2, Square } from "lucide-react";
 import { motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 import { CommonIssues } from "../components/CommonIssues";
+import { Important } from "../components/Important";
 import { GlowCard } from "../components/GlowCard";
 import { LaunchCard } from "../components/LaunchCard";
 import { QuickSettings } from "../components/QuickSettings";
+import { OnNow } from "../components/OnNow";
 import { usePresets } from "../components/PresetPicker";
-import { api, Check as PcCheck, Heap, Options, Progress, Report, Status, View, Warning } from "../lib/api";
+import { api, Heap, Options, Progress, Report, Status, View, Warning } from "../lib/api";
 import { nextStep, Target } from "../lib/issues";
 import { reveal } from "../lib/reveal";
 
@@ -35,6 +37,7 @@ export function Play({
   onCopy,
   onOptions,
   onPresetApplied,
+  onRated,
   flush,
 }: {
   view: View;
@@ -55,6 +58,7 @@ export function Play({
   onCopy: () => void;
   onOptions: (o: Options) => void;
   onPresetApplied: (o: Options) => void;
+  onRated: (view: View) => void;
   flush: () => Promise<void>;
 }) {
   const o = view.config.options;
@@ -63,7 +67,7 @@ export function Play({
   const preparing = status.state === "preparing";
   const pct = progress && progress.total > 0 ? Math.min(100, (progress.current / progress.total) * 100) : null;
   const { status: presetStatus, find } = usePresets(o, view.presets);
-  const preset = presetStatus?.current === "custom" ? "Custom" : find(presetStatus?.current)?.name ?? "Preset";
+  const preset = presetStatus?.current === "custom" ? (presetStatus.best ? "Best for this PC" : "Custom") : find(presetStatus?.current)?.name ?? "Preset";
 
   const error = status.state === "error";
   const step = error ? nextStep(status, o) : null;
@@ -72,7 +76,7 @@ export function Play({
     if (error) reveal(failure.current);
   }, [error, status.message]);
   const resolution = ({
-    auto: "My screen", "720": "1280×720", "1080": "1920×1080",
+    auto: "My screen", "720": "1280×720", "936": "1664×936", "1080": "1920×1080",
     "1440": "2560×1440", "4k": "3840×2160",
   } as Record<string, string>)[o.resolution] ?? o.resolution.replace("x", "×");
   let heading = "Ready to play";
@@ -130,7 +134,7 @@ export function Play({
               </div>
             )}
             <span className="home-banner-hint" role="status">{hint}</span>
-            {view.mode.pending && !preparing && !error && !running && <small className="home-note">* FSR until the NVIDIA files are ready</small>}
+            {view.mode.pending && !preparing && !error && !running && <small className="home-note">* FSR until the {view.mode.why === "files" || (o.upscaler === "xess" && view.mode.up !== "xess") ? "Intel" : "NVIDIA"} files are ready</small>}
             {view.firstStart && hasBuild && !running && !error && <small className="home-note">The first start takes a while to get smooth. This happens once.</small>}
             {preparing && <progress aria-label={progress?.label ?? "Preparing"} max={100} value={pct ?? undefined} />}
           </div>
@@ -148,7 +152,10 @@ export function Play({
         </div>
       </motion.div>
 
-      {!running && !preparing && <BeforePlay warnings={view.warnings} dismissed={view.config.dismissed} vendor={report?.specs.gpu?.vendor} />}
+      <OnNow view={view} report={report} flush={flush} onGo={onGo} />
+      <Important view={view} report={report} locked={running || preparing} progress={progress} flush={flush} onGo={onGo} onChange={onOptions} onPresetApplied={onPresetApplied} onRated={onRated}>
+        <BeforePlay warnings={view.warnings} dismissed={view.config.dismissed} vendor={report?.specs.gpu?.vendor} />
+      </Important>
       <CommonIssues view={view} gpu={report?.specs.gpu} onGo={onGo} onAll={onFixes} />
       <motion.div className="home-strip" {...rise(0.2)}>
         <Stat icon={<Gamepad2 size={16} />} value={hasBuild ? "Added" : "Not added"} label="Your build" sub={hasBuild ? "Change it in the Library" : "Add it in the Library"} tone={hasBuild ? "good" : "warn"} onClick={onLibrary} />
@@ -165,7 +172,6 @@ const CACHE_TIP: Record<string, [string, string]> = {
 };
 
 function BeforePlay({ warnings, dismissed, vendor }: { warnings: Warning[]; dismissed: string[]; vendor?: string }) {
-  const [page, setPage] = useState<PcCheck | null>(null);
   const [heap, setHeap] = useState<Heap | null>(null);
   const [applied, setApplied] = useState(false);
   const [cacheApplied, setCacheApplied] = useState(false);
@@ -173,7 +179,6 @@ function BeforePlay({ warnings, dismissed, vendor }: { warnings: Warning[]; dism
   const [busy, setBusy] = useState("");
   const [error, setError] = useState({ id: "", text: "" });
   useEffect(() => {
-    api.pagefile().then(setPage).catch(() => {});
     api.shaderHeap().then(setHeap).catch(() => {});
   }, []);
 
@@ -190,11 +195,6 @@ function BeforePlay({ warnings, dismissed, vendor }: { warnings: Warning[]; dism
   const cache = vendor && !(nvidia && heap.cache) && !hidden.includes("shader-cache") ? CACHE_TIP[vendor] : undefined;
   const rows = [
     ...warnings.map(w => <Note key={w.id} title={w.title} text={w.text} tip={w.text} />),
-    page && !page.ok && <Note key="page" title="Page file needs a look" text={error.id === "page" ? error.text : page.detail} tip={page.detail}>
-      <button className="secondary-button" disabled={!!busy} onClick={() => void act("page", () => api.fix("pagefile"))}>
-        {busy === "page" ? <Loader2 size={14} className="animate-spin" /> : <Wrench size={14} />} Open settings
-      </button>
-    </Note>,
     cache && <Note key="cache" title={cache[0]} text={cache[1]}>
       <button className="secondary-button" title="Don't show this again" onClick={() => done("shader-cache")}><Check size={14} /> Done</button>
     </Note>,
@@ -213,10 +213,7 @@ function BeforePlay({ warnings, dismissed, vendor }: { warnings: Warning[]; dism
   ].filter(Boolean);
   if (!rows.length) return null;
   return (
-    <section className="check-list before-play" aria-label="Before you play">
-      <span className="kicker">BEFORE YOU PLAY</span>
-      {rows}
-    </section>
+    <div className="check-list before-play">{rows}</div>
   );
 }
 

@@ -301,6 +301,20 @@ pub(crate) struct Twin {
     asked: [std::sync::atomic::AtomicBool; 2],
 }
 
+impl Twin {
+    fn track(&self, depth: &std::sync::Arc<HostTexture>) {
+        for texture in std::iter::once(&self.colour).chain(&self.plane) {
+            crate::evict::track(texture, Some(depth));
+        }
+    }
+
+    pub(crate) fn awake(&self) {
+        for texture in std::iter::once(&self.colour).chain(&self.plane) {
+            texture.awake();
+        }
+    }
+}
+
 impl Drop for Twin {
     fn drop(&mut self) {
         TWINS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -457,14 +471,14 @@ fn twin_texture(
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
-            std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS))
+            HostTexture::twin(texture)
         })
     } else {
         None
     };
     TWINS[0].fetch_add(1, Relaxed);
     Some(std::sync::Arc::new(Twin {
-        colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
+        colour: HostTexture::twin(texture),
         through,
         through_rows,
         plane,
@@ -1085,6 +1099,7 @@ struct Resource {
 pub(crate) struct HostTexture {
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     layouts: std::sync::Mutex<Layouts>,
+    recorded0: std::sync::atomic::AtomicU32,
     shape: [u32; 3],
     bytes: u64,
     flags: u32,
@@ -1096,7 +1111,10 @@ pub(crate) struct HostTexture {
     casts: Box<[u32]>,
     cast_viewed: std::sync::atomic::AtomicBool,
     rest: Option<u32>,
+    home: Option<crate::evict::Home>,
 }
+
+const NO_LAYOUT: u32 = u32::MAX - 1;
 
 struct Layouts {
     all: u32,
@@ -1140,7 +1158,10 @@ impl Made {
             return twin.clone();
         }
         let format = self.twin.lazy?;
-        self.twin.slot.get_or_init(|| twin_texture(desc, &self.copy.texture, format)).clone()
+        self.twin
+            .slot
+            .get_or_init(|| twin_texture(desc, &self.copy.texture, format).inspect(|twin| twin.track(&self.copy)))
+            .clone()
     }
 
     #[cfg(test)]
@@ -1465,7 +1486,7 @@ fn hosted_ref_with_twin<'a>(this: This, make: bool, need_twin: bool) -> Option<&
             Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
             _ => 0,
         };
-        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+        let Some((texture, casts, pageable)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -1501,6 +1522,7 @@ fn hosted_ref_with_twin<'a>(this: This, make: bool, need_twin: bool) -> Option<&
         }
         let mut host = HostTexture::new(texture, layout);
         host.filled = fills(&r.desc);
+        host.home = pageable.filter(|_| !host.filled).map(|p| crate::evict::Home::new(p, host.bytes));
         if !casts.is_empty() {
             use crate::formatviews::{N, add};
             add(N::Made, 1);
@@ -1510,6 +1532,10 @@ fn hosted_ref_with_twin<'a>(this: This, make: bool, need_twin: bool) -> Option<&
         }
         COPIES_MADE.fetch_add(1, Relaxed);
         let host = std::sync::Arc::new(host);
+        crate::evict::track(&host, None);
+        if let Some(twin) = &twin {
+            twin.track(&host);
+        }
         if r.host.evented.load(Relaxed) || r.host.locked.load(Relaxed) {
             crate::texevents::object_made(this, &host);
         }
@@ -1788,6 +1814,7 @@ impl HostTexture {
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
             layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
+            recorded0: std::sync::atomic::AtomicU32::new(NO_LAYOUT),
             shape: shape_of(&texture, &desc),
             texture,
             bytes,
@@ -1799,6 +1826,7 @@ impl HostTexture {
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
+            home: None,
         }
     }
 
@@ -1806,6 +1834,19 @@ impl HostTexture {
         let mut own = HostTexture::new(texture, crate::barriers::LAYOUT_COMMON);
         own.rest = Some(rest);
         own
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
+        HostTexture::new(texture, layout)
+    }
+
+    fn twin(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> std::sync::Arc<HostTexture> {
+        use windows::core::Interface;
+        const UNORDERED_ACCESS: u32 = 0x8;
+        let mut own = HostTexture::own(texture, UNORDERED_ACCESS);
+        own.home = own.texture.cast().ok().map(|p| crate::evict::Home::new(p, own.bytes));
+        std::sync::Arc::new(own)
     }
 
     fn at_handle(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
@@ -1821,12 +1862,35 @@ impl HostTexture {
     }
 
     pub(crate) fn layouts(&self) -> Vec<([u32; 6], u32)> {
+        self.awake();
         let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
         if layouts.each.is_empty() {
             vec![(crate::barriers::WHOLE, layouts.all)]
         } else {
             layouts.each.iter().enumerate().map(|(i, &layout)| ([i as u32, 0, 0, 0, 0, 0], layout)).collect()
         }
+    }
+
+    pub(crate) fn home(&self) -> Option<&crate::evict::Home> {
+        self.home.as_ref()
+    }
+
+    pub(crate) fn awake(&self) {
+        if let Some(home) = &self.home {
+            home.awake();
+        }
+    }
+
+    pub(crate) fn in_no_layout(&self) -> bool {
+        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        layouts.each.is_empty() && layouts.all == crate::barriers::LAYOUT_UNDEFINED
+    }
+
+    pub(crate) fn out_of_unordered_access(&self) -> bool {
+        use crate::barriers::{ACCESS_UNORDERED_ACCESS, LAYOUT_COMMON, holds};
+        let out = |layout: u32| layout != LAYOUT_COMMON && !holds(layout, ACCESS_UNORDERED_ACCESS);
+        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        if layouts.each.is_empty() { out(layouts.all) } else { layouts.each.iter().all(|&l| out(l)) }
     }
 
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
@@ -1878,6 +1942,22 @@ impl HostTexture {
 
     pub(crate) fn shape(&self) -> [u32; 3] {
         self.shape
+    }
+
+    #[inline]
+    pub(crate) fn note_recorded(&self, sub: [u32; 6], layout: u32) {
+        if (cfg!(test) || crate::rrraw::armed()) && crate::barriers::subresource_in_range(self.shape, sub, 0) {
+            self.recorded0.store(layout, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn recorded_layout0(&self) -> Option<u32> {
+        let layout = self.recorded0.load(std::sync::atomic::Ordering::Relaxed);
+        (layout != NO_LAYOUT).then_some(layout)
+    }
+
+    pub(crate) fn resting(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
+        HostTexture::new(texture, layout)
     }
 
     pub(crate) fn casts(&self) -> &[u32] {
@@ -1979,7 +2059,7 @@ fn planes_of(
     planes
 }
 
-fn shape_of(
+pub(crate) fn shape_of(
     texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
 ) -> [u32; 3] {
@@ -2104,7 +2184,7 @@ fn host_texture(
     clear: *const c_void,
     title: Option<&[u32]>,
     at: usize,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
+) -> Option<HostMade> {
     use windows::Win32::Graphics::Direct3D12::*;
     if desc.dimension == BUFFER {
         return None;
@@ -2148,7 +2228,7 @@ fn host_texture(
         let texture = crate::texheap::texture(host, (&raw const d).cast(), state)?;
         name(&texture, false);
         crate::host::note_texture(what, &texture);
-        return Some((texture, Box::default()));
+        return Some((texture, Box::default(), None));
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, d.dimension, title);
@@ -2260,12 +2340,14 @@ fn host_texture(
     }
     match made {
         Ok(Some(t)) => {
+            let mut pageable: Option<ID3D12Pageable> = None;
             if !pooled.get() {
                 let own_heap = own_heap.take();
                 match &own_heap {
                     Some(h) => crate::hostmem::placed_target(h),
                     None => crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t),
                 }
+                pageable = own_heap.as_ref().map_or_else(|| windows::core::Interface::cast(&t), windows::core::Interface::cast).ok();
                 if let Some(priority) = crate::residency::for_texture_flags(d.flags) {
                     match &own_heap {
                         Some(h) => crate::residency::set_heap(&host.device, h, priority),
@@ -2275,7 +2357,7 @@ fn host_texture(
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
-            Some((t, casts.into_boxed_slice()))
+            Some((t, casts.into_boxed_slice(), pageable))
         }
         made => {
             tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");
@@ -2283,6 +2365,12 @@ fn host_texture(
         }
     }
 }
+
+type HostMade = (
+    windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    Box<[u32]>,
+    Option<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>,
+);
 
 pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     if this.is_null() {
@@ -2821,7 +2909,7 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
 pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     const COPY_DEST: u32 = 0x400;
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _)| t)
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, ..)| t)
 }
 
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =

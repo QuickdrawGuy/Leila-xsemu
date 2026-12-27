@@ -11,6 +11,8 @@
     "isolatedModules": true,
     "noEmit": true,
     "jsx": "react-jsx",
+    "jsxImportSource": "@text",
+    "paths": { "@text/*": ["./src/text/*"] },
     "types": ["vite/client"],
     "strict": true,
     "noUnusedLocals": true,

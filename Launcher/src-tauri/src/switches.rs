@@ -7,7 +7,7 @@ pub const PERFORMANCE: &[(&str, &str)] = &[
     ("LEILA_BIND_BUNDLE", "0"),
     ("LEILA_BIND_DIRECT", "1"),
     ("LEILA_PIXEL_TABLE", "1"),
-    ("LEILA_FG_OFFLOAD", "0"),
+    ("LEILA_FG_OFFLOAD", "auto"),
     ("LEILA_TEX_LAYOUT", "0"),
     ("LEILA_BARRIER_LEAN", "0"),
     ("LEILA_PROMOTE_CBV", "1"),
@@ -50,7 +50,6 @@ pub const PERFORMANCE: &[(&str, &str)] = &[
     ("LEILA_SHADER_OPT", "66091263"),
     ("LEILA_ROOT_SRV", "0"),
     ("LEILA_FG_PRESENT_QUEUE", "1"),
-    ("LEILA_HEAP_DIRECT", "1"),
     ("LEILA_UPLOAD_AHEAD", "1"),
     ("LEILA_UPLOAD_SINGLEFLIGHT", "1"),
     ("LEILA_FINITE_MUL", "1"),
@@ -122,6 +121,20 @@ pub const PLAIN_SPEED_OFF: &[&str] = &[
     "LEILA_HEAP_FROZEN",
 ];
 
+pub const ON_IN_THE_ENGINE: &[&str] = &[
+    "LEILA_ARENA_WARM",
+    "LEILA_ARENA_LAST",
+    "LEILA_HEAP_PAGES",
+    "LEILA_HEAP_FROZEN",
+    "LEILA_STORAGE_LEAN",
+    "LEILA_LISTS_BINDS",
+    "LEILA_FEED_LEAN",
+    "LEILA_SOUND_LEAN",
+    "LEILA_CARD_WINDOW",
+    "LEILA_MESH_LEAN",
+    "LEILA_MESH_PACK",
+];
+
 pub const ALWAYS: &[(&str, &str)] = &[("LEILA_LAUNCHER", "1"), ("LEILA_ALLOW_NO_MESH", "1")];
 
 pub const AMD_OFF: &[&str] = &["LEILA_LAZY_HOST_LISTS", "LEILA_SHADER_OPT"];
@@ -166,20 +179,12 @@ pub const SAFE_PICTURE: &str = "LEILA_SAFE_PICTURE";
 pub const SAFE_PICTURE_SHADERS: (&str, &str) = ("LEILA_SHADER_REPLACE", "0");
 
 pub const SAFE_PICTURE_LEFT_OUT: &[&str] = &[
-    "LEILA_ANISO_16",
     "LEILA_SSR_WAVEWIDE",
-    "LEILA_GI_STEADY",
-    "LEILA_SUN_ALPHA_FAR",
-    "LEILA_SUN_ALPHA_TEST",
-    "LEILA_SHADOW_COVERAGE",
-    "LEILA_ALPHA_RESOLVE_GRID",
-    "LEILA_ALPHA_RESOLVE_SOFT",
 ];
 
 pub const WATER_FIX: &[&str] = &["LEILA_WATER_UNWRITTEN", "LEILA_WATER_CLEAR"];
 
 pub const SAFE_PICTURE_OFF: &[&str] = &[
-    "LEILA_HEAP_DIRECT",
     "LEILA_FAST_FP",
     "LEILA_FINITE_MUL",
     "LEILA_CLASS_CONE",
@@ -198,6 +203,7 @@ pub const SAFE_PICTURE_OFF: &[&str] = &[
     "LEILA_REPLACE_SMALL_SET",
     "LEILA_ASYNC_COMPUTE",
     "LEILA_ASYNC_COMPUTE_FEATURES",
+    "LEILA_FG_OFFLOAD",
     "LEILA_BIND_DIRECT",
     "LEILA_WIDE_VIEWS",
     "LEILA_UNIFORM_JOINS",
@@ -263,7 +269,7 @@ mod tests {
 
     #[test]
     fn the_measured_set_is_whole_and_once() {
-        assert_eq!(PERFORMANCE.len(), 104);
+        assert_eq!(PERFORMANCE.len(), 103);
         let mut names: Vec<&str> = PERFORMANCE.iter().map(|(k, _)| *k).collect();
         names.sort();
         names.dedup();
@@ -312,6 +318,7 @@ mod tests {
         assert!(PLAIN_SPEED_OFF.iter().all(|k| PERFORMANCE.iter().chain(SLOW_CORES).any(|(p, _)| p == k)));
         assert!(PLAIN_SPEED_OFF.iter().all(|k| !SAFE_PICTURE_OFF.contains(k) && fixed(k)));
         assert!(!fixed(PLAIN_SPEED));
+        assert!(["LEILA_MESH_LEAN", "LEILA_CARD_WINDOW"].iter().all(|k| ON_IN_THE_ENGINE.contains(k) && !fixed(k)));
     }
 
     #[test]
@@ -322,6 +329,6 @@ mod tests {
         assert_eq!(get("LEILA_RT_FAST_TRACE"), Some("tlas"));
         assert_eq!(get("LEILA_THIN_THREADS"), Some("6"));
         assert_eq!(get("LEILA_HOST_FLOAT"), Some("15"));
-        assert_eq!(get("LEILA_HEAP_DIRECT"), Some("1"));
+        assert_eq!(get("LEILA_HEAP_DIRECT"), None);
     }
 }

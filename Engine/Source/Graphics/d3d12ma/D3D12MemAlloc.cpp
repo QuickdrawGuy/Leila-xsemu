@@ -4875,10 +4875,6 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     else
         sizeForNextList += smallSizeStep;
 
-    // leila: m_ListsCount, not 0 as released: VulkanMemoryAllocator's fix 59734bb (its issue #343) for
-    // the same function. FindFreeBlock leaves the index alone when no list of a larger size class holds
-    // a block, and from 0 the full search at the end then walked every free block of the heap, each of
-    // them too small for the request. Results are the same; a heap with no room says so at once.
     UINT32 nextListIndex = m_ListsCount;
     UINT32 prevListIndex = m_ListsCount;
     Block* nextListBlock = NULL;
@@ -5513,8 +5509,8 @@ public:
 
     BlockVector* GetBlockVector() const { return m_BlockVector; }
 
-    // leila: GetTickCount64() (ms) at which the block last became empty. Kept by BlockVector.
     UINT64 m_EmptySinceMs;
+    bool m_Draining = false;
 
     // 'algorithm' should be one of the *_ALGORITHM_* flags in enums POOL_FLAGS or VIRTUAL_BLOCK_FLAGS
     HRESULT Init(UINT32 algorithm, ID3D12ProtectedResourceSession* pProtectedSession, bool denyMsaaTextures);
@@ -5847,15 +5843,14 @@ public:
 
     void WriteBlockInfoToJson(JsonWriter& json);
 
-    // leila: how many empty blocks stay. It deletes nothing: the empty blocks past it go in ReleaseAgedSpares.
     void SetSpareBlocks(size_t count);
-    // leila: deletes the empty blocks past the spares that have been empty for minAgeMs or more, oldest first.
     void ReleaseAgedSpares(UINT64 minAgeMs);
-    // leila: the empty blocks held now.
     size_t GetEmptyBlockCount();
+    bool FindEmptiestBlock(ID3D12Heap** ppHeap, UINT64* pUsed, UINT64* pSize, UINT64* pFreeElsewhere);
+    bool SetDraining(ID3D12Heap* pHeap, bool draining);
+    UINT64 GetBlockUsed(ID3D12Heap* pHeap);
 
 private:
-    // leila: the index of the empty block that has been empty the longest, SIZE_MAX if none.
     size_t FindOldestEmptyBlock() const;
 
     AllocatorPimpl* const m_hAllocator;
@@ -5875,10 +5870,6 @@ private:
     hysteresis to avoid pessimistic case of alternating creation and destruction
     of a ID3D12Heap. */
     bool m_HasEmptyBlock;
-    /* leila: empty blocks stay up to m_SpareBlocks, which the layer sets by the card's room (0 keeps
-    upstream's one-block behavior). Empty blocks past it are not deleted when they empty:
-    ReleaseAgedSpares deletes them once they have been empty for a while, as a late read of a freed
-    texture can hit them seconds later. m_EmptyBlockCount is how many there are now. */
     size_t m_SpareBlocks;
     size_t m_EmptyBlockCount;
     D3D12MA_RW_MUTEX m_Mutex;
@@ -8741,7 +8732,6 @@ void BlockVector::Free(Allocation* hAllocation)
 
         if (m_SpareBlocks == 0)
         {
-            // Upstream behavior (leila default): keep at most one empty block.
             const size_t blockCount = m_Blocks.size();
             // pBlock became empty after this deallocation.
             if (pBlock->m_pMetadata->IsEmpty())
@@ -8776,12 +8766,6 @@ void BlockVector::Free(Allocation* hAllocation)
                 }
             }
         }
-        // leila: a block that empties is never deleted here, whether or not there are more
-        // empty ones than m_SpareBlocks and whether or not the system's budget is exceeded. A
-        // read of the title's inside the range of a freed texture came seconds after the
-        // texture went, and the device was removed when the heap had been given back.
-        // ReleaseAgedSpares deletes the blocks past the spares once they have been empty
-        // for a while.
         else if (pBlock->m_pMetadata->IsEmpty())
         {
             ++m_EmptyBlockCount;
@@ -8922,7 +8906,6 @@ void BlockVector::SetSpareBlocks(size_t count)
     m_SpareBlocks = count;
 }
 
-// leila: the empty block that has been empty the longest, or SIZE_MAX if there is none.
 size_t BlockVector::FindOldestEmptyBlock() const
 {
     size_t oldest = SIZE_MAX;
@@ -8973,6 +8956,64 @@ size_t BlockVector::GetEmptyBlockCount()
 {
     MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
     return m_EmptyBlockCount;
+}
+
+bool BlockVector::FindEmptiestBlock(ID3D12Heap** ppHeap, UINT64* pUsed, UINT64* pSize, UINT64* pFreeElsewhere)
+{
+    MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+    const NormalBlock* best = NULL;
+    UINT64 free = 0;
+    for (size_t i = 0; i < m_Blocks.size(); ++i)
+    {
+        const NormalBlock* const pBlock = m_Blocks[i];
+        if (pBlock->m_Draining)
+        {
+            continue;
+        }
+        free += pBlock->m_pMetadata->GetSumFreeSize();
+        if (!pBlock->m_pMetadata->IsEmpty() &&
+            (best == NULL || pBlock->m_pMetadata->GetSumFreeSize() > best->m_pMetadata->GetSumFreeSize()))
+        {
+            best = pBlock;
+        }
+    }
+    if (best == NULL)
+    {
+        return false;
+    }
+    *ppHeap = best->GetHeap();
+    *pSize = best->m_pMetadata->GetSize();
+    *pUsed = *pSize - best->m_pMetadata->GetSumFreeSize();
+    *pFreeElsewhere = free - best->m_pMetadata->GetSumFreeSize();
+    return true;
+}
+
+bool BlockVector::SetDraining(ID3D12Heap* pHeap, bool draining)
+{
+    MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+    bool found = false;
+    for (size_t i = 0; i < m_Blocks.size(); ++i)
+    {
+        if (pHeap == NULL || m_Blocks[i]->GetHeap() == pHeap)
+        {
+            m_Blocks[i]->m_Draining = draining;
+            found = true;
+        }
+    }
+    return found;
+}
+
+UINT64 BlockVector::GetBlockUsed(ID3D12Heap* pHeap)
+{
+    MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+    for (size_t i = 0; i < m_Blocks.size(); ++i)
+    {
+        if (m_Blocks[i]->GetHeap() == pHeap)
+        {
+            return m_Blocks[i]->m_pMetadata->GetSize() - m_Blocks[i]->m_pMetadata->GetSumFreeSize();
+        }
+    }
+    return 0;
 }
 
 void BlockVector::Remove(NormalBlock* pBlock)
@@ -9038,12 +9079,17 @@ HRESULT BlockVector::AllocatePage(
         (m_Blocks.size() < m_MaxBlockCount);
 
     // 1. Search existing allocations
+    for (int draining = 0; draining < (canCreateNewBlock ? 2 : 1); ++draining)
     {
         // Forward order in m_Blocks - prefer blocks with smallest amount of free space.
         for (size_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
         {
             NormalBlock* const pCurrBlock = m_Blocks[blockIndex];
             D3D12MA_ASSERT(pCurrBlock);
+            if (pCurrBlock->m_Draining != (draining != 0))
+            {
+                continue;
+            }
             HRESULT hr = AllocateFromBlock(
                 pCurrBlock,
                 size,
@@ -9212,7 +9258,7 @@ HRESULT BlockVector::CreateBlock(
     m_hAllocator->SetResidencyPriority(pBlock->GetHeap(), m_ResidencyPriority);
 
     m_Blocks.push_back(pBlock);
-    ++m_EmptyBlockCount; // leila: a new block is empty until the allocation that asked for it lands.
+    ++m_EmptyBlockCount;
     pBlock->m_EmptySinceMs = GetTickCount64();
     if (pNewBlockIndex != NULL)
     {
@@ -10298,6 +10344,21 @@ void Pool::ReleaseAgedSpares(UINT64 MinAgeMs)
 size_t Pool::GetEmptyBlockCount()
 {
     return m_Pimpl->GetBlockVector()->GetEmptyBlockCount();
+}
+
+bool Pool::FindEmptiestBlock(ID3D12Heap** ppHeap, UINT64* pUsed, UINT64* pSize, UINT64* pFreeElsewhere)
+{
+    return m_Pimpl->GetBlockVector()->FindEmptiestBlock(ppHeap, pUsed, pSize, pFreeElsewhere);
+}
+
+bool Pool::SetDraining(ID3D12Heap* pHeap, bool Draining)
+{
+    return m_Pimpl->GetBlockVector()->SetDraining(pHeap, Draining);
+}
+
+UINT64 Pool::GetBlockUsed(ID3D12Heap* pHeap)
+{
+    return m_Pimpl->GetBlockVector()->GetBlockUsed(pHeap);
 }
 
 HRESULT Pool::BeginDefragmentation(const DEFRAGMENTATION_DESC* pDesc, DefragmentationContext** ppContext)

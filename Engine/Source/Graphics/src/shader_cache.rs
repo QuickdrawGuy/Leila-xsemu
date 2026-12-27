@@ -308,9 +308,39 @@ pub(crate) fn host_shader_conservative(container: &[u8]) -> Result<HostShader, S
     .map(|(shader, _meta)| shader)
 }
 
+pub(crate) fn host_shader_lean(
+    container: &[u8],
+    direct: bool,
+    form: leila_shader::emit::lean::Form<'_>,
+) -> Result<(HostShader, NativeMeta), String> {
+    use leila_shader::emit::{lean::Form, promote, root_srv, translate};
+    let promoted = direct && promote::enabled();
+    let mut more = vec![2, u8::from(direct), u8::from(promoted)];
+    more.extend(form.key());
+    let id = if matches!(form, Form::Mesh(..)) { "shader-lean-mesh.dxil" } else { "shader-lean-pixel.dxil" };
+    translation_of(container, id, &more, |c, meta| {
+        let plain = || translate(c);
+        let made = || match (direct, promoted) {
+            (true, true) => promote::planned(plain).or_else(|_| translate(c)),
+            (true, false) => root_srv::translate(c).or_else(|_| translate(c)),
+            _ => translate(c),
+        };
+        Ok((form.run(made).map_err(|e| e.to_string())?, meta))
+    })
+}
+
 fn translation(
     container: &[u8],
     id: &'static str,
+    translate: impl Fn(&[u8], NativeMeta) -> Result<(HostShader, NativeMeta), String> + Send + Sync,
+) -> Result<(HostShader, NativeMeta), String> {
+    translation_of(container, id, &[], translate)
+}
+
+fn translation_of(
+    container: &[u8],
+    id: &'static str,
+    more: &[u8],
     translate: impl Fn(&[u8], NativeMeta) -> Result<(HostShader, NativeMeta), String> + Send + Sync,
 ) -> Result<(HostShader, NativeMeta), String> {
     match CACHE.get() {
@@ -321,7 +351,7 @@ fn translation(
             older_builds(),
             leila_shader::emit::host_uses_wave32(),
             leila_shader::emit::differs_by_diagnostics(container),
-            &leila_shader::emit::rules_for(container),
+            &with_more(leila_shader::emit::rules_for(container), more),
             container,
             translate,
         ),
@@ -330,6 +360,23 @@ fn translation(
             translate(container, meta)
         }
     }
+}
+
+fn with_more(rules: [u8; 32], more: &[u8]) -> [u8; 32] {
+    if more.is_empty() {
+        return rules;
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(&rules);
+    h.update(more);
+    *h.finalize().as_bytes()
+}
+
+#[test]
+fn a_key_moves_only_with_more() {
+    assert_eq!(with_more([7; 32], &[]), [7; 32]);
+    assert_ne!(with_more([7; 32], &[1]), [7; 32]);
+    assert_ne!(with_more([7; 32], &[1]), with_more([7; 32], &[1, 0]));
 }
 
 struct Translate<F, O> {

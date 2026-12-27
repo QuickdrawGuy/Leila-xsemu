@@ -18,6 +18,7 @@ enum Stage {
     Went,
     Signalled(u64),
     Ran,
+    Kept,
 }
 
 impl Stage {
@@ -36,6 +37,182 @@ struct Frozen {
     to: usize,
     copies: Vec<u64>,
     stage: Stage,
+    steady: bool,
+}
+
+const KEEP_LEAST: usize = 4 * BLOCK;
+const WRITABLE_FOR: u64 = 64;
+const BACK_OFF: u32 = 5;
+const LONG_KEPT: u64 = 1024;
+
+const CARDS: u64 = u64::MAX;
+
+struct Quiet {
+    from: usize,
+    turn: u64,
+    blocks: Vec<BlockQuiet>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct BlockQuiet {
+    until: u64,
+    since: u64,
+    faults: u32,
+}
+
+impl Quiet {
+    const fn new() -> Self {
+        Quiet { from: 0, turn: 0, blocks: Vec::new() }
+    }
+
+    fn turned(&mut self, from: usize, to: usize) {
+        let n = (to - from) / BLOCK;
+        if (self.from, self.blocks.len()) != (from, n) {
+            (self.from, self.blocks) = (from, vec![BlockQuiet::default(); n]);
+        }
+        self.turn += 1;
+    }
+
+    fn cards(&mut self, written: impl Fn(usize, usize) -> bool) -> Vec<usize> {
+        let from = self.from;
+        let mut found = Vec::new();
+        for (i, b) in self.blocks.iter_mut().enumerate().filter(|(_, b)| b.until != CARDS) {
+            let at = from + i * BLOCK;
+            if written(at, at + BLOCK) {
+                b.until = CARDS;
+                found.push(at);
+            }
+        }
+        found
+    }
+
+    fn at(&mut self, at: usize) -> Option<&mut BlockQuiet> {
+        self.blocks.get_mut(at.checked_sub(self.from)? / BLOCK)
+    }
+
+    fn keep(&mut self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        let turn = self.turn;
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for at in (from..to).step_by(BLOCK) {
+            if self.at(at).is_none_or(|b| b.until > turn) {
+                continue;
+            }
+            match out.last_mut() {
+                Some(last) if last.1 == at => last.1 = at + BLOCK,
+                _ => out.push((at, at + BLOCK)),
+            }
+        }
+        out.retain(|(a, b)| b - a >= KEEP_LEAST);
+        for &(a, b) in &out {
+            (a..b).step_by(BLOCK).for_each(|at| {
+                if let Some(b) = self.at(at) {
+                    b.since = turn;
+                }
+            });
+        }
+        out
+    }
+
+    fn wrote(&mut self, from: usize, to: usize) {
+        let turn = self.turn;
+        for at in (from..to).step_by(BLOCK) {
+            if let Some(b) = self.at(at) {
+                if turn - b.since > LONG_KEPT {
+                    b.faults = 0;
+                }
+                b.until = turn + (WRITABLE_FOR << b.faults);
+                b.faults = (b.faults + 1).min(BACK_OFF);
+            }
+        }
+    }
+}
+
+static QUIET: Mutex<Quiet> = Mutex::new(Quiet::new());
+static STEADY: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static KEPT: AtomicBool = AtomicBool::new(false);
+static LEFT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub fn steady(range: (usize, usize)) {
+    STEADY[0].store(range.0, Ordering::Relaxed);
+    STEADY[1].store(range.1, Ordering::Relaxed);
+}
+
+pub(super) fn idle_steady() -> Option<&'static str> {
+    (!KEPT.load(Ordering::Relaxed)).then_some("nothing of the region written back whole each frame was kept (LEILA_HEAP_FROZEN=1 is needed)")
+}
+
+fn between(from: usize, to: usize, kept: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut at = from;
+    for &(a, b) in kept.iter().chain(&[(to, to)]) {
+        if a > at {
+            out.push((at, a));
+        }
+        at = b;
+    }
+    out
+}
+
+fn beside(a: usize, b: usize, from: usize, to: usize) -> Vec<(usize, usize)> {
+    let mut left = vec![(a, (from / BLOCK * BLOCK).max(a)), (to.next_multiple_of(BLOCK).min(b), b)];
+    left.retain(|(a, b)| b.saturating_sub(*a) >= KEEP_LEAST);
+    left
+}
+
+fn part(f: &Frozen, keep: Vec<(usize, usize)>, all: &mut Vec<Frozen>) {
+    for (a, b) in between(f.from, f.to, &keep) {
+        open_views(a, b);
+    }
+    LIVE.fetch_add(keep.len(), Ordering::AcqRel);
+    LIVE.fetch_sub(1, Ordering::AcqRel);
+    all.extend(keep.into_iter().map(|(from, to)| Frozen { from, to, copies: Vec::new(), stage: Stage::Kept, steady: true }));
+}
+
+fn open_kept(from: usize, to: usize, all: &mut Vec<Frozen>) {
+    while let Some(i) = all.iter().position(|f| f.stage == Stage::Kept && f.from < to && f.to > from) {
+        let f = all.swap_remove(i);
+        part(&f, beside(f.from, f.to, from, to), all);
+    }
+}
+
+fn settle(f: &Frozen, all: &mut Vec<Frozen>) {
+    if !f.steady || f.stage == Stage::Ran || !crate::perf_flags::feed_lean() {
+        return thaw(f);
+    }
+    let keep = QUIET.lock().unwrap_or_else(|e| e.into_inner()).keep(f.from, f.to);
+    if !keep.is_empty() {
+        KEPT.store(true, Ordering::Relaxed);
+    }
+    part(f, keep, all);
+}
+
+fn freeze_steady(from: usize, to: usize, event: Event) -> bool {
+    let Some((a, b)) = blocks(from, to) else { return false };
+    let cards = {
+        let written = super::CARD_WRITTEN.read().unwrap_or_else(|e| e.into_inner());
+        let mut quiet = QUIET.lock().unwrap_or_else(|e| e.into_inner());
+        quiet.turned(a, b);
+        quiet.cards(|from, to| written.meets(from, to))
+    };
+    if !cards.is_empty() {
+        let mut all = frozen();
+        for at in cards {
+            open_kept(at, at + BLOCK, &mut all);
+        }
+    }
+    let mut kept: Vec<_> =
+        frozen().iter().filter(|f| f.stage == Stage::Kept && f.from >= a && f.to <= b).map(|f| (f.from, f.to)).collect();
+    if kept.is_empty() {
+        return freeze_piece(from, to, event, true);
+    }
+    kept.sort_unstable();
+    LEFT[0].fetch_add(kept.iter().map(|(a, b)| (b - a) as u64).sum(), Ordering::Relaxed);
+    for (a, b) in between(from, to, &kept) {
+        if !freeze_piece(a, b, event, true) {
+            super::written(a, b - a, event);
+        }
+    }
+    true
 }
 
 static FROZEN: Mutex<Vec<Frozen>> = Mutex::new(Vec::new());
@@ -123,10 +300,10 @@ fn frozen() -> MutexGuard<'static, Vec<Frozen>> {
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     let configured = *ON.get_or_init(|| {
-        let on = leila_core::switch::on("LEILA_HEAP_FROZEN");
+        let on = !leila_core::switch::off("LEILA_HEAP_FROZEN");
         if on {
             tracing::info!(
-                "the fed graphics heap: large write-backs are made read-only and read in title memory by the copy queue (LEILA_HEAP_FROZEN=1)"
+                "the fed graphics heap: large write-backs are made read-only and read in title memory by the copy queue (LEILA_HEAP_FROZEN)"
             );
         }
         on
@@ -136,7 +313,7 @@ pub(super) fn on() -> bool {
 
 pub(super) fn wanted() -> bool {
     static WANTED: OnceLock<bool> = OnceLock::new();
-    *WANTED.get_or_init(|| leila_core::switch::on("LEILA_HEAP_FROZEN") || crate::flip::switches(crate::flip::HEAP_FROZEN))
+    *WANTED.get_or_init(|| !leila_core::switch::off("LEILA_HEAP_FROZEN") || crate::flip::switches(crate::flip::HEAP_FROZEN))
 }
 
 pub(super) fn idle() -> Option<&'static str> {
@@ -154,6 +331,13 @@ pub(super) fn idle() -> Option<&'static str> {
 }
 
 pub(super) fn line(frames: f64) {
+    let [left, opened] = LEFT.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    if left > 0.0 {
+        tracing::info!(
+            "traffic, fed heap kept, a frame: {:.2} MB of the region written back whole left alone, {opened:.2} pieces of it opened by a write",
+            left / 1e6
+        );
+    }
     let c = COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     if c.iter().all(|&n| n == 0.0) {
         return;
@@ -220,20 +404,21 @@ fn open(views: &[(usize, usize)]) {
 }
 
 fn thaw(f: &Frozen) {
-    let mut views = Vec::new();
-    crate::titleviews::pieces(f.from, f.to - f.from, &mut views);
-    crate::watch::thawing(f.from, f.to, || open(&views));
+    open_views(f.from, f.to);
     LIVE.fetch_sub(1, Ordering::AcqRel);
 }
 
+fn open_views(from: usize, to: usize) {
+    let mut views = Vec::new();
+    crate::titleviews::pieces(from, to - from, &mut views);
+    crate::watch::thawing(from, to, || open(&views));
+}
+
 fn sweep(all: &mut Vec<Frozen>, landed: impl Fn(u64) -> bool) {
-    all.retain(|f| {
-        let done = f.stage.done(&landed);
-        if done {
-            thaw(f);
-        }
-        !done
-    });
+    let ran: Vec<Frozen> = all.extract_if(.., |f| f.stage.done(&landed)).collect();
+    for f in &ran {
+        settle(f, all);
+    }
 }
 
 pub(crate) fn clear(from: usize, to: usize) -> bool {
@@ -257,6 +442,19 @@ pub(crate) fn shown_again(aliases: impl FnOnce() -> Vec<usize>) {
 }
 
 pub(super) fn freeze(from: usize, to: usize, event: Event) -> bool {
+    let steady = from != 0 && STEADY.each_ref().map(|s| s.load(Ordering::Relaxed)) == [from, to];
+    if steady && crate::perf_flags::feed_lean() {
+        return freeze_steady(from, to, event);
+    }
+    if steady && KEPT.load(Ordering::Relaxed) {
+        let mut all = frozen();
+        let kept: Vec<Frozen> = all.extract_if(.., |f| f.stage == Stage::Kept).collect();
+        kept.iter().for_each(thaw);
+    }
+    freeze_piece(from, to, event, false)
+}
+
+fn freeze_piece(from: usize, to: usize, event: Event, steady: bool) -> bool {
     let Some((a, b)) = blocks(from, to) else { return false };
     if direct::in_use() || super::check_active() || STOPPED.load(Ordering::Relaxed) {
         return false;
@@ -281,7 +479,7 @@ pub(super) fn freeze(from: usize, to: usize, event: Event) -> bool {
         if all.iter().any(|f| f.from < b && f.to > a) {
             return false;
         }
-        all.push(Frozen { from: a, to: b, copies: Vec::new(), stage: Stage::Making });
+        all.push(Frozen { from: a, to: b, copies: Vec::new(), stage: Stage::Making, steady });
         LIVE.fetch_add(1, Ordering::AcqRel);
         EVER.store(true, Ordering::Release);
         if writes().meet(a, b) {
@@ -343,6 +541,7 @@ fn queue(a: usize, b: usize, sources: &[crate::inplace::Source], event: Event) -
     for s in sources {
         let seq = next_seq();
         copies.push(seq);
+        feed.window_queued((s.at - start) as u64, s.len, true);
         feed.queued.push(Queued {
             seq,
             buffer: s.buffer.clone(),
@@ -401,9 +600,16 @@ pub(crate) fn release(from: usize, to: usize) -> bool {
             let Some(i) = all.iter().position(|f| f.from < to && f.to > from) else { break };
             found = true;
             let stage = all[i].stage;
+            if stage == Stage::Kept {
+                let f = all.swap_remove(i);
+                QUIET.lock().unwrap_or_else(|e| e.into_inner()).wrote(from.max(f.from) / BLOCK * BLOCK, to.min(f.to));
+                LEFT[1].fetch_add(1, Ordering::Relaxed);
+                part(&f, beside(f.from, f.to, from, to), &mut all);
+                continue;
+            }
             if stage.done(crate::host::copies_ran) {
                 let f = all.swap_remove(i);
-                thaw(&f);
+                settle(&f, &mut all);
                 continue;
             }
             stage
@@ -544,7 +750,7 @@ mod tests {
 
     #[test]
     fn a_range_is_free_only_behind_its_own_signal() {
-        let one = |from: usize, stage| Frozen { from, to: from + 0x1000, copies: vec![from as u64], stage };
+        let one = |from: usize, stage| Frozen { from, to: from + 0x1000, copies: vec![from as u64], stage, steady: false };
         let landed = |value| value <= 5;
         LIVE.fetch_add(2, Ordering::AcqRel);
         let mut all = vec![
@@ -555,9 +761,90 @@ mod tests {
             one(0x5000, Stage::Signalled(6)),
             one(0x6000, Stage::Signalled(5)),
             one(0x7000, Stage::Ran),
+            one(0x8000, Stage::Kept),
         ];
         sweep(&mut all, landed);
-        assert_eq!(all.iter().map(|f| f.from).collect::<Vec<_>>(), [0x1000, 0x2000, 0x3000, 0x4000, 0x5000]);
+        assert_eq!(all.iter().map(|f| f.from).collect::<Vec<_>>(), [0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x8000]);
+    }
+
+    #[test]
+    fn pieces_beside_and_between_what_is_kept() {
+        assert_eq!(between(5, 100, &[]), [(5, 100)]);
+        assert_eq!(between(5, 100, &[(5, 20), (30, 40)]), [(20, 30), (40, 100)]);
+        assert_eq!(between(5, 100, &[(10, 100)]), [(5, 10)]);
+        assert!(between(5, 100, &[(5, 100)]).is_empty());
+        let (a, b) = (0x10_0000, 0x10_0000 + 16 * BLOCK);
+        assert_eq!(beside(a, b, a + 5 * BLOCK + 7, a + 5 * BLOCK + 8), [(a, a + 5 * BLOCK), (a + 6 * BLOCK, b)]);
+        assert_eq!(beside(a, b, a + 2 * BLOCK, a + 2 * BLOCK + 1), [(a + 3 * BLOCK, b)]);
+        assert_eq!(beside(a, b, a + 5 * BLOCK - 1, a + 5 * BLOCK + 1), [(a, a + 4 * BLOCK), (a + 6 * BLOCK, b)]);
+        assert!(beside(a, b, a - 9, b + 9).is_empty());
+    }
+
+    #[test]
+    fn a_kept_piece_is_cut_at_the_block_written() {
+        LIVE.fetch_add(1, Ordering::AcqRel);
+        let (a, b) = (0x10_0000, 0x10_0000 + 16 * BLOCK);
+        let f = Frozen { from: a, to: b, copies: vec![3], stage: Stage::Signalled(1), steady: true };
+        let mut all = Vec::new();
+        part(&f, vec![(a, b)], &mut all);
+        assert_eq!(all, [Frozen { from: a, to: b, copies: Vec::new(), stage: Stage::Kept, steady: true }]);
+        let f = all.pop().unwrap();
+        part(&f, beside(a, b, a + 8 * BLOCK, a + 8 * BLOCK + 8), &mut all);
+        assert_eq!(all.iter().map(|f| (f.from, f.to)).collect::<Vec<_>>(), [(a, a + 8 * BLOCK), (a + 9 * BLOCK, b)]);
+        for f in std::mem::take(&mut all) {
+            part(&f, Vec::new(), &mut all);
+        }
+        assert!(all.is_empty());
+    }
+
+    #[test]
+    fn a_block_written_often_is_tried_less_and_less() {
+        let (a, b) = (0x10_0000, 0x10_0000 + 16 * BLOCK);
+        let mut q = Quiet::new();
+        let mut faults = 0;
+        for _ in 0..8192 {
+            q.turned(a, b);
+            let kept = q.keep(a, b);
+            if kept == [(a, b)] {
+                faults += 1;
+                q.wrote(a + 6 * BLOCK, a + 6 * BLOCK + 1);
+            } else {
+                assert_eq!(kept, [(a, a + 6 * BLOCK), (a + 7 * BLOCK, b)]);
+            }
+        }
+        assert!((5..=9).contains(&faults), "{faults}");
+        q.wrote(a, a + 1);
+        let until = q.turn + WRITABLE_FOR;
+        assert_eq!(q.at(a).unwrap().until, until);
+        q.turned(a, b - BLOCK);
+        assert_eq!(q.keep(a, b - BLOCK), [(a, b - BLOCK)]);
+        assert!(q.keep(b, b + BLOCK).is_empty());
+    }
+
+    #[test]
+    fn a_block_the_card_was_given_to_write_is_kept_no_more() {
+        let (a, b) = (0x10_0000, 0x10_0000 + 16 * BLOCK);
+        let mut q = Quiet::new();
+        q.turned(a, b);
+        assert!(q.cards(|_, _| false).is_empty());
+        assert_eq!(q.keep(a, b), [(a, b)]);
+        let written = |from: usize, to: usize| from < a + 6 * BLOCK + 8 && to > a + 6 * BLOCK - 32;
+        assert_eq!(q.cards(written), [a + 5 * BLOCK, a + 6 * BLOCK]);
+        assert!(q.cards(written).is_empty(), "told once");
+        for _ in 0..3000 {
+            q.turned(a, b);
+        }
+        assert_eq!(q.keep(a, b), [(a, a + 5 * BLOCK), (a + 7 * BLOCK, b)]);
+        LIVE.fetch_add(1, Ordering::AcqRel);
+        let mut all = vec![Frozen { from: a, to: b, copies: Vec::new(), stage: Stage::Kept, steady: true }];
+        for at in [a + 5 * BLOCK, a + 6 * BLOCK] {
+            open_kept(at, at + BLOCK, &mut all);
+        }
+        let mut left: Vec<_> = all.iter().map(|f| (f.from, f.to)).collect();
+        left.sort_unstable();
+        assert_eq!(left, [(a, a + 5 * BLOCK), (a + 7 * BLOCK, b)]);
+        open_kept(a, b, &mut all);
+        assert!(all.is_empty());
     }
 
     #[test]
@@ -576,6 +863,10 @@ mod tests {
 
     #[test]
     fn without_it_nothing_is_frozen_and_the_arm_says_so() {
+        crate::host::alone_in_process::alone(module_path!(), "without_it_nothing_is_frozen_and_the_arm_says_so", &[("LEILA_HEAP_FROZEN", "0")], without_it_nothing_is_frozen_and_the_arm_says_so_body);
+    }
+
+    fn without_it_nothing_is_frozen_and_the_arm_says_so_body() {
         assert!(!on() && !wanted());
         assert!(!release(0, usize::MAX) && !faulted(0x1000) && clear(0, usize::MAX));
         assert!(idle().is_some_and(|why| !why.contains(';')));

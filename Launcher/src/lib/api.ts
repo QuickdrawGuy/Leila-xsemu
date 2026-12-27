@@ -12,6 +12,8 @@ export type EnhancementPanel = {
   current: EnhancementPreset | null;
 };
 
+export type WarpFile = { file: string | null; good: boolean; chosen: boolean };
+
 export type Family = "xbox" | "playstation" | "generic";
 export type InputDevice = {
   family: Family;
@@ -83,6 +85,8 @@ export type Options = {
   framePacing: string;
   fpsCap: number;
   textureDetail: number;
+  textureAuto: boolean;
+  textureNear: boolean;
   sharpening: number;
   reflex: string;
   watchdogOff: boolean;
@@ -106,6 +110,8 @@ export type Options = {
   skipIntro: boolean;
   keptMipsMb: number | null;
   hudless: boolean;
+  fsrMulti: boolean;
+  evenSteps: boolean;
   paperWhite: number;
   stretch: boolean;
   dlssLog: boolean;
@@ -116,8 +122,10 @@ export type Theme = "dark" | "winter" | "contrast";
 
 export type Config = {
   theme: Theme;
+  language: string;
   myPc: Pc | null;
   showPicker: boolean;
+  askWish: boolean;
   gameDir: string | null;
   installDir: string;
   options: Options;
@@ -157,7 +165,7 @@ export type Picker = {
 };
 export type Plan = { tier: string; options: Options; advice: string[] };
 
-export type Mode = { up: "off" | "fsr" | "dlss" | "xess"; kind: string; times: number | null; pending: boolean };
+export type Mode = { up: "off" | "fsr" | "dlss" | "xess"; kind: string; times: number | null; pending: boolean; why: "card" | "windows" | "runtime" | "files" | "ditto" | null };
 export type Fix = {
   switch: string;
   title: string;
@@ -186,6 +194,8 @@ export type View = {
   engineReady: boolean;
   engineVersion: string | null;
   dlssReady: boolean;
+  dittoReady: boolean;
+  dlss5Found: boolean;
   busy: boolean;
   settingsFound: boolean;
   appVersion: string;
@@ -196,11 +206,16 @@ export type View = {
   engineBuild: string;
   presets: PresetStatus;
   firstStart: boolean;
+  askRun: boolean;
+  runChange: string | null;
 };
 
 export type PresetLine = { label: string; value: string; lower: boolean };
 export type PresetInfo = { id: string; name: string; group: string; description: string; givesUp: string; forWhom: string; lines: PresetLine[]; levels: Record<string, string> };
-export type PresetStatus = { current: string; chosen: string; recommended: string; reason: string; canUndo: boolean; tooSmall: Record<string, string> };
+export type Wish = "lightest" | "lighter" | "smoother" | "balanced" | "best-picture";
+export type Felt = "slow" | "good" | "nicer";
+export type BestPlan = { wish: Wish; preset: string; name: string; reason: string; on: boolean; options: Options };
+export type PresetStatus = { current: string; chosen: string; recommended: string; reason: string; best: Wish | null; canUndo: boolean; tooSmall: Record<string, string> };
 
 export type InstallCheck = { dir: string; official: boolean; hasData: boolean; cloud: boolean; hasSaves: boolean };
 export type Bring = "move" | "copy" | "add" | "use";
@@ -216,10 +231,16 @@ export type Report = {
     ramMb: number; gpu: Gpu | null; os: string; osBuild: number;
     hybrid?: boolean; onBattery?: boolean; batterySaver?: boolean;
     pageFile?: PageFile | null;
+    platform?: { uploadHeaps: boolean };
   };
+  xessFrames: boolean;
+  rtx: number;
+  cards: [string, string][];
 };
 
 export type Check = { id: string; name: string; ok: boolean; required: boolean; detail: string; fix: string | null };
+export type Bar = "on" | "on-needs-windows" | "on-needs-driver" | "off" | "off-needs-windows" | "not-this-card" | "not-this-pc";
+export type CardState = { bar: Bar | null; oldDriver: boolean };
 export type Heap = { set: boolean; mb: number | null; cache: string | null; cacheOk: boolean };
 
 export type ShareOutcome = { count: number; skipped: number; backup: string | null; file: string };
@@ -243,7 +264,14 @@ export const api = {
   cancelCapture: () => invoke<void>("cancel_capture"),
   enhancementPanel: () => invoke<EnhancementPanel>("enhancement_panel"),
   changeEnhancement: (action: EnhancementChange) => invoke<View>("change_enhancement", { action }),
+  warpFile: () => invoke<WarpFile>("warp_file"),
+  chooseWarpFile: (path: string | null) => invoke<WarpFile>("choose_warp_file", { path }),
+  removeOlder: () => invoke<number>("remove_older"),
+  packLogs: () => invoke<string>("pack_logs"),
+  compared: () => invoke<string | null>("compared"),
   setTheme: (theme: Theme) => invoke<void>("set_theme", { theme }),
+  language: () => invoke<string>("launcher_language"),
+  setLanguage: (language: string) => invoke<void>("set_launcher_language", { language }),
   setGameDir: (path: string) => invoke<View>("set_game_dir", { path }),
   checkInstallDir: (path: string) => invoke<InstallCheck>("check_install_dir", { path }),
   setInstallDir: (path: string, bring: Bring, allowOfficial: boolean) =>
@@ -252,13 +280,18 @@ export const api = {
   importOfficial: (accept: boolean) => invoke<string>("import_official", { accept }),
   saveOptions: (options: Options) => invoke<View>("save_options", { options }),
   preset: (name: string) => invoke<Graphics>("preset", { name }),
+  bestPlans: (options: Options) => invoke<BestPlan[]>("best_plans", { options }),
+  bestApply: (wish: Wish, options: Options) => invoke<Options>("best_apply", { wish, options }),
   recommended: (tier?: string) => invoke<Options>("recommended", { tier }),
   picker: () => invoke<Picker>("pc_picker"),
   previewPc: (pc: Pc) => invoke<Plan>("preview_pc", { pc }),
+  firstWish: (wish: Wish | null) => invoke<View>("first_wish", { wish }),
+  runRated: (felt: Felt) => invoke<{ view: View; atTheEnd: boolean }>("run_rated", { felt }),
   applyPc: (pc: Pc | null) => invoke<View>("apply_pc", { pc }),
   resetFixes: () => invoke<Options>("reset_fixes"),
   profile: (path: string, isImport: boolean) => invoke<Options>("launcher_profile", { path, import: isImport }),
   report: () => invoke<Report>("system_report"),
+  cardState: () => invoke<CardState | null>("card_state"),
   prerequisites: () => invoke<Check[]>("prerequisites"),
   fix: (id: string) => invoke<void>("fix", { id }),
   pagefile: () => invoke<Check>("pagefile"),
@@ -272,6 +305,7 @@ export const api = {
   closeGame: () => invoke<void>("close_game"),
   openFolder: (which: string) => invoke<void>("open_folder", { which }),
   gameOptions: () => invoke<[string, string | null][]>("game_options"),
+  hdrScreen: () => invoke<boolean | null>("hdr_screen"),
   setGameOption: (key: string, value: string) => invoke<void>("set_game_option", { key, value }),
   backup: () => invoke<ShareOutcome>("share", { kind: "backup", import: false, path: "" }),
   share: (kind: "settings" | "saves" | "folder", isImport: boolean, path: string) => invoke<ShareOutcome>("share", { kind, import: isImport, path }),

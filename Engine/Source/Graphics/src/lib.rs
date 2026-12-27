@@ -2,6 +2,14 @@
 mod submitzones;
 #[path = "Descriptors/cardtable.rs"]
 mod cardtable;
+#[path = "Device/cardpick.rs"]
+pub mod cardpick;
+#[path = "Diagnostics/compare.rs"]
+pub mod compare;
+#[path = "Memory/carduploads.rs"]
+mod carduploads;
+#[path = "Memory/cardwindow.rs"]
+mod cardwindow;
 #[path = "Submission/submitahead.rs"]
 mod submitahead;
 #[path = "Submission/feed.rs"]
@@ -58,6 +66,8 @@ mod heaps;
 mod sparse;
 #[path = "Memory/cardmem.rs"]
 pub mod cardmem;
+#[path = "Memory/cardroom.rs"]
+mod cardroom;
 #[path = "Memory/hostmem.rs"]
 mod hostmem;
 #[path = "Heaps/poolheap.rs"]
@@ -106,6 +116,8 @@ pub mod frame_warp;
 pub(crate) mod latewarp;
 #[path = "RayTracing/rr/rr.rs"]
 pub mod rr;
+#[path = "RayTracing/rrraw/rrraw.rs"]
+pub mod rrraw;
 #[path = "Present/present_queue.rs"]
 mod present_queue;
 #[path = "Pacing/present_pace.rs"]
@@ -126,8 +138,12 @@ pub mod ffx;
 pub mod fsr;
 #[path = "Upscaling/xess.rs"]
 pub mod xess;
+#[path = "FrameGeneration/xefg/xefg.rs"]
+mod xefg;
 #[path = "FrameGeneration/fsrfg.rs"]
 mod fsrfg;
+#[path = "FrameGeneration/fsrmulti.rs"]
+mod fsrmulti;
 #[path = "FrameGeneration/mvfg.rs"]
 mod mvfg;
 #[path = "RayTracing/ray_regen.rs"]
@@ -176,6 +192,8 @@ pub mod frame;
 mod finals;
 #[path = "Profiling/cardzones.rs"]
 pub mod cardzones;
+#[path = "Diagnostics/drawstat.rs"]
+mod drawstat;
 #[path = "Submission/fillclose.rs"]
 mod fillclose;
 #[path = "Descriptors/formatviews.rs"]
@@ -209,6 +227,8 @@ pub mod overlay;
 mod output_mode;
 #[path = "Memory/pagetable.rs"]
 mod pagetable;
+#[path = "Present/photo.rs"]
+pub mod photo;
 #[path = "Pipelines/pipeline/pipeline.rs"]
 pub mod pipeline;
 #[path = "Draw/primitive.rs"]
@@ -223,6 +243,10 @@ mod queues;
 pub mod reflex;
 #[path = "Memory/regions.rs"]
 pub mod regions;
+#[path = "Memory/releases.rs"]
+pub mod releases;
+#[path = "Memory/evict.rs"]
+mod evict;
 #[path = "Memory/residency.rs"]
 mod residency;
 #[path = "Heaps/resource.rs"]
@@ -280,6 +304,14 @@ mod texlevels;
 mod tdr;
 #[path = "Profiling/traffic.rs"]
 mod traffic;
+#[path = "Submission/listahead.rs"]
+mod listahead;
+#[path = "Draw/nativedraws.rs"]
+pub mod nativedraws;
+#[path = "Submission/listbinds.rs"]
+mod listbinds;
+#[path = "Draw/meshlean/meshlean.rs"]
+mod meshlean;
 #[path = "Memory/ownmem.rs"]
 mod ownmem;
 #[path = "Textures/texture.rs"]
@@ -290,10 +322,14 @@ mod titleviews;
 pub mod planes;
 #[path = "Profiling/stall.rs"]
 mod stall;
+#[path = "Heaps/storagelean/storagelean.rs"]
+pub mod storagelean;
 #[path = "Textures/streamed.rs"]
 pub mod streamed;
 #[path = "Descriptors/tablefill.rs"]
 pub mod tablefill;
+#[path = "Diagnostics/tally.rs"]
+mod tally;
 #[path = "Profiling/vmcalls.rs"]
 mod vmcalls;
 #[path = "HostCopies/watch.rs"]
@@ -312,6 +348,11 @@ pub use host::{
     set_borderless, title_window_made, variable_refresh,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
+pub use pipeline::host::shadow_coverage_offered;
+pub use cardwindow::hint as card_way_hint;
+pub use host::{card_writes_offered, full_window_helps, nvidia_card, radeon_card};
+pub use latewarp::file_found as frame_warp_file;
+pub use sparse::geometry_whole_offered;
 pub use rt::{allow_no_ray_tracing, host_inline_rt, inline_rt_switched_off, turn_off_inline_rt};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;

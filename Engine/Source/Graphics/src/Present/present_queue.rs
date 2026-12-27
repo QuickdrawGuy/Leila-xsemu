@@ -151,7 +151,11 @@ pub(crate) fn make(device: &ID3D12Device) -> Option<&'static PresentQueue> {
     QUEUE
         .get_or_init(|| {
             let value = std::env::var("LEILA_FG_PRESENT_QUEUE").ok();
-            if !wanted(value.as_deref()) && !(value.is_none() && leila_core::switch::on("LEILA_FG_OFFLOAD")) {
+            let offload = || {
+                !std::env::var("LEILA_FG_OFFLOAD").is_ok_and(|v| v.trim().eq_ignore_ascii_case("auto"))
+                    && leila_core::switch::on("LEILA_FG_OFFLOAD")
+            };
+            if !wanted(value.as_deref()) && !(value.is_none() && offload()) {
                 return None;
             }
             match PresentQueue::new(device) {

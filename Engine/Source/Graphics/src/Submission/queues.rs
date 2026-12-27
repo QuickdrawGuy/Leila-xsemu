@@ -75,7 +75,7 @@ pub(crate) fn private_seen() -> bool {
 }
 
 fn private_features() -> bool {
-    let streamline_fg = private_use(crate::slfg::live() && crate::dlssfg::asked_count() != 0);
+    let streamline_fg = private_use((crate::slfg::live() && crate::dlssfg::asked_count() != 0) || crate::xefg::latency());
     private_features_from(
         crate::rr::ready(),
         crate::dlssfg::running().is_some(),

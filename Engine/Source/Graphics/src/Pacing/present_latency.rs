@@ -45,11 +45,11 @@ static WAIT: AtomicIsize = AtomicIsize::new(0);
 
 pub(crate) fn decide() {
     let asked = max_latency() > 0;
-    let proxied = crate::slfg::ready();
+    let proxied = crate::slfg::ready() || crate::xefg::holds();
     WAITABLE.store(asked && !proxied, Relaxed);
     if asked && proxied {
         tracing::info!(
-            "swap chain: LEILA_MAX_FRAME_LATENCY not used with Streamline's swap chain; the swap chain as before"
+            "swap chain: LEILA_MAX_FRAME_LATENCY not used with a frame generator's own swap chain; the swap chain as before"
         );
     }
 }

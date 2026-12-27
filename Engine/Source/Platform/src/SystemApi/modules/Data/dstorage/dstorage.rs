@@ -12,8 +12,10 @@ use leila_formats::bcpack::{self, Tables};
 use leila_gpu::mips::Destination;
 use leila_gpu::pager::{Storage, storage_moved};
 
+mod again;
 mod destinations;
 mod inflate_cache;
+mod parts;
 mod stats;
 mod store;
 
@@ -780,6 +782,9 @@ fn run_job<'a>(
 ) -> MutexGuard<'a, Lanes> {
     stats::started(job.queued);
     let mut result = execute_guarded(&job, execute);
+    if result.is_ok() {
+        again::served(&job.request);
+    }
     if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
         let mut lanes = scheduler.lock();
         lanes.release_staging(&mut job);
@@ -1276,6 +1281,11 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let into = request
         .address_destination()
         .map(|(at, len)| leila_gpu::mips::destination(at, len));
+    if let (Some((at, len)), Some(Destination::Title)) = (request.address_destination(), &into)
+        && let Some(of) = unsafe { this.as_ref() }
+    {
+        leila_gpu::storagelean::queued(of.state.id, at, len);
+    }
     queue(this, Command::Read(QueuedRequest::new(request), into));
 }
 
@@ -1338,6 +1348,7 @@ fn queue(this: QueueRef, command: Command) {
 extern "system" fn submit(this: QueueRef) {
     let _zone = leila_tracy::zone!("dstorage: the title submits");
     let id = unsafe { &*this }.state.id;
+    leila_gpu::storagelean::submitted(id);
     let Some(scheduler) = scheduler() else {
         return;
     };
@@ -1415,6 +1426,12 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })
         .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
+    }
+    if parts::takes(request) {
+        if stats::timed(Phase::Write, || parts::serve(request, into))? {
+            storage_moved(Storage::Decoded, size);
+        }
+        return Ok(Served::Decoded);
     }
     if let Some(entry) = inflate_cache::serve(request) {
         let entry = entry?;
@@ -1744,18 +1761,19 @@ fn read_file_bytes(request: &Request) -> Result<ScratchBuf, HRESULT> {
     if size == 0 {
         return Ok(ScratchBuf::take(ScratchSlot::Source, 0));
     }
-    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    let file_len = state.len().map_err(|error| from_win32(&error))?;
-    if request
-        .offset
-        .checked_add(u64::from(request.source_size))
-        .is_none_or(|end| end > file_len)
-    {
-        return Err(END_OF_FILE);
-    }
+    source_inside(request)?;
     let mut bytes = ScratchBuf::take(ScratchSlot::Source, size);
     read_into(request, bytes.as_mut_slice())?;
     Ok(bytes)
+}
+
+fn source_inside(request: &Request) -> Result<(), HRESULT> {
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let file_len = state.len().map_err(|error| from_win32(&error))?;
+    match request.offset.checked_add(u64::from(request.source_size)) {
+        Some(end) if end <= file_len => Ok(()),
+        _ => Err(END_OF_FILE),
+    }
 }
 
 fn read_source(request: &Request) -> Result<SourceBytes, HRESULT> {
@@ -1914,6 +1932,11 @@ fn into_destination(
     leila_gpu::kernel_write_begins(request.destination as usize, len);
     let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
     let done = fill(out);
+    if let Ok(wrote) = done {
+        let asked = request.destination_size as usize;
+        let wrote = wrote.min(asked);
+        leila_gpu::storagelean::short(request.destination as usize + wrote, asked - wrote);
+    }
     leila_gpu::kernel_wrote(request.destination as usize, len);
     #[cfg(test)]
     inflate_cache::tests::NOTIFIED.set(Some((request.destination as usize, len)));

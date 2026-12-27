@@ -34,6 +34,17 @@ pub(super) fn status() -> Option<&'static str> {
         .and_then(|r| r.as_ref().err().map(String::as_str))
 }
 
+pub(super) fn found() -> bool {
+    static FOUND: OnceLock<bool> = OnceLock::new();
+    ready()
+        || *FOUND.get_or_init(|| {
+            let explicit = std::env::var_os("LEILA_FRAMEWARP_DLL");
+            let folder = |var: &str| std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from);
+            let (model, streamline) = (folder("LEILA_DLSS_PATH"), folder("LEILA_STREAMLINE_DIR"));
+            select(explicit.as_deref(), model.as_deref(), streamline.as_deref(), steam_candidate).is_ok_and(|p| p.is_file())
+        })
+}
+
 pub(super) fn get(model: Option<&Path>) -> Result<&'static Runtime, &'static str> {
     RUNTIME
         .get_or_init(|| {

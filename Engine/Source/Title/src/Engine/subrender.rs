@@ -69,6 +69,14 @@ pub struct AsyncQueue {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub struct AsyncMask {
+    pub asked: usize,
+    pub set: Site,
+    pub latch: usize,
+    pub call: crate::mips::CallSite,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct Particles {
     pub alloc: Site,
     pub free: Site,
@@ -91,6 +99,7 @@ pub struct Subrender {
     pub tag_index: Site,
     pub rank_bounds: [Site; 3],
     pub async_compute: Site,
+    pub async_mask: AsyncMask,
     pub async_queue: AsyncQueue,
     pub context_slots: Site,
     pub track_slots: [Site; 6],
@@ -126,6 +135,12 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
         Site { rva: 0x4DE_B657, old: &[0x48, 0x83, 0xF8, 0x04] },
     ],
     async_compute: Site { rva: 0x19F_4F78, old: &[0xC6, 0x05, 0xDA, 0xE9, 0xF4, 0x08, 0x01] },
+    async_mask: AsyncMask {
+        asked: 0x76B_8FE0,
+        set: Site { rva: 0x1CA_31F0, old: &[0xB8, 0x4F, 0xDE, 0x00, 0x00] },
+        latch: 0x262_9530,
+        call: CallSite { rva: 0x3D9_5E49, bytes: [0xE8, 0xE2, 0x36, 0x89, 0xFE] },
+    },
     context_slots: Site { rva: 0x247_0CE4, old: &[0xC6, 0x05, 0x91, 0xCE, 0x16, 0x05, 0x1F] },
     track_slots: [
         Site { rva: 0x4DB_D74D, old: &[0x4D, 0x8B, 0x64, 0xFD, 0x00] },

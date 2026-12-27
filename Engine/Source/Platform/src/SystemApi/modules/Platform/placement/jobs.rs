@@ -181,7 +181,8 @@ fn apply(plan: Plan) -> [usize; 3] {
     }
     flip::TRANSLATORS_OVER.store(plan.over, Relaxed);
     flip::TRANSLATORS_READY.store(plan.ready, Relaxed);
-    flip::TRANSLATORS_LEVEL.store(plan.level && counts[2] != 0, Relaxed);
+    let everywhere = counts[2] != 0 || (counts[0] != 0 && super::let_go());
+    flip::TRANSLATORS_LEVEL.store(plan.level && everywhere, Relaxed);
     counts
 }
 
