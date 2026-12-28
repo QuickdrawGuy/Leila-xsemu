@@ -130,8 +130,8 @@ struct Shared {
     options: u32,
     process: u32,
     chunk: usize,
-    streams: Vec<Mutex<Option<Stream>>>,
-    spare: Mutex<Vec<Stream>>,
+    streams: Vec<Mutex<Option<Box<Stream>>>>,
+    spare: Mutex<Vec<(usize, Box<Stream>)>>,
     in_flight: AtomicU32,
     owed: AtomicU32,
 }
@@ -273,8 +273,10 @@ fn execute(shared: &Shared, connection: usize, stream: usize, command: Command, 
                 } else {
                     let kept = if audio_pool_on() {
                         let mut spare = shared.spare.lock().unwrap_or_else(|e| e.into_inner());
-                        spare.iter().rposition(|s| s.channels() == channels as usize).map(|at| {
-                            let mut s = spare.swap_remove(at);
+                        let at = kept_for(&spare, stream, channels as usize, threads(), super::soundlean::on());
+                        let kept = at.map(|at| spare.swap_remove(at).1);
+                        drop(spare);
+                        kept.map(|mut s| {
                             s.restart(start_pitch);
                             s
                         })
@@ -287,7 +289,7 @@ fn execute(shared: &Shared, connection: usize, stream: usize, command: Command, 
                     } else {
                         match Stream::new(shared.process, channels, start_pitch) {
                             Some(s) => {
-                                *slot = Some(s);
+                                *slot = Some(Box::new(s));
                                 result.error = S_OK;
                             }
                             None => {
@@ -302,7 +304,7 @@ fn execute(shared: &Shared, connection: usize, stream: usize, command: Command, 
                 if let Some(s) = slot.take()
                     && audio_pool_on()
                 {
-                    shared.spare.lock().unwrap_or_else(|e| e.into_inner()).push(s);
+                    shared.spare.lock().unwrap_or_else(|e| e.into_inner()).push((stream, s));
                 }
                 #[cfg(feature = "diagnostics")]
                 opus_log(connection, stream, None);
@@ -314,7 +316,7 @@ fn execute(shared: &Shared, connection: usize, stream: usize, command: Command, 
             }
             Command::Notify => {}
             Command::Process(command) => {
-                PCM.with_borrow_mut(|pcm| match slot.as_mut() {
+                PCM.with_borrow_mut(|pcm| match slot.as_deref_mut() {
                     Some(Stream { decoder: Some(d), converter: None }) => {
                         process(d, shared.options, &command, pcm, &mut result);
                     }
@@ -328,6 +330,24 @@ fn execute(shared: &Shared, connection: usize, stream: usize, command: Command, 
     }
     let _ = connection;
     result
+}
+
+fn kept_for(
+    spare: &[(usize, Box<Stream>)],
+    stream: usize,
+    channels: usize,
+    threads: usize,
+    near: bool,
+) -> Option<usize> {
+    let any = || spare.iter().rposition(|(_, s)| s.channels() == channels);
+    if !near {
+        return any();
+    }
+    let same = spare.iter().rposition(|(was, s)| was % threads == stream % threads && s.channels() == channels);
+    let at = same.or_else(any);
+    super::soundlean::count(&super::soundlean::DECODERS_TAKEN, usize::from(at.is_some()));
+    super::soundlean::count(&super::soundlean::DECODERS_NEAR, usize::from(same.is_some()));
+    at
 }
 
 fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
@@ -944,6 +964,21 @@ mod tests {
             options: 0,
             context: 0x1234,
         }
+    }
+
+    #[test]
+    fn a_kept_decoder_goes_to_its_own_thread_first() {
+        let kept = |list: &[(usize, u32)]| -> Vec<(usize, Box<Stream>)> {
+            list.iter().map(|&(was, channels)| (was, Box::new(Stream::new(DECODE_OPUS, channels, 1.0).unwrap()))).collect()
+        };
+        let spare = kept(&[(1, 1), (5, 2), (9, 1), (2, 1), (3, 2)]);
+        assert_eq!(kept_for(&spare, 13, 1, 4, false), Some(3));
+        assert_eq!(kept_for(&spare, 13, 2, 4, false), Some(4));
+        assert_eq!(kept_for(&spare, 13, 1, 4, true), Some(2));
+        assert_eq!(kept_for(&spare, 13, 2, 4, true), Some(1));
+        assert_eq!(kept_for(&spare, 4, 1, 4, true), Some(3));
+        assert_eq!(kept_for(&[], 4, 1, 4, true), None);
+        println!("a stream is {} bytes, a slot of one {}", size_of::<Stream>(), size_of::<Mutex<Option<Box<Stream>>>>());
     }
 
     #[test]

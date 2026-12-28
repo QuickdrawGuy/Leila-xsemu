@@ -146,6 +146,7 @@ pub(super) fn when_localized(when: When) -> String {
     match when {
         When::Now => leila_core::i18n::text("menu.effect.now").to_owned(),
         When::Reset => leila_core::i18n::text("menu.effect.reset").to_owned(),
+        When::Start(leila_game::settings::ONCE) => leila_core::i18n::text("look.console.next").to_owned(),
         When::Start(why) => leila_core::i18n::format("menu.effect.start", &[&localize_start_reason(why)]),
     }
 }
@@ -157,6 +158,7 @@ fn localize_start_reason(why: &str) -> &str {
         "none of DLSS, FSR, DittoSR or XeSS is there, or no hook of the title's frame reset" => {
             "setting.start_reason.no_upscaler_or_reset"
         }
+        "the title's reflections are set up once, at the start" => "setting.start_reason.raw_reflections",
         _ => return why,
     };
     leila_core::i18n::text(key)

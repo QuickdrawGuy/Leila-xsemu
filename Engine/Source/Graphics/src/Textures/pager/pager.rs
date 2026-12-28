@@ -162,7 +162,7 @@ fn elastic_budget(budget: u64, need: u64, available: u64) -> Option<u64> {
 fn warm_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     let configured = *ON.get_or_init(|| {
-        let on = leila_core::switch::on("LEILA_ARENA_WARM");
+        let on = !leila_core::switch::off("LEILA_ARENA_WARM");
         tracing::info!(on, "streamed memory: pages given back kept for their next owner (LEILA_ARENA_WARM)");
         on
     });
@@ -172,10 +172,88 @@ fn warm_on() -> bool {
 const KEPT_MOST: usize = 1024;
 const DRAINED_AT_ONCE: usize = 64;
 pub(crate) static WARM_HANDED: AtomicBool = AtomicBool::new(false);
-static KEPT: RwLock<BTreeSet<u32>> = RwLock::new(BTreeSet::new());
+fn last_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let configured = *ON.get_or_init(|| {
+        let on = !leila_core::switch::off("LEILA_ARENA_LAST");
+        tracing::info!(on, "streamed memory: of the pages kept, the last given back stay (LEILA_ARENA_LAST)");
+        on
+    });
+    configured != crate::flip::on(crate::flip::ARENA_LAST)
+}
+
+pub(crate) static LONGEST_WENT: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum First {
+    Highest,
+    Lowest,
+    Longest,
+}
+
+static KEPT: RwLock<Kept> = RwLock::new(Kept::new());
 static KEPT_NOW: AtomicUsize = AtomicUsize::new(0);
 
-fn change_kept(change: impl FnOnce(&mut BTreeSet<u32>)) {
+struct Kept {
+    pages: BTreeMap<u32, u64>,
+    by_turn: BTreeMap<u64, u32>,
+    turn: u64,
+}
+
+impl Kept {
+    const fn new() -> Kept {
+        Kept { pages: BTreeMap::new(), by_turn: BTreeMap::new(), turn: 0 }
+    }
+
+    fn len(&self) -> usize {
+        self.pages.len()
+    }
+
+    fn add(&mut self, pages: impl IntoIterator<Item = u32>) {
+        for page in pages {
+            self.turn += 1;
+            if let Some(was) = self.pages.insert(page, self.turn) {
+                self.by_turn.remove(&was);
+            }
+            self.by_turn.insert(self.turn, page);
+        }
+    }
+
+    fn remove(&mut self, pages: impl IntoIterator<Item = u32>) {
+        for page in pages {
+            if let Some(was) = self.pages.remove(&page) {
+                self.by_turn.remove(&was);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.pages.clear();
+        self.by_turn.clear();
+    }
+
+    fn some(&self, n: usize, first: First) -> BTreeSet<u32> {
+        match first {
+            First::Highest => self.pages.keys().rev().take(n).copied().collect(),
+            First::Lowest => self.pages.keys().take(n).copied().collect(),
+            First::Longest => self.by_turn.values().take(n).copied().collect(),
+        }
+    }
+
+    fn runs(&self, page: u32, pages: u32) -> Vec<(u32, u32, bool)> {
+        let mut runs: Vec<(u32, u32, bool)> = Vec::new();
+        for p in page..page.saturating_add(pages) {
+            let is = self.pages.contains_key(&p);
+            match runs.last_mut() {
+                Some((_, n, was)) if *was == is => *n += 1,
+                _ => runs.push((p, 1, is)),
+            }
+        }
+        runs
+    }
+}
+
+fn change_kept(change: impl FnOnce(&mut Kept)) {
     let mut kept = KEPT.write().unwrap_or_else(|e| e.into_inner());
     change(&mut kept);
     KEPT_NOW.store(kept.len(), Ordering::Release);
@@ -195,19 +273,7 @@ fn gone_slow(at: usize, len: usize) -> bool {
         return false;
     }
     let page = |a: usize| u32::try_from((a - base) / PAGE).unwrap_or(u32::MAX);
-    KEPT.read().unwrap_or_else(|e| e.into_inner()).range(page(first)..=page(last)).next().is_some()
-}
-
-fn runs_by_kept(kept: &BTreeSet<u32>, page: u32, pages: u32) -> Vec<(u32, u32, bool)> {
-    let mut runs: Vec<(u32, u32, bool)> = Vec::new();
-    for p in page..page.saturating_add(pages) {
-        let is = kept.contains(&p);
-        match runs.last_mut() {
-            Some((_, n, was)) if *was == is => *n += 1,
-            _ => runs.push((p, 1, is)),
-        }
-    }
-    runs
+    KEPT.read().unwrap_or_else(|e| e.into_inner()).pages.range(page(first)..=page(last)).next().is_some()
 }
 
 fn runs_of(pages: &BTreeSet<u32>) -> Vec<(u32, u32)> {
@@ -715,7 +781,8 @@ pub fn open(base: usize, len: usize) {
     ARENA[0].store(base, Relaxed);
     ARENA[1].store(arena_len, Ordering::Release);
     RESERVED.store(len, Ordering::Release);
-    change_kept(BTreeSet::clear);
+    change_kept(Kept::clear);
+    crate::storagelean::held::clear();
     *state() = Some(State::new(base, pages));
     lower_budget();
     tracing::debug!(
@@ -1083,6 +1150,18 @@ impl Buddy {
         Some(at)
     }
 
+    fn take_at(&mut self, at: u32, order: usize) -> Option<u32> {
+        if order > MAX_ORDER || at & ((1 << order) - 1) != 0 {
+            return None;
+        }
+        let mut k = (order..=MAX_ORDER).find(|&k| self.free[k].remove(&(at >> k << k)))?;
+        while k > order {
+            k -= 1;
+            self.free[k].insert((at >> k << k) ^ (1 << k));
+        }
+        Some(at)
+    }
+
     fn give(&mut self, mut at: u32, mut order: usize) {
         if order > MAX_ORDER {
             return;
@@ -1211,72 +1290,73 @@ impl State {
         );
     }
 
-    fn commit(&self, page: u32, pages: u32) -> bool {
+    fn commit(&self, page: u32, pages: u32, leave: bool) -> bool {
         self.drain();
         if KEPT_NOW.load(Relaxed) == 0 {
             return self.commit_new(page, pages);
         }
-        let runs = runs_by_kept(&KEPT.read().unwrap_or_else(|e| e.into_inner()), page, pages);
+        let runs = KEPT.read().unwrap_or_else(|e| e.into_inner()).runs(page, pages);
         for (at, n, kept) in runs {
             if kept {
-                self.hand_kept(at, n);
+                self.hand_kept(at, n, leave);
             } else if !self.commit_new(at, n) {
                 Self::decommit_at(self.base, page, at - page);
-                Self::give_back(self.base, usize::MAX, false);
+                Self::give_back(self.base, usize::MAX, First::Lowest);
                 return self.commit_new(page, pages);
             }
         }
         true
     }
 
-    fn hand_kept(&self, page: u32, pages: u32) {
+    fn hand_kept(&self, page: u32, pages: u32, leave: bool) {
         let started = std::time::Instant::now();
         let len = pages as usize * PAGE;
-        unsafe { std::ptr::write_bytes(self.address(page) as *mut u8, 0, len) };
-        change_kept(|kept| {
-            (page..page + pages).for_each(|p| {
-                kept.remove(&p);
-            })
-        });
+        if leave {
+            crate::storagelean::spared(crate::storagelean::Spared::Zeroed, len);
+        } else {
+            unsafe { std::ptr::write_bytes(self.address(page) as *mut u8, 0, len) };
+            crate::traffic::add(crate::traffic::ARENA_WARM, len as u64);
+        }
+        change_kept(|kept| kept.remove(page..page + pages));
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
-        crate::traffic::add(crate::traffic::ARENA_WARM, len as u64);
         WARM_HANDED.store(true, Relaxed);
     }
 
     fn let_go(base: usize, page: u32, pages: u32) {
         if warm_on() {
-            Self::keep(base, page, pages, KEPT_MOST);
+            let first = if last_on() { First::Longest } else { First::Highest };
+            Self::keep(base, page, pages, KEPT_MOST, first);
         } else {
             Self::decommit_at(base, page, pages);
         }
     }
 
-    fn keep(base: usize, page: u32, pages: u32, most: usize) {
+    fn keep(base: usize, page: u32, pages: u32, most: usize, first: First) {
         let fit = pages.min(u32::try_from(most).unwrap_or(u32::MAX));
         Self::decommit_at(base, page + fit, pages - fit);
-        change_kept(|kept| kept.extend(page..page + fit));
-        Self::give_back(base, KEPT_NOW.load(Relaxed).saturating_sub(most), true);
+        change_kept(|kept| kept.add(page..page + fit));
+        Self::give_back(base, KEPT_NOW.load(Relaxed).saturating_sub(most), first);
     }
 
-    fn give_back(base: usize, n: usize, highest: bool) {
+    fn give_back(base: usize, n: usize, first: First) {
         if n == 0 {
             return;
         }
-        let out: BTreeSet<u32> = {
-            let kept = KEPT.read().unwrap_or_else(|e| e.into_inner());
-            if highest { kept.iter().rev().take(n).copied().collect() } else { kept.iter().take(n).copied().collect() }
-        };
+        let out = KEPT.read().unwrap_or_else(|e| e.into_inner()).some(n, first);
+        if first == First::Longest {
+            LONGEST_WENT.store(true, Relaxed);
+        }
         for (at, pages) in runs_of(&out) {
             Self::decommit_at(base, at, pages);
         }
-        change_kept(|kept| kept.retain(|p| !out.contains(p)));
+        change_kept(|kept| kept.remove(out));
     }
 
     fn drain(&self) {
         if KEPT_NOW.load(Relaxed) == 0 || warm_on() {
             return;
         }
-        Self::give_back(self.base, DRAINED_AT_ONCE, false);
+        Self::give_back(self.base, DRAINED_AT_ONCE, First::Lowest);
     }
 
     fn commit_new(&self, page: u32, pages: u32) -> bool {
@@ -1289,6 +1369,7 @@ impl State {
         let Some(at) = (page as usize).checked_mul(PAGE).and_then(|off| self.base.checked_add(off)) else {
             return false;
         };
+        crate::storagelean::held::emptied(at, len);
         let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
         if done.is_null() {
@@ -1317,6 +1398,7 @@ impl State {
         let Some(at) = (page as usize).checked_mul(PAGE).and_then(|off| base.checked_add(off)) else {
             return;
         };
+        crate::storagelean::held::emptied(at, len);
         let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
         if !done {
@@ -1348,7 +1430,8 @@ impl State {
             return None;
         };
         self.settle();
-        let Some(page) = self.buddy.take(order) else {
+        let place = crate::storagelean::held::place(rounded as usize, kind == Kind::Gpu).and_then(|at| self.page_of(at));
+        let Some(page) = place.and_then(|page| self.buddy.take_at(page, order)).or_else(|| self.buddy.take(order)) else {
             refuse(REFUSED_ROOM, rounded);
             return None;
         };
@@ -1357,12 +1440,19 @@ impl State {
             refuse(REFUSED_ROOM, rounded);
             return None;
         };
-        if !self.commit(page, committed) {
+        let gpu = kind == Kind::Gpu;
+        let parts = crate::storagelean::leaves(rounded as usize, gpu);
+        let leave = parts.is_some();
+        if !self.commit(page, committed, leave) {
             self.buddy.give(page, order);
             refuse(REFUSED_ROOM, rounded);
             return None;
         }
         self.blocks.insert(page, Block { order: order as u8, kind, committed });
+        for (a, b) in parts.unwrap_or_default() {
+            unsafe { std::ptr::write_bytes((self.address(page) + a) as *mut u8, 0, b - a) };
+        }
+        crate::storagelean::handed(self.address(page), rounded as usize, gpu, leave);
         self.counted = self.counted.saturating_add(rounded);
         Some(self.address(page))
     }
@@ -1385,6 +1475,7 @@ impl State {
             return None;
         }
         self.blocks.remove(&page);
+        crate::storagelean::gone(address, b.committed as usize * PAGE, kind == Kind::Gpu);
         self.give(page, b.order as usize, b.committed);
         let committed_bytes = u64::from(b.committed).saturating_mul(PAGE as u64);
         self.counted = self.counted.saturating_sub(committed_bytes);
@@ -1449,7 +1540,7 @@ impl State {
             refuse(REFUSED_ROOM, asked);
             return None;
         };
-        if !self.commit(page, 1) {
+        if !self.commit(page, 1, false) {
             self.buddy.give(page, 0);
             refuse(REFUSED_ROOM, asked);
             return None;
@@ -1923,6 +2014,14 @@ fn slots_for(size: u64) -> u32 {
 }
 
 pub unsafe fn free_map(map: *mut u8) {
+    if crate::releases::on() {
+        let bytes: u64 = unsafe {
+            (0..usize::from(map.read()) + usize::from(map.add(1).read())).map(|i| chunk(map, i).add(2).read_unaligned()).sum()
+        };
+        if bytes >= crate::releases::LEAST {
+            crate::releases::note(bytes);
+        }
+    }
     let t = Locked::take();
     let (mut virtuals, physicals, kept) =
         unsafe { (usize::from(map.read()), usize::from(map.add(1).read()), map.add(2).cast::<u16>().read_unaligned()) };
@@ -2971,13 +3070,39 @@ mod tests {
 
     #[test]
     fn a_range_is_split_where_kept_pages_begin_and_end() {
-        let kept = BTreeSet::from([3, 4, 7]);
-        assert_eq!(runs_by_kept(&kept, 2, 6), [(2, 1, false), (3, 2, true), (5, 2, false), (7, 1, true)]);
-        assert_eq!(runs_by_kept(&kept, 3, 2), [(3, 2, true)]);
-        assert_eq!(runs_by_kept(&BTreeSet::new(), 0, 4), [(0, 4, false)]);
-        assert!(runs_by_kept(&kept, 3, 0).is_empty());
-        assert_eq!(runs_of(&kept), [(3, 2), (7, 1)]);
+        let mut kept = Kept::new();
+        assert_eq!(kept.runs(0, 4), [(0, 4, false)]);
+        kept.add([3, 4, 7]);
+        assert_eq!(kept.runs(2, 6), [(2, 1, false), (3, 2, true), (5, 2, false), (7, 1, true)]);
+        assert_eq!(kept.runs(3, 2), [(3, 2, true)]);
+        assert!(kept.runs(3, 0).is_empty());
+        assert_eq!(runs_of(&BTreeSet::from([3, 4, 7])), [(3, 2), (7, 1)]);
         assert!(runs_of(&BTreeSet::new()).is_empty());
+    }
+
+    #[test]
+    fn low_pages_nobody_takes_stay_by_the_one_order_and_go_by_the_other() {
+        let mut kept = Kept::new();
+        kept.add([1, 2, 9]);
+        kept.remove([1]);
+        kept.add([1, 9]);
+        assert_eq!(kept.some(2, First::Longest), BTreeSet::from([1, 2]));
+        assert_eq!(kept.some(1, First::Highest), BTreeSet::from([9]));
+        assert_eq!(kept.some(1, First::Lowest), BTreeSet::from([1]));
+        assert_eq!((kept.len(), kept.by_turn.len()), (3, 3));
+        let after = |first: First| {
+            let mut kept = Kept::new();
+            kept.add(0..4);
+            for page in (10..50).step_by(2) {
+                kept.add([page, page + 1]);
+                let out = kept.some(kept.len().saturating_sub(4), first);
+                kept.remove(out);
+            }
+            assert_eq!(kept.by_turn.len(), 4);
+            kept.pages.keys().copied().collect::<Vec<_>>()
+        };
+        assert_eq!(after(First::Highest), [0, 1, 2, 3]);
+        assert_eq!(after(First::Longest), [46, 47, 48, 49]);
     }
 
     #[test]
@@ -2992,7 +3117,7 @@ mod tests {
         let mut bytes = [1u8; 64];
         assert!(!gone(at, PAGE) && crate::safecopy::copy_known(at as *const u8, bytes.as_mut_ptr(), 64));
         assert_eq!(bytes, [0x5a; 64]);
-        change_kept(|kept| kept.extend([2]));
+        change_kept(|kept| kept.add([2]));
         assert!(gone(at, 1) && gone(at + PAGE - 1, 1) && gone(at - 1, 2) && gone(0, usize::MAX));
         assert!(!gone(at, 0) && !gone(at - 1, 1) && !gone(at + PAGE, 1) && !gone(1, 64));
         assert!(!crate::host::read_title(at as *const u8, &mut bytes));
@@ -3000,15 +3125,16 @@ mod tests {
         assert!(!crate::texture::committed(at as *const u8, 64));
         let new = [7u8; 64];
         assert!(!crate::host::write_mapped(at as *mut u8, new.as_ptr(), 64));
-        for (first, n, kept) in runs_by_kept(&BTreeSet::from([2]), 1, 3) {
-            if kept { s.hand_kept(first, n) } else { assert!(s.commit_new(first, n)) }
+        let runs = KEPT.read().unwrap_or_else(|e| e.into_inner()).runs(1, 3);
+        for (first, n, kept) in runs {
+            if kept { s.hand_kept(first, n, false) } else { assert!(s.commit_new(first, n)) }
         }
         assert!(!gone(at, PAGE));
         assert!(unsafe { std::slice::from_raw_parts(s.address(1) as *const u8, 3 * PAGE) }.iter().all(|&b| b == 0));
     }
 
     #[test]
-    fn of_more_pages_than_may_be_kept_the_highest_go_back() {
+    fn of_more_pages_than_may_be_kept_the_highest_or_those_kept_longest_go_back() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let _arena = TestArena::open(16, (16 * PAGE) as u64);
         let g = state();
@@ -3026,17 +3152,20 @@ mod tests {
                 ) != 0
             }
         };
-        let kept = || KEPT.read().unwrap_or_else(|e| e.into_inner()).iter().copied().collect::<Vec<_>>();
+        let kept = || KEPT.read().unwrap_or_else(|e| e.into_inner()).pages.keys().copied().collect::<Vec<_>>();
         assert!(s.commit_new(0, 12));
-        State::keep(s.base, 8, 2, 3);
-        State::keep(s.base, 1, 2, 3);
+        State::keep(s.base, 8, 2, 3, First::Highest);
+        State::keep(s.base, 1, 2, 3, First::Highest);
         assert_eq!(kept(), [1, 2, 8]);
         assert!(there(8) && !there(9));
-        State::keep(s.base, 3, 5, 3);
+        State::keep(s.base, 3, 5, 3, First::Highest);
         assert_eq!(kept(), [1, 2, 3]);
         assert!(there(3) && (4..10).all(|p| !there(p)) && there(10));
-        State::give_back(s.base, usize::MAX, false);
-        assert!(kept().is_empty() && (1..4).all(|p| !there(p)) && there(0));
+        State::keep(s.base, 10, 2, 3, First::Longest);
+        assert_eq!(kept(), [3, 10, 11]);
+        assert!(there(3) && !there(1) && !there(2) && there(10) && there(11));
+        State::give_back(s.base, usize::MAX, First::Lowest);
+        assert!(kept().is_empty() && (1..12).all(|p| !there(p)) && there(0));
     }
 
     #[test]
@@ -3048,11 +3177,11 @@ mod tests {
         }
         let g = state();
         let s = g.as_ref().unwrap();
-        assert!(s.commit(1, 3));
-        change_kept(|kept| kept.extend([1, 2, 3]));
+        assert!(s.commit(1, 3, false));
+        change_kept(|kept| kept.add([1, 2, 3]));
         s.drain();
         assert!(!gone(s.address(1), 3 * PAGE) && !crate::texture::committed(s.address(1) as *const u8, 1));
-        assert!(s.commit(1, 3));
+        assert!(s.commit(1, 3, false));
         State::let_go(s.base, 1, 3);
         assert!(!crate::texture::committed(s.address(1) as *const u8, 1));
         assert_eq!(KEPT_NOW.load(Relaxed), 0);
@@ -3755,5 +3884,25 @@ mod small_category_tests {
             category_budget(SMALL_CATEGORY_LIMIT + 0x1_0000, asked, own, false, true),
             (((SMALL_CATEGORY_LIMIT + 0x1_0000) * asked / own) & !0xFFFF)
         );
+    }
+}
+
+#[cfg(test)]
+mod buddy_tests {
+    use super::{Buddy, MAX_ORDER};
+
+    #[test]
+    fn a_block_is_taken_at_its_place_and_all_of_it_joins_again() {
+        let pages = 3 << MAX_ORDER;
+        let mut b = Buddy::new(pages);
+        let whole = b.free.clone();
+        assert_eq!((b.take(2), b.take_at(20, 2), b.take_at(20, 2), b.take_at(20, 0)), (Some(0), Some(20), None, None));
+        assert_eq!((b.take_at(22, 2), b.take_at(16, 3), b.take_at(16, 2)), (None, None, Some(16)));
+        assert_eq!((b.take_at(pages, 0), b.take_at(0, MAX_ORDER + 1)), (None, None));
+        assert_eq!((b.take(2), b.take(2), b.take(2), b.take(2)), (Some(4), Some(8), Some(12), Some(24)));
+        for at in [24, 0, 20, 8, 4, 16, 12] {
+            b.give(at, 2);
+        }
+        assert!(b.free == whole);
     }
 }

@@ -1,6 +1,11 @@
 param([Parameter(Mandatory=$true)][string]$Runner)
 $ErrorActionPreference = 'Stop'
 $Runner = (Resolve-Path $Runner).Path
+$version = (Get-Item $Runner).VersionInfo
+if ($version.ProductName -ne 'Leila' -or $version.CompanyName -ne 'tshado') {
+    throw 'Original launcher product/publisher metadata was not retained'
+}
+Write-Host 'PASS: original Leila product and publisher metadata preserved'
 $fixture = Join-Path $env:RUNNER_TEMP ('leila-xsemu-smoke-' + [guid]::NewGuid().ToString('N'))
 $oldRoaming = $env:APPDATA
 $oldLocal = $env:LOCALAPPDATA
@@ -41,13 +46,14 @@ try {
     }
     Close-Launcher
     $cfg = Get-Content $configPath -Raw | ConvertFrom-Json
-    if ($cfg.settingsVersion -ne 22 -or -not $cfg.showPicker -or -not $cfg.options.preset) {
+    if ($cfg.settingsVersion -ne 24 -or -not $cfg.askWish -or -not $cfg.options.preset) {
         throw 'Original first-start hardware presets were bypassed'
     }
-    Write-Host 'PASS: original first-start presets and PC picker initialized'
+    Write-Host 'PASS: original first-start hardware presets and setup question initialized'
     $cfg.options.fpsCap = 51
     $cfg.options.frameGen = 'off'
     $cfg.showPicker = $false
+    $cfg.askWish = $false
     $install = Join-Path $fixture 'Custom Leila install'
     $cfg.installDir = $install
     $cfg | ConvertTo-Json -Depth 40 | Set-Content $configPath -Encoding utf8
@@ -65,7 +71,7 @@ try {
         throw "XSEmu's selected folder was not retained"
     }
     if ($saved.options.fpsCap -ne 51 -or $saved.options.frameGen -ne 'off' -or
-        $saved.installDir -ne $install -or $saved.showPicker) {
+        $saved.installDir -ne $install -or $saved.showPicker -or $saved.askWish) {
         throw 'Existing user options or custom install directory were changed'
     }
     Write-Host 'PASS: XSEmu selected folder, Unicode/spaces, user settings and custom install preserved'
@@ -78,9 +84,19 @@ try {
     }
     $shaderFiles = @(Get-ChildItem (Join-Path $pack 'shader-replace') -File -Recurse)
     if ($shaderFiles.Count -ne 497 -or @($shaderFiles | Where-Object Extension -eq '.dxil').Count -ne 425) {
-        throw 'The original v2.3.0 replacement shader bundle is missing or incomplete'
+        throw 'The original v2.4.0 replacement shader bundle is missing or incomplete'
     }
-    Write-Host 'PASS: complete original v2.3.0 replacement shader bundle is packaged'
+    Write-Host 'PASS: complete original v2.4.0 replacement shader bundle is packaged'
+    $native = Join-Path (Split-Path $pack) '..'
+    $xessFiles = Get-Content (Join-Path $native 'xess.json') -Raw | ConvertFrom-Json
+    foreach ($file in $xessFiles) {
+        $path = Join-Path $native ('resources\xess\' + $file.name)
+        if (-not (Test-Path $path) -or (Get-Item $path).Length -ne $file.size -or
+            (Get-FileHash $path -Algorithm SHA256).Hash -ne $file.sha256) {
+            throw "Original XeSS runtime missing or changed: $($file.name)"
+        }
+    }
+    Write-Host 'PASS: all three Intel XeSS DLLs match the original runtime manifest'
     & (Join-Path $pack 'leila.exe') --help
     if ($LASTEXITCODE -ne 0) { throw 'Native engine CLI failed' }
     Write-Host 'PASS: source-built engine CLI and SDL/FSR/Agility runtime package'

@@ -34,6 +34,8 @@ mod host_name;
 mod hud_virtual;
 #[path = "Commands/inspect.rs"]
 mod inspect;
+#[path = "Hooks/job_wake.rs"]
+mod job_wake;
 #[path = "Hooks/mips.rs"]
 mod mips;
 #[path = "Launch/mods.rs"]
@@ -51,12 +53,18 @@ mod rage_opt;
 mod reflection_filters;
 #[path = "Commands/run.rs"]
 mod run;
+#[path = "Commands/seen_list.rs"]
+mod seen_list;
 #[path = "Commands/shader.rs"]
 mod shader;
 #[path = "Hooks/subrender.rs"]
 mod subrender;
 #[path = "Hooks/subrender_lpt.rs"]
 mod subrender_lpt;
+#[path = "Hooks/title_async.rs"]
+mod title_async;
+#[path = "Commands/support.rs"]
+mod support;
 #[path = "Commands/translate.rs"]
 mod translate;
 #[path = "Launch/vise.rs"]
@@ -84,7 +92,7 @@ static HEAP: leila_gpu::Counting<mimalloc::MiMalloc> = leila_gpu::Counting(mimal
     about = "Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
-    #[arg(help = "Display language (e.g. en, de, fr, es, pl, pt-BR, ru, tr, zh-CN, zh-TW, auto)")]
+    #[arg(help = "Display language (e.g. en, de, fr, es, pl, pt-BR, pt-PT, ru, tr, zh-CN, zh-TW, auto)")]
     #[arg(long, global = true, value_name = "TAG")]
     lang: Option<String>,
     #[command(subcommand)]
@@ -190,7 +198,17 @@ enum Command {
         command: InputCommand,
     },
     #[command(about = "Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing")]
-    ZipLogs,
+    ZipLogs {
+        #[arg(help = "For a post in public: names, folders, addresses and keys are taken out, only the newest logs are packed, and the file is compressed")]
+        #[arg(long)]
+        support: bool,
+        #[arg(help = "Another folder with logs (a launcher's own)")]
+        #[arg(long)]
+        folder: Vec<PathBuf>,
+        #[arg(help = "Where the zip goes, instead of beside the logs")]
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     #[command(about = "Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes, and the shader disk cache cap (\"Shader Cache Size\", `0x00AC8497`)")]
     #[cfg(windows)]
     NvProfile {
@@ -398,7 +416,7 @@ fn real_main() -> Result<()> {
             )
         }
         Command::Config => show_config(),
-        Command::ZipLogs => ziplogs::run(),
+        Command::ZipLogs { support, folder, out } => ziplogs::run(support, &folder, out.as_deref()),
         #[cfg(windows)]
         Command::NvProfile { status: _, mb, dxcache_mb, remove, exes } => {
             if remove {

@@ -317,6 +317,9 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if unsafe { emulate_amd_only(info) } {
         return -1;
     }
+    if unsafe { crate::title_waits::answer(info) || crate::gone_objects::answer(info) } {
+        return -1;
+    }
     if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
         unsafe { report("first-chance exception", info, false) };
         if unsafe { writes_zero(&*(*info).ExceptionRecord) } && stacks_at_kill() {
@@ -610,7 +613,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
 const WORDS_BEFORE: usize = 4;
 const WORDS_NEAR: usize = 16;
 
-fn readable(address: usize, len: usize) -> bool {
+pub(crate) fn readable(address: usize, len: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
     };

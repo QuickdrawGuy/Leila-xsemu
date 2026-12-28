@@ -32,6 +32,8 @@ pub mod population;
 mod registry;
 #[path = "Fixes/rainrange.rs"]
 pub mod rainrange;
+#[path = "Fixes/rr_boot.rs"]
+pub mod rr_boot;
 #[path = "Fixes/rr_raw.rs"]
 pub mod rr_raw;
 #[path = "SystemApi/runtime.rs"]
@@ -84,6 +86,7 @@ pub use leila_gpu::rootsize;
 pub use leila_gpu::pager;
 pub use leila_gpu::pieces;
 pub use leila_gpu::streamed;
+pub use leila_gpu::nativedraws;
 pub use leila_gpu::tablefill;
 pub use leila_gpu::list::thin_drain;
 pub use leila_gpu::texevents;

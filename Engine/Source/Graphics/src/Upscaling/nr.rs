@@ -253,6 +253,15 @@ fn make(ngx: &Ngx, s: &Settings, list: *mut c_void, output: [u32; 2]) -> Option<
     None
 }
 
+pub fn file_found() -> bool {
+    static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| {
+        let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf));
+        let folders = [crate::dlss::model_folder().map(std::path::PathBuf::from), beside];
+        folders.iter().flatten().any(|f| f.join("nvngx_dlssnr.dll").is_file())
+    })
+}
+
 fn copy_for(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<ID3D12Resource> {
     let mut slot = COPY.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(c) = slot.as_ref() {

@@ -1,4 +1,4 @@
-import { open } from "@tauri-apps/plugin-dialog";
+import { open } from "./text/dialog";
 import { FolderSearch, X } from "lucide-react";
 import { AnimatePresence, motion, MotionConfig } from "motion/react";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
@@ -8,17 +8,20 @@ import { Credits } from "./components/Credits";
 import { PcPicker } from "./components/PcPicker";
 import { Dialog, Problem } from "./components/Dialog";
 import { Prerequisites } from "./components/Prerequisites";
+import { SearchBar } from "./components/SearchBar";
 import { Screen, SideRail } from "./components/SideRail";
 import { TitleBar } from "./components/TitleBar";
 import { versionName } from "./lib/version";
-import { api, Bring, Check, InstallCheck, onMode, onProgress, onStatus, Options, Pc, Progress, Report, Status, Theme, View } from "./lib/api";
+import { api, Bring, Check, InstallCheck, onMode, onProgress, onStatus, Options, Pc, Progress, Report, Status, Theme, View, Wish } from "./lib/api";
 import { Fixes } from "./screens/Fixes";
 import { Help } from "./screens/Help";
 import { Library } from "./screens/Library";
+import { FirstWish } from "./components/FirstWish";
 import { Play } from "./screens/Play";
 import { Settings } from "./screens/Settings";
 import type { EnhancementChange } from "./lib/api";
 import type { Target } from "./lib/issues";
+import { Jump, useJump } from "./lib/reveal";
 
 const Controls = lazy(() => import("./screens/Controls"));
 
@@ -27,13 +30,12 @@ export default function App() {
   const [view, setView] = useState<View | null>(null);
   const [report, setReport] = useState<Report | null>(null);
   const [screen, showScreen] = useState<Screen>("play");
-  const [startTab, setStartTab] = useState("preset");
-  const [spot, setSpot] = useState("");
-  const setScreen = (next: Screen, tab = "preset", place = "") => {
-    setStartTab(tab);
-    setSpot(place);
+  const [jump, setJump] = useState<Jump>({ tab: "preset", row: "" });
+  const setScreen = (next: Screen, tab = "preset", row = "", pad = false) => {
+    setJump({ tab, row, pad });
     showScreen(next);
   };
+  useJump(jump, screen);
   const [status, setStatus] = useState<Status>({ state: "idle", message: "Ready" });
   const [focused, setFocused] = useState(() => document.hasFocus());
   useEffect(() => {
@@ -115,6 +117,12 @@ export default function App() {
       document.removeEventListener("contextmenu", block, true);
     };
   }, [refresh]);
+
+  useEffect(() => {
+    api.removeOlder().then((count) => {
+      if (count) setNotice(`Older versions of Leila moved to the Recycle Bin: ${count}`);
+    }).catch(() => {});
+  }, []);
 
   useEffect(() => {
     if (!notice) return;
@@ -290,6 +298,7 @@ export default function App() {
       else {
         await api.closeGame();
         setStatus({ state: "idle", message: "Ready" });
+        void refresh();
       }
     } catch (e) {
       setProblem(String(e));
@@ -310,7 +319,7 @@ export default function App() {
       `${versionName(view.appVersion)} · engine ${view.engineBuild || view.engineVersion || "missing"}`,
       spec?.os, spec?.cpu,
       `${spec?.gpu?.name ?? "Unknown GPU"} · ${spec?.gpu?.vramMb ?? "?"} MB VRAM${spec?.gpu?.sharedMb ? ` · ${spec?.gpu?.sharedMb} MB shared` : ""} · ${spec?.ramMb ?? "?"} MB RAM`,
-      `${view.presets?.current ?? o.preset} · ${o.console} · ${o.resolution} · RT moving ${o.graphics.levels?.rt_dynamic_shadows ?? o.rtShadows} · textures -${o.textureDetail}`,
+      `${view.presets?.current ?? o.preset} · ${o.console} · ${o.resolution} · RT moving ${o.graphics.levels?.rt_dynamic_shadows ?? o.rtShadows} · textures ${o.textureAuto ? "auto" : o.textureNear ? "near" : -o.textureDetail}`,
       `${mode.up} ${o.dlss} · FG ${mode.times ? mode.kind + " " + mode.times + "x" : "off"}`,
       status.state === "error" && status.message,
     ];
@@ -331,9 +340,14 @@ export default function App() {
   const go = (target: Target) => {
     switch (target.to) {
       case "fix": return setScreen("fixes", undefined, target.id);
-      case "settings": return setScreen("settings", target.tab);
+      case "settings": return setScreen("settings", target.tab, target.row);
       case "help": return setScreen("help", undefined, target.topic);
-      case "library": return setScreen("library");
+      case "play":
+      case "library": return setScreen(target.to, undefined, target.row);
+      case "controls": return setScreen("controls", undefined, target.row, target.pad);
+      case "fixes": return setScreen("fixes");
+      case "theme": return setJump({ ...jump, row: "Launcher theme" });
+      case "credits": return setCredits(true);
       case "check": return setPrereqs(true);
       case "driver": return void api.fix("driver").catch(e => setProblem(String(e)));
     }
@@ -345,6 +359,18 @@ export default function App() {
       changeOptions(await api.resetFixes());
       await saving.current;
       setNotice("All fixes reset to recommended settings");
+    } catch (e) {
+      setProblem(String(e));
+    }
+  };
+
+  const answerWish = async (wish: Wish | null) => {
+    setProblem("");
+    try {
+      await saving.current;
+      const next = await api.firstWish(wish);
+      revision.current++;
+      setView(next);
     } catch (e) {
       setProblem(String(e));
     }
@@ -364,7 +390,7 @@ export default function App() {
       await saving.current;
       presetApplied(await api.presetsReset());
       await saving.current;
-      setNotice("Options reset for this PC. Undo under Preset brings the old ones back.");
+      setNotice("Options reset for this PC. Undo under Preset brings most of the old ones back.");
     } catch (e) {
       setProblem(String(e));
     }
@@ -376,12 +402,14 @@ export default function App() {
       <div className="relative flex h-screen select-none flex-col overflow-hidden text-[var(--fg)]">
         <Backdrop theme={theme} still={status.state === "running" || !focused} />
         <ButtonEffects />
-        <TitleBar theme={theme} onTheme={changeTheme} title={view?.testBuild ? view.title : versionName(view?.appVersion)} />
+        <TitleBar theme={theme} onTheme={changeTheme} title={view?.testBuild ? view.title : versionName(view?.appVersion)}>
+          {view && <SearchBar view={view} report={report} onGo={go} />}
+        </TitleBar>
         <div className="relative z-10 flex min-h-0 flex-1">
           <SideRail winter={theme === "winter"} screen={screen} navigate={(next) => setScreen(next)} version={view?.appVersion} />
           <main className="relative flex-1 overflow-hidden" inert={enhancing}>
             <AnimatePresence mode="wait">
-              <motion.div key={screen} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.25, ease: "easeInOut" }} className="screen-stage">
+              <motion.div key={screen} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.25, ease: "easeInOut" }} data-screen={screen} className="screen-stage">
                 {view &&
                   (screen === "play" ? (
                     <Play
@@ -389,6 +417,7 @@ export default function App() {
                       report={report}
                       onOptions={changeOptions}
                       onPresetApplied={presetApplied}
+                      onRated={(next) => { revision.current++; setView(next); }}
                       flush={flush}
                       status={status}
                       progress={progress}
@@ -407,12 +436,11 @@ export default function App() {
                     />
                   ) : screen === "controls" ? (
                     <Suspense fallback={<p className="page muted">Loading controls…</p>}>
-                      <Controls key={view.config.installDir} keyboardEnabled={view.config.options.mouseKeyboard}
+                      <Controls key={view.config.installDir} jump={jump} keyboardEnabled={view.config.options.mouseKeyboard}
                         locked={status.state === "running" || status.state === "preparing"} />
                     </Suspense>
                   ) : screen === "fixes" ? (
                     <Fixes
-                      spot={spot}
                       view={view}
                       report={report}
                       locked={status.state === "running" || status.state === "preparing"}
@@ -420,7 +448,7 @@ export default function App() {
                       onReset={() => void resetFixes()}
                     />
                   ) : screen === "help" ? (
-                    <Help topic={spot} onOpen={() => openFolder("logs")} onCopy={() => void diagnostics()} onCheck={() => setPrereqs(true)} />
+                    <Help onOpen={() => openFolder("logs")} onCopy={() => void diagnostics()} onCheck={() => setPrereqs(true)} />
                   ) : screen === "library" ? (
                     <Library
                       view={view}
@@ -437,7 +465,8 @@ export default function App() {
                     />
                   ) : (
                     <Settings
-                      startTab={startTab}
+                      jump={jump}
+                      onShow={(tab, row) => setScreen("settings", tab, row)}
                       view={view}
                       onEnhance={changeEnhancement}
                       report={report}
@@ -463,7 +492,9 @@ export default function App() {
           </main>
         </div>
 
-        {view && (pickPc || view.config.showPicker) && !(view.config.offerImport && view.importFrom) && (
+        {view?.config.askWish && !(view.config.offerImport && view.importFrom) && <FirstWish onAnswer={answerWish} />}
+
+        {view && !view.config.askWish && (pickPc || view.config.showPicker) && !(view.config.offerImport && view.importFrom) && (
           <PcPicker saved={view.config.myPc} first={view.config.showPicker} onApply={applyComputer} onClose={() => setPickPc(false)} />
         )}
 

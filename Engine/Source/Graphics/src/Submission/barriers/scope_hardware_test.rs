@@ -28,6 +28,17 @@ impl TitleTexture {
         mips: u16,
         initial: D3D12_RESOURCE_STATES,
     ) -> Self {
+        Self::sized(64, 4, format, flags, mips, initial)
+    }
+
+    fn sized(
+        width: u64,
+        height: u32,
+        format: DXGI_FORMAT,
+        flags: D3D12_RESOURCE_FLAGS,
+        mips: u16,
+        initial: D3D12_RESOURCE_STATES,
+    ) -> Self {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             CreationNodeMask: 1,
@@ -36,8 +47,8 @@ impl TitleTexture {
         };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: 64,
-            Height: 4,
+            Width: width,
+            Height: height,
             DepthOrArraySize: 1,
             MipLevels: mips,
             Format: format,
@@ -355,4 +366,230 @@ fn terminal_depth_uav_twin_copy_on_hardware() {
             callback.assert_clean();
         }
     }
+}
+
+#[test]
+#[ignore = "requires a hardware D3D12 adapter with enhanced barriers; run in isolation"]
+fn a_target_put_out_comes_back_for_the_list_that_uses_it() {
+    let host = host().expect("D3D12 host with enhanced barriers");
+    static ERROR: AtomicI32 = AtomicI32::new(-1);
+    let callback = Callback::listen(host, &ERROR);
+    let target = TitleTexture::new(
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    let bytes = buffers::texture_buffer(target.guest() as usize, buffers::Case::ReadMap).unwrap();
+    let rt = (super::ACCESS_COMMON, super::LAYOUT_COMMON);
+    let none = (ACCESS_NO_ACCESS, LAYOUT_UNDEFINED);
+    let step = |list: &HostList, from: (u32, u32), to: (u32, u32)| {
+        let sync = |side: (u32, u32)| if side == none { SYNC_NONE } else { super::SYNC_ALL };
+        title_barrier(list, TextureRecord {
+            sync: [sync(from), sync(to)],
+            access: [from.0, to.0],
+            layout: [from.1, to.1],
+            resource: target.guest() as usize,
+            sub: WHOLE,
+            flags: 0,
+            _pad: 0,
+        });
+    };
+    let draw = |list: &HostList, colour: [f32; 4]| {
+        let state = D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32;
+        title_transition(list, target.guest() as usize, u32::MAX, 0, state);
+        list.uses(target.guest(), &target.1, state);
+        let rtv = host.rtv(0, Some(&target.1.texture), None);
+        unsafe { list.list.ClearRenderTargetView(rtv, &colour, None) };
+        title_transition(list, target.guest() as usize, u32::MAX, state, 0);
+    };
+    let list = || {
+        let mut list = host.new_list().unwrap();
+        list.mark_title();
+        list
+    };
+    let home = target.1.home().expect("a target in memory of its own");
+
+    let done_with = list();
+    draw(&done_with, [1.0, 0.0, 0.0, 1.0]);
+    assert!(!target.1.in_no_layout());
+    step(&done_with, rt, none);
+    done_with.close();
+    host.execute(&[&done_with]);
+    assert!(target.1.in_no_layout());
+
+    assert!(home.put_out(&host.device, |_| true));
+    let again = list();
+    step(&again, none, rt);
+    draw(&again, [0.0, 1.0, 0.0, 1.0]);
+    again.close();
+    assert!(home.is_away());
+    host.execute(&[&again]);
+    assert!(!home.is_away());
+    assert!(!target.1.in_no_layout());
+    assert_eq!(unsafe { (bytes as *const [u8; 4]).read() }, [0, 255, 0, 255]);
+
+    assert!(home.put_out(&host.device, |_| true));
+    let _ = super::bracket(&target.1, super::ACCESS_COPY_SOURCE);
+    assert!(!home.is_away(), "the layer's own use brings it back too");
+    unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
+    if let Some(callback) = callback {
+        callback.assert_clean();
+    }
+}
+
+#[test]
+#[ignore = "requires a hardware D3D12 adapter with enhanced barriers; run in isolation"]
+fn a_depth_twin_put_out_comes_back_for_unordered_access() {
+    let host = host().expect("D3D12 host with enhanced barriers");
+    static ERROR: AtomicI32 = AtomicI32::new(-1);
+    let callback = Callback::listen(host, &ERROR);
+    let depth = TitleTexture::new(
+        DXGI_FORMAT_D32_FLOAT,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        1,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    );
+    let twin = resource::host_side(depth.guest(), true).unwrap().twin().expect("D32 colour twin");
+    let home = twin.colour.home().expect("a twin in memory of its own");
+    let run = |record: &dyn Fn(&HostList)| {
+        let mut list = host.new_list().unwrap();
+        list.mark_title();
+        record(&list);
+        list.close();
+        host.execute(&[&list]);
+    };
+    let step = |list: &HostList, from: u32, to: u32| {
+        let side = |layout: u32| {
+            if layout == LAYOUT_UNDEFINED { (SYNC_NONE, ACCESS_NO_ACCESS) } else { (super::SYNC_ALL, super::ACCESS_COMMON) }
+        };
+        title_barrier(list, TextureRecord {
+            sync: [side(from).0, side(to).0],
+            access: [side(from).1, side(to).1],
+            layout: [from, to],
+            resource: depth.guest() as usize,
+            sub: WHOLE,
+            flags: 0,
+            _pad: 0,
+        });
+    };
+    let clear = |list: &HostList, to: f32| {
+        list.uses(depth.guest(), &depth.1, D3D12_RESOURCE_STATE_DEPTH_WRITE.0 as u32);
+        let view = D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT_D32_FLOAT,
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        let dsv = host.dsv(&depth.1.texture, Some(&view));
+        unsafe { list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, to, 0, None) };
+    };
+
+    run(&|list| {
+        clear(list, 0.25);
+        step(list, LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_UNORDERED_ACCESS);
+    });
+    assert!(!depth.1.out_of_unordered_access(), "shaders may write the twin");
+    run(&|list| step(list, LAYOUT_UNORDERED_ACCESS, LAYOUT_DEPTH_STENCIL_WRITE));
+    assert!(depth.1.out_of_unordered_access());
+
+    assert!(home.put_out(&host.device, |_| true));
+    run(&|list| clear(list, 0.5));
+    assert!(home.is_away(), "the depth texture's own uses need no twin");
+    run(&|list| step(list, LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_UNORDERED_ACCESS));
+    assert!(!home.is_away());
+    assert_eq!(read_twin_texel(host, &depth), 0.5f32.to_bits());
+
+    run(&|list| step(list, LAYOUT_UNORDERED_ACCESS, LAYOUT_UNDEFINED));
+    assert!(depth.1.out_of_unordered_access());
+    assert!(home.put_out(&host.device, |_| true));
+    run(&|list| step(list, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS));
+    assert!(!home.is_away());
+
+    unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
+    if let Some(callback) = callback {
+        callback.assert_clean();
+    }
+}
+
+#[test]
+#[ignore = "requires a hardware D3D12 adapter with enhanced barriers and LEILA_EVICT_IDLE=1; sets the budget and the frame, run alone"]
+fn a_full_card_loses_only_the_target_the_title_is_done_with() {
+    let host = host().expect("D3D12 host with enhanced barriers");
+    let made = || {
+        TitleTexture::sized(
+            2048,
+            2048,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            1,
+            D3D12_RESOURCE_STATE_COMMON,
+        )
+    };
+    let [done, live] = [made(), made()];
+    let barrier = |list: &HostList, to_none: bool| {
+        let mut sync = [super::SYNC_ALL, SYNC_NONE];
+        let mut access = [super::ACCESS_COMMON, ACCESS_NO_ACCESS];
+        let mut layout = [super::LAYOUT_COMMON, LAYOUT_UNDEFINED];
+        if !to_none {
+            sync.reverse();
+            access.reverse();
+            layout.reverse();
+        }
+        let resource = done.guest() as usize;
+        title_barrier(list, TextureRecord { sync, access, layout, resource, sub: WHOLE, flags: 0, _pad: 0 });
+    };
+    let run = |record: &dyn Fn(&HostList)| {
+        let mut list = host.new_list().unwrap();
+        list.mark_title();
+        record(&list);
+        list.close();
+        host.execute(&[&list]);
+    };
+    let away = |t: &TitleTexture| t.1.home().expect("memory of its own").is_away();
+    let [other, busy] = [made(), made()];
+    let depth = TitleTexture::sized(
+        2048,
+        2048,
+        DXGI_FORMAT_D32_FLOAT,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        1,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    );
+    let twin = resource::host_side(depth.guest(), true).unwrap().twin().expect("D32 colour twin");
+    let twin_away = || twin.colour.home().expect("memory of its own").is_away();
+    let depth_to = |list: &HostList, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES| {
+        title_transition(list, depth.guest() as usize, u32::MAX, before.0 as u32, after.0 as u32);
+    };
+    let (write, unordered) = (D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    run(&|list| {
+        depth_to(list, write, unordered);
+        depth_to(list, unordered, write);
+        other.copy_from(list, &done);
+        other.copy_from(list, &live);
+        barrier(list, true);
+    });
+    std::thread::sleep(std::time::Duration::from_millis(10_300));
+    crate::frame::pass_for_test(200);
+    let anything = || run(&|list| other.copy_from(list, &busy));
+
+    crate::cardmem::figures();
+    anything();
+    assert!(!away(&done) && !twin_away(), "room on the card: nothing goes");
+
+    crate::cardmem::ask(Some(1 << 20));
+    crate::frame::pass_for_test(1);
+    assert!(crate::cardmem::figures().is_some_and(|f| f.used > f.target()));
+    anything();
+    assert!(away(&done) && twin_away());
+    assert!(!away(&depth), "the depth texture itself holds contents");
+    assert!(!away(&live), "it still holds contents");
+    assert!(!away(&other) && !away(&busy));
+
+    run(&|list| barrier(list, false));
+    assert!(!away(&done));
+    anything();
+    assert!(!away(&done), "just used: it stays");
+    run(&|list| depth_to(list, write, unordered));
+    assert!(!twin_away());
+    unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
 }

@@ -228,6 +228,7 @@ pub fn run(
     #[cfg(feature = "diagnostics")]
     diagnostics();
     crate::subrender::recording_threads(&hash, image.base());
+    crate::job_wake::install(&hash, image.base());
     bvh_builder(&image, &hash)?;
     #[cfg(windows)]
     leila_menu(&image, exe);
@@ -245,6 +246,10 @@ pub fn run(
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hair::install(image.base(), image.info().size_of_image as usize);
     crate::record_room::install(&hash, image.base());
+    crate::seen_list::install(&hash, image.base());
+    let retail = hash.as_str() == crate::hooks::RETAIL_BUILD;
+    unsafe { leila_loader::wait_at_title_breaks(retail, image.base()) };
+    unsafe { leila_loader::answer_gone_objects(retail, image.base()) };
     crate::weather::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::streamed_final(&hash, image.base());
@@ -254,7 +259,7 @@ pub fn run(
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
-    dlss(&hash, &image)?;
+    let rr_at_start = dlss(&hash, &image)? && leila_gpu::dlss::rr_at_start();
     if leila_hle::modules::d3d12x::virtual_hud()
         && let Some(mode) = leila_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
         && let Some(&output) = leila_core::NATIVE_OUTPUT.get()
@@ -265,8 +270,14 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    if build.is_some_and(|b| b.blake3 == leila_game::SERIES_MASTER_HASH) {
+        unsafe { leila_hle::rr_boot::arm_at_boot(image.base(), rr_at_start) }.map_err(anyhow::Error::msg)?;
+    } else {
+        leila_hle::rr_boot::other_build();
+    }
     crate::hooks::lod_scale(&hash, image.base());
     leila_hle::population::install(&hash, image.base());
+    leila_gpu::releases::title_at(image.base(), image.info().size_of_image as usize);
     leila_hle::rr_raw::install(&hash, image.base());
     if build.is_some_and(|b| b.blake3 == leila_game::SERIES_MASTER_HASH) {
         leila_hle::rtultra::install(&hash, image.base());
@@ -311,7 +322,10 @@ pub fn run(
 }
 
 fn uses_native_ultrawide(size: (u32, u32)) -> bool {
-    matches!(size, (3440, 1440) | (3840, 1200) | (5120, 1440))
+    matches!(
+        size,
+        (3840, 1600) | (3440, 1440) | (3840, 1200) | (5120, 1440) | (3840, 1080) | (2560, 1080) | (1920, 800)
+    )
 }
 
 #[cfg(test)]
@@ -326,6 +340,10 @@ mod tests {
             ("3840x1200", (3840, 1200)),
             ("3440x1440", (3440, 1440)),
             ("5120x1440", (5120, 1440)),
+            ("3840x1600", (3840, 1600)),
+            ("3840x1080", (3840, 1080)),
+            ("2560x1080", (2560, 1080)),
+            ("1920x800", (1920, 800)),
         ] {
             let choice = setting.choices.iter().find(|c| c.text == label);
             assert_eq!(choice.map(|c| size_of(c.value)), Some(size), "{label}");
@@ -456,7 +474,7 @@ fn bvh_builder(image: &leila_loader::LoadedImage, hash: &str) -> Result<()> {
     Ok(())
 }
 
-fn dlss(hash: &str, image: &leila_loader::LoadedImage) -> Result<()> {
+fn dlss(hash: &str, image: &leila_loader::LoadedImage) -> Result<bool> {
     use leila_hle::dlss;
     const DLL: &str = "amd_fidelityfx_loader_xbox";
     let mode = leila_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
@@ -464,7 +482,7 @@ fn dlss(hash: &str, image: &leila_loader::LoadedImage) -> Result<()> {
         if let Some(mode) = mode {
             crate::hooks::upscaler_mode_pick_only(image.base(), &mode);
         }
-        return Ok(());
+        return Ok(false);
     }
     let not_used = |why: &str| {
         leila_core::say!("dlss           not used: {why}");
@@ -476,7 +494,7 @@ fn dlss(hash: &str, image: &leila_loader::LoadedImage) -> Result<()> {
     let Some(mode) = mode else {
         leila_core::say!("dlss           not used: no hooks for this build (the upscaler's pick)");
         dlss::not_used("no hooks for this build (the upscaler's pick)");
-        return Ok(());
+        return Ok(false);
     };
     let imports = [
         ("ffxCreateContext", dlss::create_context as *const () as usize),
@@ -486,7 +504,7 @@ fn dlss(hash: &str, image: &leila_loader::LoadedImage) -> Result<()> {
     ];
     if let Some((missing, _)) = imports.iter().find(|(symbol, _)| image.bound_import(DLL, symbol).is_none()) {
         not_used(&format!("no import {missing}"));
-        return Ok(());
+        return Ok(false);
     }
     let mut ready = false;
     let (amd, ditto) = (leila_hle::ffx::Library::Amd, leila_hle::ffx::Library::Ditto);
@@ -516,7 +534,7 @@ fn dlss(hash: &str, image: &leila_loader::LoadedImage) -> Result<()> {
         if let Some(hint) = std::env::current_exe().ok().as_deref().and_then(Path::parent).and_then(runtimes_hint) {
             leila_core::say!("dlss           {hint}");
         }
-        return Ok(());
+        return Ok(false);
     }
     if leila_gpu::dlss::rr_available() {
         leila_core::say!("dlss           Ray Reconstruction: {}", leila_gpu::rr::status());
@@ -525,7 +543,8 @@ fn dlss(hash: &str, image: &leila_loader::LoadedImage) -> Result<()> {
         image.hook_import(DLL, symbol, entry)?;
         tracing::debug!("hook: {symbol} (LEILA_UPSCALER)");
     }
-    if crate::hooks::upscaler_mode(image.base(), &mode) {
+    let hooked = crate::hooks::upscaler_mode(image.base(), &mode);
+    if hooked {
         leila_hle::settings::start_rt_quality();
         crate::reflection_filters::install(hash, image)?;
         crate::hooks::camera_source(hash, image.base());
@@ -533,7 +552,7 @@ fn dlss(hash: &str, image: &leila_loader::LoadedImage) -> Result<()> {
             leila_core::say!("dlss           {line}");
         }
     }
-    Ok(())
+    Ok(hooked)
 }
 
 fn runtimes_hint(exe_dir: &Path) -> Option<&'static str> {
@@ -878,8 +897,198 @@ fn title_settings_in(cfg: &leila_core::Config, exe: &Path) -> Option<std::path::
     Some(storage.with_file_name("settings.ini"))
 }
 
+type MenuVar = (&'static str, &'static str, fn(&str) -> Option<&'static str>);
+
+fn switched_on(v: &str) -> Option<&'static str> {
+    (v == "1").then_some("1")
+}
+
+fn switched_off(v: &str) -> Option<&'static str> {
+    (v == "0").then_some("0")
+}
+
+fn on_or_off(v: &str) -> Option<&'static str> {
+    switched_on(v).or_else(|| switched_off(v))
+}
+
+fn compared(v: &str) -> Option<&'static str> {
+    ["native", "uploads", "ahead", "cleanup", "storage", "draws"].into_iter().find(|part| *part == v)
+}
+
+const PICTURE_VARS: &[MenuVar] = &[
+    ("sharp_angles", "LEILA_ANISO_16", switched_on),
+    ("fast_textures", "LEILA_TEX_JOB_LIMITS", |v| (v == "1").then_some("auto")),
+    ("fast_textures", "LEILA_TEX_SPEED_DEMOTE", |v| (v == "1").then_some("off")),
+    ("steady_light", "LEILA_GI_STEADY", switched_on),
+    ("leaf_shadows", "LEILA_SUN_ALPHA_FAR", switched_on),
+    ("leaf_shadows", "LEILA_SUN_ALPHA_TEST", switched_on),
+    ("closed_shadows", "LEILA_SHADOW_COVERAGE", switched_on),
+    ("glass", "LEILA_ALPHA_RESOLVE_GRID", |v| matches!(v, "clean" | "soft").then_some("1")),
+    ("glass", "LEILA_ALPHA_RESOLVE_SOFT", |v| (v == "soft").then_some("1")),
+    ("window_fence", "LEILA_WINDOW_FENCE", switched_on),
+    ("depth_of_field", "LEILA_DOF", |v| (v == "0").then_some("0")),
+    ("rain", "LEILA_RAIN", switched_on),
+    ("weather", "LEILA_WEATHER", |v| match v {
+        "classic" => Some("classic"),
+        "seasons" => Some("seasons"),
+        _ => None,
+    }),
+    ("dlss_model", "LEILA_DLSS_PRESET", |v| match v {
+        "J" => Some("J"),
+        "K" => Some("K"),
+        "L" => Some("L"),
+        "M" => Some("M"),
+        "E" => Some("E"),
+        _ => None,
+    }),
+    ("clear_particles", "LEILA_DLSS_REACTIVE", switched_on),
+    ("menu_edges", "LEILA_HDR_FIXES", switched_on),
+    ("single_bars", "LEILA_ULTRAWIDE_LETTERBOX", switched_on),
+    ("memory_back", "LEILA_EVICT_IDLE", switched_on),
+    ("memory_back", "LEILA_TEX_COMPACT", switched_on),
+    ("memory_back", "LEILA_DLSS_IDLE_FREE", switched_on),
+    ("memory_back", "LEILA_TRIM_V2", switched_on),
+    ("memory_ease", "LEILA_STREAM_PRESSURE", switched_on),
+    ("whole_world", "LEILA_GEOMETRY_WHOLE", switched_on),
+    ("light_shapes", "LEILA_MESH_LEAN", switched_off),
+    ("straight_to_card", "LEILA_CARD_WINDOW", switched_off),
+    ("straight_to_card", "LEILA_HEAP_DIRECT", |v| (v == "2").then_some("2")),
+    ("fsr_multi", "LEILA_FSR_MULTI", switched_on),
+    ("fsr_multi", "LEILA_FSR_MULTI_BESIDE", switched_on),
+    ("fg_even_steps", "LEILA_FG_EVEN_STEPS", switched_on),
+    ("cores_fit", "LEILA_CORES_FIT", switched_on),
+    ("card_uploads", "LEILA_CARD_UPLOADS", switched_on),
+    ("upload_order", "LEILA_COPIES_BEFORE_TILES", switched_on),
+    ("storage_held", "LEILA_STORAGE_HELD", switched_on),
+    ("lists_ahead", "LEILA_LISTS_AHEAD", switched_on),
+    ("late_unmap", "LEILA_LATE_UNMAP", switched_on),
+    ("volume_alias", "LEILA_VOLUME_ALIAS", switched_on),
+    ("card_tables", "LEILA_CARD_TABLES", switched_on),
+    ("async_compute", "LEILA_ASYNC_COMPUTE", on_or_off),
+    ("async_compute", "LEILA_ASYNC_COMPUTE_FEATURES", on_or_off),
+    ("fg_own_queue", "LEILA_FG_OFFLOAD", |v| match v {
+        "compute" => Some("compute"),
+        "0" => Some("0"),
+        _ => None,
+    }),
+    ("native_draws", "LEILA_NATIVE_DRAWS", switched_on),
+    ("compare", "LEILA_COMPARE", compared),
+    ("compare", "LEILA_CARD_CLOCK_LOG", |v| compared(v).map(|_| "1")),
+    ("hair_shadows", "LEILA_HAIR_TILE_SHADOWS", switched_on),
+    ("small_text", "LEILA_PLANE_AREA", switched_on),
+    ("hdr", "LEILA_HDR", switched_on),
+    ("hudless", "LEILA_FG_HUDLESS", switched_off),
+    ("skip_intro", "LEILA_SKIP_INTRO", switched_on),
+    ("room_echo", "LEILA_DSP_REVERB", switched_off),
+    ("discord", "LEILA_DISCORD", switched_on),
+    ("mod_menu", "LEILA_MOD_MENU", switched_off),
+    ("long_loads", "LEILA_TITLE_WATCHDOG", |v| (v == "1").then_some("0")),
+    ("touchpad", "LEILA_DS_TOUCHPAD", |v| match v {
+        "map" => Some("map"),
+        "split" => Some("split"),
+        "off" => Some("off"),
+        _ => None,
+    }),
+    ("processor", "LEILA_CORES", |v| (v == "together").then_some("together")),
+    ("keyboard_mouse", "LEILA_KEYBOARD_MOUSE", switched_off),
+    ("ds_speaker", "LEILA_DS_SPEAKER", switched_on),
+    ("ds_speaker_radio", "LEILA_DS_SPEAKER_RADIO", switched_off),
+    ("pad_lights", "LEILA_PAD_LIGHTS", switched_on),
+    ("photo_pictures", "LEILA_PHOTO_FOLDER", switched_on),
+    ("shader_bar", "LEILA_SHADER_BAR", switched_off),
+];
+
+const PICTURE_NUMBERS: &[(&str, &str, std::ops::RangeInclusive<u32>)] = &[
+    ("hdr_brightness", "LEILA_HDR_PAPER_WHITE", 80..=500),
+    ("kept_textures", "LEILA_KEPT_MIPS_MB", 1..=4096),
+    ("effect_wait", "LEILA_PIPELINE_WAIT_MS", 1..=16),
+    ("ds_speaker_volume", "LEILA_DS_SPEAKER_VOLUME", 0..=100),
+];
+
+fn picture_choices(
+    value: impl Fn(&str) -> Option<String>,
+    env: impl Fn(&str) -> bool,
+    safe: bool,
+) -> Vec<(&'static str, String)> {
+    let left_out = |key: &str| {
+        safe && leila_hle::settings::NOT_IN_SAFE_PICTURE.contains(&key)
+            || PICTURE_VARS.iter().find(|(k, _, _)| *k == key).is_some_and(|(_, var, _)| env(var))
+    };
+    let mut out: Vec<(&'static str, String)> = PICTURE_VARS
+        .iter()
+        .filter(|(key, var, _)| !left_out(key) && !env(var))
+        .filter_map(|(key, var, to)| Some((*var, to(value(key)?.trim())?.to_owned())))
+        .collect();
+    for (key, var, bounds) in PICTURE_NUMBERS {
+        if !env(var)
+            && let Some(n) = value(key).and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| bounds.contains(n))
+        {
+            out.push((*var, n.to_string()));
+        }
+    }
+    const CARD: &str = "LEILA_GRAPHICS_CARD";
+    if !env(CARD)
+        && let Some(card) = value("graphics_card").map(|v| v.trim().to_owned()).filter(|v| card_numbers(v))
+    {
+        out.push((CARD, card));
+    }
+    out
+}
+
+fn card_numbers(text: &str) -> bool {
+    text.split_once(':').is_some_and(|(maker, card)| [maker, card].iter().all(|n| n.len() == 4 && n.bytes().all(|b| b.is_ascii_hexdigit())))
+}
+
+fn level_choices(
+    level: impl Fn(&str) -> Option<String>,
+    any_ultra: bool,
+    env: impl Fn(&str) -> bool,
+    launcher: bool,
+) -> Vec<(&'static str, &'static str)> {
+    let is = |key: &str, word: &str| level(key).is_some_and(|v| v.eq_ignore_ascii_case(word));
+    let mut out = Vec::new();
+    if any_ultra {
+        out.push(("LEILA_ALIAS_PAGES", "0xFFFF"));
+    }
+    if is("global_illumination_quality", "ultra") {
+        out.push(("LEILA_RT_FULLRES_REFLECTIONS", "1"));
+        out.push(("LEILA_WATER_ULTRA_GI", "1"));
+    }
+    let dlss = level("upscaler").is_none_or(|v| v.eq_ignore_ascii_case("dlss") || v == "1");
+    if launcher && dlss && is("ray_reconstruction", "on") {
+        out.extend(CLEAN_LIGHT.iter().map(|&var| (var, "1")));
+    }
+    out.retain(|(var, _)| !env(var));
+    out
+}
+
+const CLEAN_LIGHT: [&str; 6] = [
+    "LEILA_RR_PASS_MATCH",
+    "LEILA_RR_GUIDE_DECODE",
+    "LEILA_RR_GLASS_MASK",
+    "LEILA_DLSS_SANITIZE",
+    "LEILA_RR_REACTIVE_FALLBACK",
+    "LEILA_ALPHA_RESOLVE_GRID",
+];
+
+fn chosen_by_env(var: &str) -> bool {
+    leila_hle::settings::env_chooses(std::env::var_os(var).as_deref())
+}
+
+fn choose(var: &'static str, to: &str) {
+    unsafe { std::env::set_var(var, to) };
+    leila_hle::settings::set_by_menu(var);
+}
+
+const LAMP_SHADOWS: &str = "LEILA_LOCAL_SHADOW_AVERAGE";
+
+fn raised(level: Option<&str>) -> bool {
+    level.is_some_and(|v| ["medium", "high", "ultra"].iter().any(|l| v.trim().eq_ignore_ascii_case(l)))
+}
+
 pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
     let Some(settings) = title_settings_path(exe) else { return (stream, card) };
+    leila_hle::settings::write_waiting_import(&settings);
     let value = |key: &str| leila_hle::settings::menu_value(&settings, key);
     let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
         ("controls", "LEILA_CONTROLS", |v| match v {
@@ -929,7 +1138,11 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             _ => None,
         }),
         ("mfg_unlocker", "LEILA_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
-        ("fg_backend", "LEILA_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
+        ("fg_backend", "LEILA_FG_BACKEND", |v| match v {
+            "ngx" => Some("ngx"),
+            "streamline" => Some("streamline"),
+            _ => None,
+        }),
         ("perf_overlay", "LEILA_PERF_OVERLAY", |v| match v {
             "mini" => Some("mini"),
             "1" | "medium" => Some("medium"),
@@ -978,15 +1191,39 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             _ => None,
         }),
     ];
+    let lamps = leila_hle::settings::layer_value(&settings, "rt_local_shadows");
+    if raised(lamps.as_deref()) && !chosen_by_env(LAMP_SHADOWS) {
+        choose(LAMP_SHADOWS, "1");
+        leila_core::say!("settings       ray-traced lamp shadows are raised: {LAMP_SHADOWS}=1");
+    }
     for (key, var, to) in vars {
-        if leila_hle::settings::env_chooses(std::env::var_os(var).as_deref()) {
-            continue;
-        }
-        if let Some(to) = value(key).as_deref().and_then(to) {
-            unsafe { std::env::set_var(var, to) };
-            leila_hle::settings::set_by_menu(var);
+        if !chosen_by_env(var)
+            && let Some(to) = value(key).as_deref().and_then(to)
+        {
+            choose(var, to);
             leila_core::say!("settings       menu: {var}={to}");
         }
+    }
+    let safe = leila_hle::settings::safe_picture();
+    let others = |var: &str| chosen_by_env(var) && !leila_hle::settings::launchers_own(var);
+    for (var, to) in picture_choices(value, others, safe) {
+        choose(var, &to);
+        leila_core::say!("settings       menu: {var}={to}");
+    }
+    const RAW: &str = "LEILA_RR_RAW";
+    if std::env::var(RAW).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "yes")) {
+        unsafe { std::env::set_var(RAW, "1") };
+    }
+    if !chosen_by_env(RAW) && !safe && leila_hle::settings::raw_reflections_at_start(&settings) {
+        choose(RAW, "1");
+        leila_core::say!("settings       {RAW}=1 (settings.ini raw_reflections = on)");
+    }
+    let level = |key: &str| leila_hle::settings::start_choice(&settings, key);
+    let ultra = leila_hle::settings::any_ultra(&settings);
+    let launcher = std::env::var("LEILA_LAUNCHER").is_ok_and(|v| v.trim() == "1");
+    for (var, to) in level_choices(level, ultra, chosen_by_env, launcher) {
+        choose(var, to);
+        leila_core::say!("settings       {var}={to}, for the chosen levels");
     }
     let budget = |key: &str| {
         let from_menu = value(key);
@@ -999,6 +1236,96 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
 fn budget_from(menu: Option<&str>, settings: Option<&str>) -> Option<u64> {
     let parse = |v: &str| crate::parse_budget_mb(v.trim()).ok();
     menu.and_then(parse).or_else(|| settings.and_then(parse))
+}
+
+#[cfg(test)]
+mod choice_tests {
+    use super::{level_choices, picture_choices};
+
+    fn menu(set: &[(&str, &str)], env: &[&str], safe: bool) -> Vec<(&'static str, String)> {
+        picture_choices(
+            |key| set.iter().find(|(k, _)| *k == key).map(|(_, v)| (*v).to_owned()),
+            |var| env.contains(&var),
+            safe,
+        )
+    }
+
+    #[test]
+    fn a_menu_file_without_choices_sets_nothing() {
+        assert!(menu(&[], &[], false).is_empty());
+        assert!(menu(&[], &[], true).is_empty());
+        assert!(menu(&[("sharp_angles", "0"), ("glass", "0"), ("hdr", "0"), ("weather", "0"), ("depth_of_field", "1")], &[], false).is_empty());
+        assert!(level_choices(|_| None, false, |_| false, true).is_empty());
+    }
+
+    #[test]
+    fn a_choice_in_the_file_sets_its_variables_unless_the_environment_does() {
+        let set = |set: &[(&str, &str)], env: &[&str]| menu(set, env, false).into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>();
+        assert_eq!(set(&[("glass", "soft")], &[]), ["LEILA_ALPHA_RESOLVE_GRID=1", "LEILA_ALPHA_RESOLVE_SOFT=1"]);
+        assert!(set(&[("glass", "soft")], &["LEILA_ALPHA_RESOLVE_GRID"]).is_empty());
+        assert_eq!(set(&[("depth_of_field", "0")], &[]), ["LEILA_DOF=0"]);
+        assert_eq!(set(&[("light_shapes", "0"), ("straight_to_card", "0")], &[]), ["LEILA_MESH_LEAN=0", "LEILA_CARD_WINDOW=0"]);
+        assert!(set(&[("light_shapes", "1"), ("straight_to_card", "1")], &[]).is_empty());
+        assert_eq!(set(&[("straight_to_card", "2")], &[]), ["LEILA_HEAP_DIRECT=2"]);
+        assert!(set(&[("straight_to_card", "2")], &["LEILA_CARD_WINDOW"]).is_empty());
+        assert_eq!(set(&[("fsr_multi", "1"), ("fg_even_steps", "1")], &[]), ["LEILA_FSR_MULTI=1", "LEILA_FSR_MULTI_BESIDE=1", "LEILA_FG_EVEN_STEPS=1"]);
+        assert!(set(&[("fsr_multi", "0"), ("window_fence", "0"), ("upload_order", "0")], &[]).is_empty());
+        assert_eq!(set(&[("window_fence", "1"), ("upload_order", "1")], &[]), ["LEILA_WINDOW_FENCE=1", "LEILA_COPIES_BEFORE_TILES=1"]);
+        assert_eq!(set(&[("graphics_card", "10de:1f06")], &[]), ["LEILA_GRAPHICS_CARD=10de:1f06"]);
+        assert!(set(&[("graphics_card", "RTX"), ("cores_fit", "0")], &[]).is_empty());
+        assert_eq!(set(&[("hdr", "1"), ("hdr_brightness", "210")], &[]), ["LEILA_HDR=1", "LEILA_HDR_PAPER_WHITE=210"]);
+        assert!(set(&[("hdr_brightness", "9000"), ("kept_textures", "auto")], &[]).is_empty());
+        assert_eq!(set(&[("kept_textures", "256")], &[]), ["LEILA_KEPT_MIPS_MB=256"]);
+        assert_eq!(set(&[("long_loads", "1"), ("processor", "together"), ("hudless", "0")], &[]), ["LEILA_FG_HUDLESS=0", "LEILA_TITLE_WATCHDOG=0", "LEILA_CORES=together"]);
+        assert!(set(&[("mod_menu", "1"), ("touchpad", "auto"), ("processor", "fast"), ("shader_bar", "1")], &[]).is_empty());
+        assert_eq!(set(&[("effect_wait", "8"), ("ds_speaker_volume", "50")], &[]), ["LEILA_PIPELINE_WAIT_MS=8", "LEILA_DS_SPEAKER_VOLUME=50"]);
+        assert_eq!(set(&[("async_compute", "0")], &[]), ["LEILA_ASYNC_COMPUTE=0", "LEILA_ASYNC_COMPUTE_FEATURES=0"]);
+        assert_eq!(set(&[("fg_own_queue", "compute"), ("native_draws", "1")], &[]), ["LEILA_FG_OFFLOAD=compute", "LEILA_NATIVE_DRAWS=1"]);
+        assert_eq!(set(&[("compare", "uploads")], &[]), ["LEILA_COMPARE=uploads", "LEILA_CARD_CLOCK_LOG=1"]);
+        assert!(set(&[("compare", "0"), ("async_compute", "auto"), ("fg_own_queue", "auto"), ("card_uploads", "0")], &[]).is_empty());
+        assert_eq!(set(&[("hair_shadows", "1"), ("small_text", "1")], &[]), ["LEILA_HAIR_TILE_SHADOWS=1", "LEILA_PLANE_AREA=1"]);
+    }
+
+    #[test]
+    fn the_safe_picture_leaves_the_extras_out_and_keeps_the_rest() {
+        for key in leila_hle::settings::NOT_IN_SAFE_PICTURE {
+            let on = match *key {
+                "glass" => "clean",
+                "compare" => "native",
+                _ => "1",
+            };
+            assert!(menu(&[(key, on)], &[], true).is_empty(), "{key}");
+            assert!(!menu(&[(key, on)], &[], false).is_empty(), "{key}");
+        }
+        assert_eq!(menu(&[("rain", "1"), ("depth_of_field", "0")], &[], true).len(), 2);
+    }
+
+    #[test]
+    fn ultra_light_brings_its_protection_wherever_it_was_chosen() {
+        let at = |level: &'static str, ultra: bool, env: fn(&str) -> bool| {
+            level_choices(|key| (key == "global_illumination_quality").then(|| level.to_owned()), ultra, env, false)
+        };
+        assert!(at("high", false, |_| false).is_empty());
+        let all = [("LEILA_ALIAS_PAGES", "0xFFFF"), ("LEILA_RT_FULLRES_REFLECTIONS", "1"), ("LEILA_WATER_ULTRA_GI", "1")];
+        assert_eq!(at("ultra", true, |_| false), all);
+        assert_eq!(at("ultra", true, |var| var == "LEILA_WATER_ULTRA_GI"), all[..2]);
+        assert_eq!(at("low", true, |_| false), all[..1]);
+    }
+
+    #[test]
+    fn ray_reconstruction_from_the_launcher_brings_its_cleaner_guides() {
+        let with = |upscaler: Option<&'static str>, rr: &'static str, launcher| {
+            let level = move |key: &str| match key {
+                "upscaler" => upscaler.map(str::to_owned),
+                "ray_reconstruction" => Some(rr.to_owned()),
+                _ => None,
+            };
+            level_choices(level, false, |_| false, launcher).len()
+        };
+        assert_eq!(with(None, "on", true), 6);
+        assert_eq!(with(Some("dlss"), "on", true), 6);
+        assert_eq!((with(Some("fsr"), "on", true), with(None, "off", true), with(None, "on", false)), (0, 0, 0));
+    }
 }
 
 #[cfg(test)]

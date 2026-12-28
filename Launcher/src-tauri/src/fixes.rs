@@ -117,7 +117,7 @@ pub fn reset(o: &mut Options) {
 
 pub fn switches(o: &Options, specs: &Specs) -> Vec<(String, String)> {
     catalog().iter()
-        .filter(|f| f.applies(specs))
+        .filter(|f| f.applies(specs) && !crate::one_setting::shares(&f.switch))
         .filter_map(|f| Some((f.switch.clone(), f.value(o)?.to_owned())))
         .collect()
 }
@@ -147,10 +147,10 @@ mod tests {
             let mut card = pc();
             card.gpu = Some(Gpu { name: name.into(), vendor: vendor.into(), ..pc().gpu.unwrap() });
             let mut cfg = Config::default();
-            let plain = launch::environment(&cfg, &card);
+            let plain = crate::one_setting::whole(&cfg, &card);
             assert!(!plain.iter().any(|(k, _)| k == "LEILA_DOF"), "{name}");
             cfg.options.fixes.insert("LEILA_DOF".into(), true);
-            let mut fixed = launch::environment(&cfg, &card);
+            let mut fixed = crate::one_setting::whole(&cfg, &card);
             assert!(plain.iter().all(|e| fixed.contains(e)), "{name}");
             fixed.retain(|e| !plain.contains(e));
             assert_eq!(fixed, [("LEILA_DOF".to_string(), "0".to_string())], "{name}");
@@ -161,7 +161,7 @@ mod tests {
     fn the_safe_picture_leaves_out_the_untested_switches() {
         let mut cfg = Config::default();
         cfg.options.fixes.insert("LEILA_SAFE_PICTURE".into(), true);
-        let env = |s: &Specs| launch::environment(&cfg, s).into_iter().collect::<HashMap<_, _>>();
+        let env = |s: &Specs| crate::one_setting::whole(&cfg, s).into_iter().collect::<HashMap<_, _>>();
         let mut radeon = pc();
         radeon.gpu = Some(Gpu { name: "AMD Radeon RX 9070 XT".into(), vendor: "AMD".into(), ..pc().gpu.unwrap() });
         let amd = env(&radeon);
@@ -183,14 +183,14 @@ mod tests {
         }
         all.options.fixes.insert("LEILA_WATER_CLEAR".into(), false);
         for card in [pc(), radeon.clone()] {
-            let kept = launch::environment(&all, &card);
+            let kept = crate::one_setting::whole(&all, &card);
             assert!(!kept.iter().any(|(k, _)| crate::switches::SAFE_PICTURE_LEFT_OUT.contains(&k.as_str())));
             for key in crate::switches::WATER_FIX {
                 assert_eq!(kept.iter().filter(|(k, v)| k == key && v == "1").count(), 1, "{key}");
             }
         }
         cfg.options.fixes.remove("LEILA_SAFE_PICTURE");
-        let plain = launch::environment(&cfg, &radeon);
+        let plain = crate::one_setting::whole(&cfg, &radeon);
         assert!(!plain.iter().any(|(k, _)| k == "LEILA_SHADER_REPLACE"));
     }
 
@@ -205,7 +205,7 @@ mod tests {
         for vendor in ["NVIDIA", "AMD", "Intel"] {
             let mut card = pc();
             card.gpu.as_mut().unwrap().vendor = vendor.into();
-            let env = |cfg: &Config| launch::environment(cfg, &card).into_iter().collect::<HashMap<_, _>>();
+            let env = |cfg: &Config| crate::one_setting::whole(cfg, &card).into_iter().collect::<HashMap<_, _>>();
             for key in free {
                 let here = vendor != "AMD" || key != "LEILA_SSR_WAVEWIDE";
                 let mut cfg = Config::default();
@@ -232,7 +232,7 @@ mod tests {
         let mut nv = pc();
         for vendor in ["NVIDIA", "AMD"] {
             nv.gpu.as_mut().unwrap().vendor = vendor.into();
-            for fix in catalog() {
+            for fix in catalog().iter().filter(|f| !crate::one_setting::shares(f.switch())) {
                 let mut cfg = Config::default();
                 let on = !fix.recommended();
                 match fix.switch() {
@@ -260,7 +260,7 @@ mod tests {
         assert!(cfg.options.fixes.is_empty() && cfg.options.hudless);
         assert_eq!((cfg.options.triggers.as_str(), cfg.options.resolution.as_str()), ("auto", "1440"));
         cfg.options.triggers = "0".into();
-        assert_eq!(sent(&cfg, &pc())["LEILA_DS_TRIGGERS"], "0");
+        assert!(!sent(&cfg, &pc()).contains_key("LEILA_DS_TRIGGERS"));
     }
 
     #[test]

@@ -45,7 +45,6 @@ pub(super) fn frames_on() -> bool {
 pub(super) fn all_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     configured(&ON, "LEILA_HEAP_IN_PLACE_ALL", "every large range is read in title memory, measuring only: the picture may be wrong")
-        != crate::flip::on(crate::flip::HEAP_IN_PLACE_ALL)
 }
 
 pub(crate) fn wanted() -> bool {
@@ -54,7 +53,7 @@ pub(crate) fn wanted() -> bool {
         leila_core::switch::on("LEILA_HEAP_IN_PLACE")
             || leila_core::switch::on("LEILA_HEAP_IN_PLACE_ALL")
             || super::frozen::wanted()
-            || crate::flip::switches(crate::flip::HEAP_IN_PLACE | crate::flip::HEAP_IN_PLACE_ALL)
+            || crate::flip::switches(crate::flip::HEAP_IN_PLACE)
     })
 }
 
@@ -104,6 +103,7 @@ pub(super) fn lend(from: usize, to: usize, event: Event) -> bool {
             for s in sources.iter().filter(|s| s.at < b && s.at + s.len as usize > a) {
                 let (lo, hi) = (a.max(s.at), b.min(s.at + s.len as usize));
                 let (seq, len) = (next_seq(), (hi - lo) as u64);
+                feed.window_queued((lo - start) as u64, len, true);
                 feed.queued.push(Queued {
                     seq,
                     buffer: s.buffer.clone(),
@@ -266,6 +266,10 @@ mod tests {
 
     #[test]
     fn nothing_lent_is_never_waited_for() {
+        crate::host::alone_in_process::alone(module_path!(), "nothing_lent_is_never_waited_for", &[("LEILA_HEAP_FROZEN", "0")], nothing_lent_is_never_waited_for_body);
+    }
+
+    fn nothing_lent_is_never_waited_for_body() {
         if !any_lent() {
             reused(0, usize::MAX);
         }

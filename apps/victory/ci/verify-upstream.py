@@ -4,7 +4,7 @@ import sys
 import tomllib
 from pathlib import Path
 
-UPSTREAM = "0c76f06cc35af17247e0c67964830734e95f9e26"
+UPSTREAM = "fd1431f22e28f821fef36afa1e81a84f0c5023e8"
 
 def tree(ref):
     raw = subprocess.check_output(["git", "ls-tree", "-rz", ref])

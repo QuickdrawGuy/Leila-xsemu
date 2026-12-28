@@ -56,6 +56,7 @@ impl Raw {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Read {
     index: usize,
     slot: u8,
@@ -102,14 +103,22 @@ pub(crate) enum CbvMiss {
 #[derive(Default)]
 pub(crate) struct Views {
     slots: Vec<Option<(usize, u32, Raw)>>,
-    originals: Option<std::collections::HashMap<(usize, u32), Raw>>,
+    live: [u64; SLOTS / 64],
+    originals: Option<crate::host::FastMap<(usize, u32), Raw>>,
     current: Vec<Raw>,
     reasons: Vec<Option<CbvMiss>>,
 }
 
 impl Views {
     pub(crate) fn clear(&mut self) {
-        self.slots.clear();
+        self.clear_as(crate::listbinds::on());
+    }
+
+    fn clear_as(&mut self, bits: bool) {
+        if !bits {
+            self.slots.clear();
+        }
+        self.live = [0; SLOTS / 64];
         if let Some(originals) = &mut self.originals {
             originals.clear();
         }
@@ -133,10 +142,16 @@ impl Views {
     fn remember(&mut self, heap: usize, slot: u32, raw: Raw) {
         if self.slots.is_empty() {
             self.slots.resize(SLOTS * crate::perf_flags::cbv_cache_ways(), None);
+            self.live = [!0; SLOTS / 64];
         }
         let ways = self.slots.len() / SLOTS;
-        let start = (slot as usize % SLOTS) * ways;
-        let set = &mut self.slots[start..start + ways];
+        let at = slot as usize % SLOTS;
+        let set = &mut self.slots[at * ways..(at + 1) * ways];
+        let (live, bit) = (&mut self.live[at / 64], 1 << (at % 64));
+        if *live & bit == 0 {
+            *live |= bit;
+            set.fill(None);
+        }
         if ways > 1 {
             let end = set.iter().position(|v| v.is_none_or(|(h, s, _)| (h, s) == (heap, slot)))
                 .unwrap_or(ways - 1);
@@ -156,8 +171,11 @@ impl Views {
             return Err(CbvMiss::WordLimit);
         }
         let ways = self.slots.len() / SLOTS;
-        let start = (word as usize % SLOTS) * ways;
-        self.slots[start..start + ways].iter().flatten()
+        let at = word as usize % SLOTS;
+        if self.live[at / 64] & 1 << (at % 64) == 0 {
+            return Err(CbvMiss::SlotCache);
+        }
+        self.slots[at * ways..(at + 1) * ways].iter().flatten()
             .find_map(|&(h, slot, raw)| (h == heap && slot == word).then_some(raw))
             .ok_or(CbvMiss::SlotCache)
     }
@@ -312,7 +330,7 @@ mod tests {
 
     #[test]
     fn adjacent_constants_and_cache_eviction_use_the_table() {
-        let mut views = Views { slots: vec![None; SLOTS], ..Views::default() };
+        let mut views = Views { slots: vec![None; SLOTS], live: [!0; SLOTS / 64], ..Views::default() };
         let first = Raw::new(0x1000, 1 << 20, 4096, 16u64.next_multiple_of(256)).unwrap();
         views.remember(1, 2, first);
         let bound = views.resolve(1, 2, None, 0).unwrap().bytes;
@@ -341,7 +359,7 @@ mod tests {
     #[test]
     fn colliding_slots_keep_distinct_keys_and_refresh_without_duplicates() {
         for ways in [2, 4] {
-            let mut views = Views { slots: vec![None; SLOTS * ways], ..Views::default() };
+            let mut views = Views { slots: vec![None; SLOTS * ways], live: [!0; SLOTS / 64], ..Views::default() };
             let slot = |i: usize| (2 + i * SLOTS) as u32;
             let raw = |i: usize| Raw::new(0x1000, 4096, i as u64 * 256, 256).unwrap();
             for i in 0..ways {
@@ -356,6 +374,74 @@ mod tests {
             assert_eq!(views.resolve(1, slot(0), None, 0), Ok(raw(0)));
             assert_eq!(views.resolve(2, slot(0), None, 0), Ok(raw(ways)));
         }
+    }
+
+    #[test]
+    fn forgetting_by_bits_answers_as_an_emptied_table() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = move |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        for ways in [1, 4] {
+            let new = || Views { slots: vec![None; SLOTS * ways], live: [!0; SLOTS / 64], ..Views::default() };
+            let (mut bits, mut whole) = (new(), new());
+            for _ in 0..200 {
+                for _ in 0..random(60) {
+                    let (heap, slot) = (1 + random(2) as usize, (random(12) + SLOTS as u64 * random(6)) as u32);
+                    let raw = Raw::new(0x1000, 1 << 20, 256 * random(4096), 256).unwrap();
+                    bits.remember(heap, slot, raw);
+                    whole.remember(heap, slot, raw);
+                }
+                for heap in 1..3 {
+                    for slot in (0..14).flat_map(|at| (0..6).map(move |k| (at + SLOTS * k) as u32)) {
+                        assert_eq!(bits.resolve(heap, slot, None, 0), whole.resolve(heap, slot, None, 0));
+                    }
+                }
+                bits.clear_as(random(4) != 0);
+                if bits.slots.is_empty() {
+                    bits.slots.resize(SLOTS * ways, None);
+                }
+                whole = new();
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "a bench"]
+    fn bench_of_a_lists_first_views() {
+        const LISTS: usize = 400;
+        for (name, bits, shared) in [("own, whole", false, false), ("own, bits", true, false), ("the thread's, bits", true, true)] {
+            for views in [1usize, 8, 32] {
+                let mut all: Vec<Views> = (0..if shared { 1 } else { LISTS })
+                    .map(|_| Views { slots: vec![None; SLOTS * 4], live: [!0; SLOTS / 64], ..Views::default() })
+                    .collect();
+                let raw = Raw::new(0x1000, 4096, 0, 256).unwrap();
+                let run = |all: &mut Vec<Views>| {
+                    for i in 0..LISTS {
+                        let n = all.len();
+                        let v = &mut all[i % n];
+                        v.clear_as(bits);
+                        if v.slots.is_empty() {
+                            v.slots.resize(SLOTS * 4, None);
+                            v.live = [!0; SLOTS / 64];
+                        }
+                        for k in 0..views {
+                            v.remember(1, (i * 7 + k) as u32, raw);
+                        }
+                    }
+                };
+                run(&mut all);
+                let t = std::time::Instant::now();
+                for _ in 0..20 {
+                    run(&mut all);
+                }
+                println!("{name}: {views} views a list, {:.0} ns a list", t.elapsed().as_nanos() as f64 / (20 * LISTS) as f64);
+            }
+        }
+        println!("a view's place {} bytes, a table {}", size_of::<Option<(usize, u32, Raw)>>(), size_of::<Option<(usize, u32, Raw)>>() * SLOTS * 4);
     }
 
     #[test]

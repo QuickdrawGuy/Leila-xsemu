@@ -17,6 +17,10 @@ fn geometry_whole_fits(dedicated_vram: u64) -> bool {
     dedicated_vram >= GEOMETRY_WHOLE_VRAM
 }
 
+pub fn geometry_whole_offered() -> bool {
+    crate::host::host_if_initialized().is_some_and(|h| geometry_whole_fits(h.adapter_memory()))
+}
+
 fn geometry_whole_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {

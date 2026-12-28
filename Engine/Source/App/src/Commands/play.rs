@@ -83,7 +83,7 @@ pub fn environment(p: &Play, given: &dyn Fn(&str) -> Option<String>) -> Vec<(Str
             set("LEILA_FRAME_GENERATION", n.min(6).to_string());
             if fsr {
                 set("LEILA_FRAME_GENERATOR", "fsr".into());
-            } else if matches!(p.fg_type.as_str(), "mvfg" | "ditto") {
+            } else if matches!(p.fg_type.as_str(), "mvfg" | "ditto" | "xess") {
                 set("LEILA_FRAME_GENERATOR", p.fg_type.clone());
             }
         }
@@ -351,6 +351,8 @@ mod tests {
         assert_eq!(pinned["LEILA_FRAME_GENERATOR"], "dlss", "an explicit choice is kept");
         let mvfg = env(&play(&["g.exe", "--fg-type", "mvfg", "--framegen", "2"]));
         assert_eq!(mvfg["LEILA_FRAME_GENERATOR"], "mvfg");
+        let xess = env(&play(&["g.exe", "--fg-type", "xess", "--framegen", "2"]));
+        assert_eq!(xess["LEILA_FRAME_GENERATOR"], "xess");
     }
 
     #[test]

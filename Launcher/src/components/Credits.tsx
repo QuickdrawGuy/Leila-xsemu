@@ -1,5 +1,12 @@
 import { Dialog } from "./Dialog";
 import { SocialLinks } from "./SocialLinks";
+import xess from "../licenses/xess.txt?raw";
+import xessThirdParty from "../licenses/xess-third-party.txt?raw";
+
+const licences: [string, string][] = [
+  ["Intel licence", xess],
+  ["Third-party programs in XeSS", xessThirdParty],
+];
 
 const team: [string, string][] = [
   ["Founder", "tshado"],
@@ -11,7 +18,7 @@ export function Credits({ onClose }: { onClose: () => void }) {
     <Dialog title="Credits" onClose={onClose}>
       <div className="dialog-body">
         <div>
-          <span className="kicker">Leila v2.3</span>
+          <span className="kicker">Leila v2.4</span>
           <h3 style={{ fontSize: 26, fontWeight: 650, letterSpacing: -0.8, marginTop: 8 }}>
             tshado<span className="accent">.</span>
           </h3>
@@ -30,6 +37,16 @@ export function Credits({ onClose }: { onClose: () => void }) {
               <strong>Built on Base L.</strong>
             </div>
           </div>
+        </div>
+        <div className="credit-licences">
+          <strong>Intel XeSS</strong>
+          <p className="muted">Leila comes with Intel's XeSS files, unchanged. They are Intel's and stay under Intel's licence.</p>
+          {licences.map(([name, text]) => (
+            <details key={name}>
+              <summary>{name}</summary>
+              <pre tabIndex={0}>{text}</pre>
+            </details>
+          ))}
         </div>
         <SocialLinks />
         <p className="muted about-fineprint">

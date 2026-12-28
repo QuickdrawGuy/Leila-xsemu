@@ -94,6 +94,26 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     Some(count)
 }
 
+#[inline]
+pub(crate) fn size(layout: u64) -> u32 {
+    u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() })
+}
+
+#[inline]
+pub(crate) fn reach(layout: u64) -> Option<u32> {
+    let byte = |at: u64| u32::from(unsafe { ((layout + at) as *const u8).read() });
+    if byte(10) | byte(12) != 0 {
+        return None;
+    }
+    let count = size(layout);
+    let named = byte(11) + byte(13) + byte(15);
+    let last = (0..u64::from(named))
+        .map(|i| unsafe { ((layout + 24 + 4 * i) as *const u32).read_unaligned() } >> 16 & 0x3FF)
+        .filter(|&k| k < count)
+        .max();
+    Some(last.map_or(0, |k| k + 1))
+}
+
 static OBJECTS: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
 
 pub fn persistent_tables(array: usize, count: usize, made: usize, layout_at: usize, table_at: usize) {
@@ -223,6 +243,11 @@ pub(crate) enum N {
     Carries,
     Carried,
     CarriesInPlace,
+    WholeNone,
+    WholeLayout,
+    WholeList,
+    WholeMoved,
+    WholeNames,
     #[cfg(feature = "diagnostics")]
     CarryCompared,
     #[cfg(feature = "diagnostics")]
@@ -301,7 +326,8 @@ fn text(v: &[f64; COUNTS]) -> String {
          entries' work owed again (a write lock on an object opened); {:.1} lists copied forward into a bind's scratch \
          chunk; {:.1} draws or dispatches dropped for a table nothing described; {:.1} fills whose layout has +10 or +12 \
          set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
-         from it, {:.0} of those lists in its place (no word changed); root arguments at a bind, sent and not sent as \
+         from it, {:.0} of those lists in its place (no word changed); built whole as none stood before {:.0}, for \
+         another layout {:.0}, another list or heap {:.0}, a moved slot {:.0}, other entries {:.0}; root arguments at a bind, sent and not sent as \
          the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}",
         at(N::Fills),
         at(N::BuiltTransient),
@@ -323,6 +349,11 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::Carries),
         at(N::Carried),
         at(N::CarriesInPlace),
+        at(N::WholeNone),
+        at(N::WholeLayout),
+        at(N::WholeList),
+        at(N::WholeMoved),
+        at(N::WholeNames),
         at(N::RootTables),
         at(N::RootTablesSame),
         at(N::RootViews),

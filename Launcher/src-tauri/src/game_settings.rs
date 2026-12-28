@@ -145,8 +145,8 @@ pub fn engine_values(o: &Options) -> Vec<(&'static str, &'static str, String)> {
             None => out.push((u, key, level)),
         }
     }
-    if let Some(mb) = o.stream_budget_mb {
-        out.push(("layer", "stream_budget", mb.to_string()));
+    if o.stream_budget_mb.is_some() {
+        out.push(("layer", "stream_budget", "0".into()));
     }
     out
 }
@@ -218,6 +218,7 @@ pub fn changed_in_game(data_dir: &Path, o: &Options) -> Option<Options> {
     if let Some(gamma) = crate::engine_ini::changed_by_player(data_dir, "gamma").and_then(|v| v.parse::<u32>().ok()) {
         next.graphics.gamma = gamma.min(30);
     }
+    next.graphics.levels = levels_in_menu(data_dir, o);
     for file in files(data_dir) {
         let Ok(now) = std::fs::read_to_string(&file) else { continue };
         let before = std::fs::read_to_string(file.with_extension(WRITTEN)).map_or_else(|_| Picture::untouched(), |t| Picture::of(&t));
@@ -235,8 +236,49 @@ pub fn changed_in_game(data_dir: &Path, o: &Options) -> Option<Options> {
             next.graphics.motion_blur_strength = strength.clamp(0.2, 1.5);
         }
     }
-    let picture = |o: &Options| (o.graphics.gamma, o.hdr, o.graphics.motion_blur, o.graphics.motion_blur_strength);
+    let picture = |o: &Options| (o.graphics.gamma, o.hdr, o.graphics.motion_blur, o.graphics.motion_blur_strength, o.graphics.levels.clone());
     (picture(&next) != picture(o) && next.validate().is_ok()).then_some(next)
+}
+
+fn as_offered(offered: &[&str], value: &str) -> Option<String> {
+    let number = |v: &str| v.trim_end_matches('%').parse::<f32>().ok();
+    let same = |v: &&&str| **v == value || (v.ends_with('%') == value.ends_with('%') && number(v).is_some_and(|n| Some(n) == number(value)));
+    offered.iter().find(same).map(|v| v.to_string())
+}
+
+fn levels_in_menu(data_dir: &Path, o: &Options) -> std::collections::BTreeMap<String, String> {
+    use crate::picture::{CONSOLE, DIALS, LEVELS, WATER_SIZE};
+    let sent: std::collections::HashMap<_, _> = engine_values(o).into_iter().map(|(_, k, v)| (k, v)).collect();
+    let mut plain = o.clone();
+    plain.graphics.levels.clear();
+    let usual: std::collections::HashMap<_, _> = engine_values(&plain).into_iter().map(|(_, k, v)| (k, v)).collect();
+    let ini = crate::engine_ini::read(data_dir).unwrap_or_default();
+    let now = |key: &str| crate::engine_ini::value_in(&ini, key).unwrap_or_else(|| CONSOLE.into());
+    let changed = |key: &str| {
+        if sent.contains_key(key) { crate::engine_ini::changed_by_player(data_dir, key).is_some() } else { now(key) != CONSOLE }
+    };
+    let mut levels = o.graphics.levels.clone();
+    for (key, offered) in LEVELS {
+        let (value, base) = if *key == WATER_SIZE {
+            let (x, y) = ("water_reflection_res_x", "water_reflection_res_y");
+            if !changed(x) && !changed(y) {
+                continue;
+            }
+            let pair = |x: &str, y: &str| if x == CONSOLE && y == CONSOLE { CONSOLE.to_string() } else { format!("{x}x{y}") };
+            (pair(&now(x), &now(y)), Some(pair(&usual[x], &usual[y])))
+        } else if changed(key) {
+            (now(key), usual.get(key).cloned())
+        } else {
+            continue;
+        };
+        let Some(value) = as_offered(offered, &value) else { continue };
+        if base.as_deref() == Some(value.as_str()) || (base.is_none() && value == CONSOLE) || (DIALS.contains(key) && value == CONSOLE) {
+            levels.remove(*key);
+        } else {
+            levels.insert(key.to_string(), value);
+        }
+    }
+    levels
 }
 
 pub fn files(data_dir: &Path) -> Vec<PathBuf> {
@@ -291,6 +333,10 @@ pub fn apply(data_dir: &Path, o: &Options) -> Result<usize, String> {
     }
     let mut engine = engine_values(o);
     let sent = engine.len();
+    engine.retain(|(_, key, value)| {
+        crate::engine_ini::changed_by_player(data_dir, key).is_none_or(|now| now == value.to_lowercase())
+            || crate::engine_ini::left_by_launcher(data_dir, key) != Some(value.to_lowercase())
+    });
     let usual = engine_values(&Options::default());
     let more: BTreeSet<&str> = engine.iter().map(|(_, k, _)| *k).filter(|k| crate::picture::LEVELS.iter().any(|(l, _)| l == k) && !usual.iter().any(|(_, u, _)| u == k)).collect();
     let before = crate::engine_ini::more_levels(data_dir);
@@ -299,6 +345,7 @@ pub fn apply(data_dir: &Path, o: &Options) -> Result<usize, String> {
     let all: BTreeSet<&str> = more.iter().chain(&gone).copied().collect();
     crate::engine_ini::keep_more_levels(data_dir, &all)?;
     crate::engine_ini::write(data_dir, &engine)?;
+    crate::one_setting::write(data_dir, o, None)?;
     crate::engine_ini::keep_more_levels(data_dir, &more)?;
     match failed {
         Some(e) => Err(e),
@@ -461,6 +508,50 @@ mod tests {
         let text = std::fs::read_to_string(&ini).unwrap();
         std::fs::write(&ini, text.replace("gamma = 10", "gamma = 12")).unwrap();
         assert_eq!(changed_in_game(&data, &o).unwrap().graphics.gamma, 12);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn levels_chosen_in_the_menu_are_seen_in_the_launcher_and_go_back() {
+        let (data, _) = game_file("levels");
+        let ini = data.join("7952987A").join("settings.ini");
+        let mut o = Options::default();
+        apply(&data, &o).unwrap();
+        assert!(changed_in_game(&data, &o).is_none());
+        let in_menu = |changes: &[(&str, &str)]| {
+            let mut text = std::fs::read_to_string(&ini).unwrap();
+            for (key, value) in changes {
+                let line = text.lines().find(|l| l.starts_with(&format!("{key} = "))).map(str::to_owned);
+                text = match line {
+                    Some(line) => text.replace(&line, &format!("{key} = {value}")),
+                    None => text.replace("[untested]", &format!("[untested]\n{key} = {value}")),
+                };
+            }
+            std::fs::write(&ini, text).unwrap();
+        };
+        in_menu(&[("mirror_quality", "ultra"), ("grass_lod", "1.0"), ("particle_quality", "high"), ("crowd_density", "50%"), ("water_reflection_res_x", "1024"), ("water_reflection_res_y", "512"), ("water_quality", "default")]);
+        o = changed_in_game(&data, &o).unwrap();
+        let want = [("crowd_density", "50%"), ("grass_lod", "1"), ("mirror_quality", "ultra"), ("particle_quality", "high"), ("water_quality", "default"), ("water_reflection_res", "1024x512")];
+        assert_eq!(o.graphics.levels, crate::picture::levels(&want));
+        apply(&data, &o).unwrap();
+        assert!(changed_in_game(&data, &o).is_none());
+        in_menu(&[("mirror_quality", "medium"), ("grass_lod", "0.5"), ("particle_quality", "default"), ("crowd_density", "default"), ("water_reflection_res_x", "512"), ("water_reflection_res_y", "256"), ("water_quality", "high")]);
+        o = changed_in_game(&data, &o).unwrap();
+        assert!(o.graphics.levels.is_empty(), "{:?}", o.graphics.levels);
+        in_menu(&[("water_reflection_res_x", "128"), ("shadow_soft_shadows", "strange")]);
+        assert!(changed_in_game(&data, &o).is_none(), "values the launcher does not offer stay in the file");
+        apply(&data, &o).unwrap();
+        in_menu(&[("water_reflection_res_x", "1024"), ("texture_level_bias", "-1"), ("lens_flares_screen_res_div_exponent", "4"), ("mirror_quality", "low")]);
+        let get = |key: &str| crate::engine_ini::value_in(&std::fs::read_to_string(&ini).unwrap(), key).unwrap();
+        for _ in 0..3 {
+            o = changed_in_game(&data, &o).unwrap_or(o);
+            apply(&data, &o).unwrap();
+            assert_eq!(o.graphics.levels, crate::picture::levels(&[("mirror_quality", "low")]));
+            assert_eq!(["water_reflection_res_x", "water_reflection_res_y", "texture_level_bias", "lens_flares_screen_res_div_exponent", "mirror_quality"].map(&get), ["1024", "256", "-1", "4", "low"]);
+        }
+        o.graphics.water_reflections = "low".into();
+        apply(&data, &o).unwrap();
+        assert_eq!((get("water_reflection_res_x").as_str(), get("water_reflection_res_y").as_str(), get("texture_level_bias").as_str()), ("256", "128", "-1"));
         std::fs::remove_dir_all(data).unwrap();
     }
 

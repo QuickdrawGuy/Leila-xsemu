@@ -17,6 +17,24 @@ pub use native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
 };
 
+fn with_translation_setting<T: Copy + 'static, R>(
+    key: &'static std::thread::LocalKey<std::cell::Cell<T>>,
+    value: T,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore<'a, T: Copy>(&'a std::cell::Cell<T>, T);
+    impl<T: Copy> Drop for Restore<'_, T> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+
+    key.with(|cell| {
+        let _restore = Restore(cell, cell.replace(value));
+        f()
+    })
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ShaderError {
     #[error("not a DXBC container")]
@@ -51,6 +69,7 @@ pub fn sources() -> &'static [&'static str] {
         "emit/by_hash.rs",
         "emit/container.rs",
         "emit/halves.rs",
+        "emit/lean.rs",
         "emit/lower.rs",
         "emit/lower/dot.rs",
         "emit/lower/promote.rs",
@@ -93,6 +112,8 @@ pub fn scoped_sources() -> &'static [&'static str] {
         "emit/uniform_joins.rs",
         "emit/lower/branch_gradients.rs",
         "emit/tuned.rs",
+        "emit/lower/rr_raw.rs",
+        "emit/raw_sites.rs",
     ]
 }
 
@@ -104,6 +125,7 @@ pub fn aux_sources() -> &'static [&'static str] {
         "emit/bitcode/opt/wide/tests.rs",
         "emit/buffer_tests.rs",
         "emit/host.rs",
+        "emit/lean/drawing.rs",
         "emit/partial_wave_tests.rs",
         "emit/rect.rs",
         "emit/validator.rs",
@@ -153,6 +175,7 @@ pub const SWITCHES: &[&str] = &[
     "LEILA_MESH_EDGE_FLAGS",
     "LEILA_MESH_EXACT",
     "LEILA_MESH_THREAD_BOUNDS",
+    "LEILA_MESH_VERTICES",
     "LEILA_MESH_WAVE32",
     "LEILA_NVIDIA_AMD_PATHS",
     "LEILA_NVIDIA_NO_REUSE_4E296B18",
@@ -194,5 +217,5 @@ pub const SWITCHES: &[&str] = &[
     "LEILA_WHOLE_QUAD_READS",
 ];
 
-pub const RULE_SWITCHES: &[&str] = &["LEILA_SSR_WAVEWIDE", "LEILA_SHADER_TRY", "LEILA_ALPHA_RESOLVE_SOFT"];
+pub const RULE_SWITCHES: &[&str] = &["LEILA_SSR_WAVEWIDE", "LEILA_SHADER_TRY", "LEILA_ALPHA_RESOLVE_SOFT", "LEILA_MESH_VERTICES"];
 pub const NAME_KEYED_SWITCHES: &[&str] = &["LEILA_ALPHA_RESOLVE_GRID", "LEILA_WATER_UNWRITTEN"];

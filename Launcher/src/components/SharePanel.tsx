@@ -1,5 +1,6 @@
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { open, save } from "@tauri-apps/plugin-dialog";
+import { open, save } from "../text/dialog";
+import { askedLanguage, language } from "../text/say";
 import { Download, FolderOpen, Upload, Archive, Search, RotateCcw } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, Options, SaveBackup, SaveInstall, SavePreview, SaveSlot } from "../lib/api";
@@ -8,13 +9,13 @@ type Note = { ok: boolean; text: string } | null;
 
 const SETTINGS = {
   title: "In-game settings",
-  about: "Save the options you set inside the game to a file, or load them from one. Brightness, HDR and motion blur you change in the game are kept. For the other options, this launcher wins when the game starts.",
+  about: "Save the options you set inside the game to a file, or load them from one. Brightness, HDR, motion blur and the options shared with the launcher, such as game language and aiming speed, are kept. For the rest, the launcher wins when the game starts.",
   name: "leila-settings.ini",
   filter: "Leila settings",
 };
 
 const when = (secs: number) =>
-  secs ? new Date(secs * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "unknown date";
+  secs ? new Date(secs * 1000).toLocaleString(askedLanguage() === "auto" ? undefined : language(), { dateStyle: "medium", timeStyle: "short" }) : "unknown date";
 
 function compare(s: SaveSlot) {
   if (s.mine === null) return "Not in Leila yet";
@@ -58,7 +59,7 @@ function SettingsBlock() {
   };
 
   return (
-    <section className="settings-card glass-card share-block">
+    <section className="settings-card glass-card share-block" data-row="In-game settings" tabIndex={-1}>
       <h3>{SETTINGS.title}</h3>
       <p className="card-description">{SETTINGS.about}</p>
       <div className="share-actions">
@@ -208,10 +209,10 @@ function SavesBlock({ savesDir, onOpen, onChanged }: { savesDir: string; onOpen:
 
   const set = source?.preview.sets[setIndex];
   return (
-    <section className="settings-card glass-card share-block">
+    <section className="settings-card glass-card share-block" data-row="Saves" tabIndex={-1}>
       <h3>Saves</h3>
       <p className="card-description">Bring saves from another install, or take yours elsewhere. Leila backs up your saves before each change.</p>
-      <p className="save-location">{savesDir}</p>
+      <p className="save-location" translate="no">{savesDir}</p>
       <div className="share-actions">
         <button className="settings-link" onClick={() => onOpen("saves")}>Open saves <FolderOpen size={15} /></button>
         <button className="settings-link" disabled={working} onClick={() => void backup()}>Back up now <Archive size={15} /></button>
@@ -231,7 +232,7 @@ function SavesBlock({ savesDir, onOpen, onChanged }: { savesDir: string; onOpen:
         <ul className="save-list" aria-label="Other installs">
           {installs.map((i) => (
             <li key={i.path}>
-              <span className="save-what">{i.name}<small>{i.path}</small></span>
+              <span className="save-what" translate="no">{i.name}<small translate="no">{i.path}</small></span>
               <small>{i.slots} {i.slots === 1 ? "slot" : "slots"}, {when(i.newest)}</small>
               <button onClick={() => void choose(i.path)}>Choose</button>
             </li>
@@ -244,7 +245,7 @@ function SavesBlock({ savesDir, onOpen, onChanged }: { savesDir: string; onOpen:
 
       {source && set && (
         <div className="save-preview">
-          <p className="save-location">{source.path}</p>
+          <p className="save-location" translate="no">{source.path}</p>
           {source.preview.sets.length > 1 && (
             <label className="save-set">
               These saves are from {source.preview.sets.length} profiles. Pick one:
@@ -313,7 +314,7 @@ function BackupsBlock({ backups, onOpen, onChanged }: { backups: SaveBackup[]; o
 
   const shown = all ? backups : backups.slice(0, 5);
   return (
-    <section className="settings-card glass-card share-block">
+    <section className="settings-card glass-card share-block" data-row="Backups" tabIndex={-1}>
       <h3>Backups</h3>
       <p className="card-description">
         Leila backs up your saves each time you start the game, if they changed, and keeps the 30 newest. Restore puts your saves back as they were then. In-game settings backups are in the same folder.
@@ -371,7 +372,7 @@ export function SharePanel({ onChange, flush, savesDir, onOpen }: {
   };
   return (
     <>
-      <section className="settings-card glass-card share-block">
+      <section className="settings-card glass-card share-block" data-row="Launcher profile" tabIndex={-1}>
         <h3>Launcher profile</h3>
         <p className="card-description">Save all your launcher options to a file, or load them from one. Loading replaces your current options, but keeps your theme and folders.</p>
         <div className="share-actions">

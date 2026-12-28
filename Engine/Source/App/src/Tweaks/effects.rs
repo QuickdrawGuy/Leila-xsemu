@@ -20,7 +20,7 @@ fn no_letterbox(value: Option<&str>, output: Option<(u32, u32)>) -> bool {
 }
 
 pub fn install(blake3_hex: &str, base: usize, size: usize) {
-    let asked = std::env::var("LEILA_NO_LETTERBOX").ok();
+    let asked = leila_hle::settings::start_text("no_letterbox");
     if !no_letterbox(asked.as_deref(), leila_hle::settings::requested_resolution()) {
         return;
     }

@@ -57,8 +57,7 @@ fn low_vram_gb() -> Option<u64> {
 #[cfg(windows)]
 fn main_adapter_vram() -> Option<u64> {
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-        IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
     };
     use windows::core::Interface;
     let mut adapters: Vec<(bool, u64)> = Vec::new();
@@ -70,12 +69,8 @@ fn main_adapter_vram() -> Option<u64> {
     };
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1().ok()? };
     if let Ok(f6) = factory.cast::<IDXGIFactory6>() {
-        let mut i = 0;
-        while let Ok(a) = unsafe {
-            f6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
-        } {
+        for a in leila_gpu::cardpick::cards(&f6) {
             add(&a);
-            i += 1;
         }
         pick_vram(&adapters, true)
     } else {

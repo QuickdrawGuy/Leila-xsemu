@@ -22,6 +22,7 @@ pub(crate) struct Pending {
     asked: AtomicU64,
     warmed: AtomicBool,
     world: AtomicBool,
+    listed: AtomicBool,
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
     dropped_frame: AtomicU64,
@@ -62,6 +63,7 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
+            listed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
@@ -81,6 +83,7 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
+            listed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
@@ -149,7 +152,14 @@ impl Pending {
         let world = !compute
             && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
         let keep_resident =
-            (!compute || !keep_compute_unused() || super::created::dispatched_before(&self.key))
+            (if compute {
+                !keep_compute_unused() || super::created::dispatched_before(&self.key)
+            } else {
+                !release_undrawn()
+                    || self.base.is_some()
+                    || !self.listed.load(Ordering::Relaxed)
+                    || drawn_before(&self.key)
+            })
                 || keep_quad
                 || keep_graphics_pipelines()
                 || keep_drawn
@@ -160,8 +170,11 @@ impl Pending {
             super::manifest::mode(),
             warming,
             expected.is_some(),
-            expected.is_some() && super::blobs::folder_there(),
+            expected.as_deref().is_some_and(|name| {
+                if release_undrawn() { super::blobs::on_disk(name) } else { super::blobs::folder_there() }
+            }),
         );
+        let unstored = std::cell::Cell::new(false);
         let skip = decision == super::manifest::Warm::Skip;
         let warmed = warm_or_make(
             skip,
@@ -169,6 +182,10 @@ impl Pending {
                 forget_described();
                 let (made, passed) = super::blobs::unless_on_disk(warming, host);
                 let name = super::blobs::take_last_name();
+                if warming && !compute && release_undrawn() && made.is_some() {
+                    let stored = name.as_deref().is_some_and(super::blobs::on_disk);
+                    unstored.set(keeps_unstored(stored, super::blobs::writes_failed()));
+                }
                 let checked = match (decision, expected.as_deref()) {
                     (super::manifest::Warm::Verify, Some(expected)) => {
                         super::manifest::verified(&self.key, expected, name.as_deref())
@@ -209,7 +226,7 @@ impl Pending {
                 warm_mesh(p);
             }
         }
-        if made.is_none() || !self.release_if_unasked(keep_resident) {
+        if made.is_none() || !self.release_if_unasked(keep_resident || unstored.get()) {
             if world && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
             }
@@ -498,6 +515,52 @@ fn keep_compute_unused() -> bool {
         }
         on
     })
+}
+
+const RELEASE_UNDRAWN_MIN: usize = 1000;
+
+fn releases_undrawn(drawn: usize, found: usize) -> bool {
+    drawn >= RELEASE_UNDRAWN_MIN && found * 4 >= drawn * 3
+}
+
+fn release_undrawn_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !leila_core::switch::off("LEILA_RELEASE_UNDRAWN"))
+}
+
+static RELEASE_UNDRAWN: AtomicBool = AtomicBool::new(false);
+static DRAWN_CREATED: AtomicU64 = AtomicU64::new(0);
+
+fn release_undrawn() -> bool {
+    RELEASE_UNDRAWN.load(Ordering::Relaxed)
+}
+
+fn settle_release_undrawn(found: usize) {
+    if !release_undrawn_asked() {
+        return;
+    }
+    let drawn = drawn_list().len();
+    let on = releases_undrawn(drawn, found);
+    RELEASE_UNDRAWN.store(on, Ordering::Relaxed);
+    tracing::info!(
+        on,
+        drawn,
+        found,
+        at_least = RELEASE_UNDRAWN_MIN,
+        "pipelines: graphics pipelines no draw of earlier runs asked for are not kept in memory (LEILA_RELEASE_UNDRAWN)"
+    );
+}
+
+fn waits_as_released(p: &Pending) -> bool {
+    released_waits(release_undrawn(), p.warmed.load(Ordering::Relaxed), p.computes())
+}
+
+fn released_waits(on: bool, warmed: bool, compute: bool) -> bool {
+    on && warmed && !compute
+}
+
+fn keeps_unstored(stored: bool, writes_failed: bool) -> bool {
+    !stored || writes_failed
 }
 
 fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
@@ -1138,6 +1201,7 @@ impl SystemCommit {
 }
 
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
+static RELEASED_ASKED: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 
@@ -1168,6 +1232,16 @@ pub(crate) fn peek(p: &Pending) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
+pub(crate) fn near(p: &Arc<Pending>, n: u8) -> bool {
+    use crate::listahead::fetch;
+    if n == 1 {
+        fetch(&raw const p.made, size_of_val(&p.made));
+        fetch(&raw const p.asked, 8);
+        return true;
+    }
+    peek(p).is_some_and(|host| host.near(n))
+}
+
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     let first_ask = p.asked.load(Ordering::Relaxed) == u64::MAX
@@ -1186,8 +1260,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         start(p, REQUESTED);
         if p.made.get().is_none() {
             let cull_first = crate::cullfirst::on() && p.shaders.iter().any(|s| s.cull);
+            let released = waits_as_released(p);
+            if released && first_ask {
+                RELEASED_ASKED.fetch_add(1, Ordering::Relaxed);
+            }
+            let whole = cull_first || released;
             match run_budgeted_wait_multi(
-                p.lasting() || cull_first,
+                p.lasting() || whole,
                 p.base.is_some(),
                 p.is_mesh(),
                 &p.dropped_frame,
@@ -1205,11 +1284,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 BudgetedWait::Wait(_) => {
                 }
                 BudgetedWait::DefaultPath => {
-                    if !cull_first && made_beside_play(p) {
+                    if !whole && made_beside_play(p) {
                         if first_ask {
                             bump(p);
                         }
-                    } else if waits_for_all() || cull_first {
+                    } else if waits_for_all() || whole {
                         wait_for(p, frame);
                     } else {
                         wait(p, frame);
@@ -1536,6 +1615,10 @@ static BLOCKED_US: AtomicU64 = AtomicU64::new(0);
 
 fn blocked_ms() -> f64 {
     BLOCKED_US.load(Ordering::Relaxed) as f64 / 1e3
+}
+
+pub(super) fn released_asked() -> (u64, f64) {
+    (RELEASED_ASKED.load(Ordering::Relaxed), blocked_ms())
 }
 
 static PLAY_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -1966,6 +2049,9 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     static LISTED: std::sync::Once = std::sync::Once::new();
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
+    if release_undrawn_asked() && !p.computes() && drawn_before(&p.key) {
+        DRAWN_CREATED.fetch_add(1, Ordering::Relaxed);
+    }
     let p = shared(p);
     if keep_world_load()
         && !p.computes()
@@ -2070,10 +2156,15 @@ fn listed() {
         if !bulk { load(); }
         let with_variant = super::created::quads();
         let [mut queued, mut variants] = [0u64; 2];
+        let mut drawn_found = HashSet::new();
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
             let p = shared(pending);
+            p.listed.store(true, Ordering::Relaxed);
             queue(&p);
             queued += 1;
+            if release_undrawn_asked() && !p.computes() && drawn_before(&p.key) {
+                drawn_found.insert(p.key.clone());
+            }
             if let Some(g) = p.graphics.as_deref()
                 && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
             {
@@ -2109,6 +2200,7 @@ fn listed() {
             peak_working_mib = peak_working >> 20,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
+        settle_release_undrawn(drawn_found.len());
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     });
     if let Err(e) = spawned {
@@ -2165,6 +2257,14 @@ pub fn holding_input() -> bool {
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
 
 static PHASES_DONE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn none_being_made() -> bool {
+    WAITING.load(Ordering::Relaxed) == 0
+}
+
+pub(crate) fn phases_done() -> bool {
+    PHASES_DONE.load(Ordering::Relaxed)
+}
 
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
 
@@ -2228,7 +2328,9 @@ fn progress() {
         let mut batch_from = 0;
         let mut previous = CacheCounts::default();
         let mut empty_since: Option<Instant> = None;
-        let mut shown: Option<(u64, u64, bool)> = None;
+        let mut shown: Option<(u64, u64, bool, Option<Pace>)> = None;
+        let bar = !leila_core::switch::off("LEILA_SHADER_BAR");
+        let mut pace = PaceMeter::default();
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
         let mut background: Option<(Instant, u64)> = None;
@@ -2358,9 +2460,13 @@ fn progress() {
                 empty_since = None;
             }
             let step = (made * 200).checked_div(of).unwrap_or(200);
-            if (hold || of >= SHOWN_FROM) && shown != Some((step, of, loading_cache)) {
-                shown = Some((step, of, loading_cache));
-                crate::overlay::show_painted_at_top(progress_card(made, of, loading_cache, counts));
+            let now = pace.pace(Instant::now(), finished, waiting, hold && LISTED_QUEUED.load(Ordering::Relaxed));
+            if (hold || of >= SHOWN_FROM)
+                && bar_shown(bar, hold, held_ms())
+                && shown != Some((step, of, loading_cache, now))
+            {
+                shown = Some((step, of, loading_cache, now));
+                crate::overlay::show_painted_at_top(progress_card(made, of, loading_cache, counts, now));
             }
         }
     });
@@ -2407,9 +2513,71 @@ fn progress_detail(counts: CacheCounts) -> String {
     )
 }
 
-fn progress_card(made: u64, of: u64, loading_cache: bool, counts: CacheCounts) -> crate::overlay::Painter {
+fn bar_shown(on: bool, hold: bool, held_ms: u64) -> bool {
+    const LONG_WAIT_MS: u64 = 15_000;
+    on || (hold && held_ms >= LONG_WAIT_MS)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pace {
+    a_second: u64,
+    left_s: u64,
+}
+
+#[derive(Default)]
+struct PaceMeter {
+    seen: std::collections::VecDeque<(Instant, u64)>,
+    last: Option<Pace>,
+}
+
+impl PaceMeter {
+    const WINDOW: Duration = Duration::from_secs(20);
+    const EVERY: Duration = Duration::from_secs(2);
+    const LEAST: Duration = Duration::from_secs(4);
+
+    fn pace(&mut self, now: Instant, finished: u64, waiting: u64, wanted: bool) -> Option<Pace> {
+        if !wanted || waiting == 0 {
+            self.seen.clear();
+            self.last = None;
+            return None;
+        }
+        if self.seen.back().is_some_and(|&(at, _)| now.saturating_duration_since(at) < Self::EVERY) {
+            return self.last;
+        }
+        self.seen.push_back((now, finished));
+        while self.seen.len() > 2 && self.seen.front().is_some_and(|&(at, _)| now.saturating_duration_since(at) > Self::WINDOW) {
+            self.seen.pop_front();
+        }
+        let &(from, before) = self.seen.front()?;
+        let past = now.saturating_duration_since(from);
+        let made = finished.saturating_sub(before);
+        self.last = (past >= Self::LEAST && made > 0).then(|| {
+            let rate = made as f64 / past.as_secs_f64();
+            Pace { a_second: rate.round().max(1.0) as u64, left_s: (waiting as f64 / rate).ceil() as u64 }
+        });
+        self.last
+    }
+}
+
+fn pace_text(pace: Pace) -> String {
+    use leila_core::i18n::{format, text};
+    let speed = format("overlay.pipelines_speed", &[&crate::overlay::card::grouped(pace.a_second)]);
+    let left = match pace.left_s {
+        0..60 => text("overlay.time_left_short").to_owned(),
+        s => format("overlay.time_left_minutes", &[&s.div_ceil(60)]),
+    };
+    format!("{speed}, {left}")
+}
+
+fn progress_card(made: u64, of: u64, loading_cache: bool, counts: CacheCounts, pace: Option<Pace>) -> crate::overlay::Painter {
     let key = if loading_cache { "overlay.loading_pipelines" } else { "overlay.compiling_pipelines" };
-    crate::overlay::card::progress(leila_core::i18n::text(key).into(), progress_detail(counts), made, of)
+    crate::overlay::card::progress(
+        leila_core::i18n::text(key).into(),
+        progress_detail(counts),
+        pace.map_or_else(String::new, pace_text),
+        made,
+        of,
+    )
 }
 
 static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -2854,7 +3022,7 @@ fn rdna4_preload_cap_requested(value: Option<&str>) -> bool {
     )
 }
 
-fn total_ram_gib() -> Option<u64> {
+pub(crate) fn total_ram_gib() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut mem = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
@@ -2978,7 +3146,7 @@ fn parks(index: usize, steady: usize, title_waits: bool) -> bool {
 
 const PARKED_LOOK: Duration = Duration::from_millis(100);
 
-pub(super) fn worker_stack() -> Option<usize> {
+pub(crate) fn worker_stack() -> Option<usize> {
     let mb = std::env::var("LEILA_WORKER_STACK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
     match mb {
         Some(0) => None,
@@ -3324,6 +3492,8 @@ fn say_drained() {
             blocked_ms_total = format_args!("{:.3}", blocked_ms()),
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
+            released_asked_for = RELEASED_ASKED.load(Ordering::Relaxed),
+            drawn_created = DRAWN_CREATED.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
             lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),
@@ -4003,6 +4173,33 @@ mod tests {
         assert_eq!(flush_limit_s(Some("30")), 30);
         assert_eq!(flush_limit_s(Some("30 ")), 30);
         assert_eq!(flush_limit_s(Some("soon")), PRELOAD_FLUSH_S);
+    }
+
+    #[test]
+    fn a_hidden_bar_comes_back_for_a_long_wait_at_the_start() {
+        assert!(bar_shown(true, false, 0) && bar_shown(true, true, 0));
+        assert!(!bar_shown(false, false, 600_000));
+        assert!(!bar_shown(false, true, 14_999));
+        assert!(bar_shown(false, true, 15_000));
+    }
+
+    #[test]
+    fn the_pace_tells_the_time_left_once_the_queue_stands() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut meter = PaceMeter::default();
+        assert_eq!(meter.pace(at(0), 0, 9000, false), None);
+        assert_eq!(meter.pace(at(1), 100, 8900, true), None);
+        assert_eq!(meter.pace(at(3), 300, 8700, true), None);
+        let pace = meter.pace(at(6), 600, 8400, true);
+        assert_eq!(pace, Some(Pace { a_second: 100, left_s: 84 }));
+        assert_eq!(meter.pace(at(7), 5000, 4000, true), pace);
+        let mut still = PaceMeter::default();
+        still.pace(at(0), 10, 5, true);
+        assert_eq!(still.pace(at(10), 10, 5, true), None);
+        assert_eq!(meter.pace(at(9), 9000, 0, true), None);
+        assert!(pace_text(Pace { a_second: 1200, left_s: 84 }).contains('2'));
+        assert!(!pace_text(Pace { a_second: 5, left_s: 20 }).contains("20"));
     }
 
     #[test]
@@ -5155,6 +5352,35 @@ mod tests {
         let under_pressure = kept_under_commit_guard(p.world.load(Ordering::Relaxed), true);
         assert!(p.needs_blob_only(under_pressure));
         assert_eq!(warm_decision(Mode::On, p.needs_blob_only(under_pressure), true, true), Warm::Skip);
+    }
+
+    #[test]
+    fn undrawn_pipelines_are_released_only_with_a_long_drawn_list_that_fits() {
+        assert!(!releases_undrawn(0, 0) && !releases_undrawn(RELEASE_UNDRAWN_MIN - 1, RELEASE_UNDRAWN_MIN - 1));
+        assert!(releases_undrawn(RELEASE_UNDRAWN_MIN, RELEASE_UNDRAWN_MIN));
+        assert!(releases_undrawn(4000, 3000) && !releases_undrawn(4000, 2999));
+        settle_release_undrawn(usize::MAX / 8);
+        assert!(!release_undrawn());
+    }
+
+    #[test]
+    fn a_pipeline_whose_blob_is_not_stored_is_kept_with_the_switch() {
+        assert!(!keeps_unstored(true, false));
+        assert!(keeps_unstored(false, false) && keeps_unstored(true, true));
+    }
+
+    #[test]
+    fn a_draw_waits_for_a_pipeline_the_switch_released() {
+        assert!(released_waits(true, true, false));
+        for other in [(false, true, false), (true, false, false), (true, true, true)] {
+            assert!(!released_waits(other.0, other.1, other.2), "{other:?}");
+        }
+        let p = pending("pixel", "released");
+        assert!(p.release_if_unasked(false));
+        assert!(!waits_as_released(&p), "the switch is off");
+        let budget = Some(Duration::from_millis(4));
+        assert_eq!(budgeted_wait(true, false, u64::MAX, 7, budget, false), BudgetedWait::DefaultPath);
+        assert!(matches!(budgeted_wait(false, false, u64::MAX, 7, budget, false), BudgetedWait::Wait(_)));
     }
 
     #[test]

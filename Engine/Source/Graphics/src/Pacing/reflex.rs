@@ -81,8 +81,31 @@ enum Kind {
     PresentEnd = 5,
 }
 
+unsafe extern "C" fn unused_mode(_: *mut c_void, _: *mut SleepMode) -> i32 {
+    -1
+}
+
+unsafe extern "C" fn unused_sleep(_: *mut c_void) -> i32 {
+    -1
+}
+
+unsafe extern "C" fn unused_marker(_: *mut c_void, _: *mut Marker) -> i32 {
+    -1
+}
+
+static INTEL: Api = Api {
+    streamline: false,
+    intel: true,
+    device: 0,
+    set_sleep_mode: unused_mode,
+    sleep: unused_sleep,
+    marker: unused_marker,
+    set_reflex_sync: None,
+};
+
 struct Api {
     streamline: bool,
+    intel: bool,
     device: usize,
     set_sleep_mode: unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32,
     sleep: unsafe extern "C" fn(*mut c_void) -> i32,
@@ -113,6 +136,9 @@ pub fn set(mode: Mode) {
 }
 
 pub fn status() -> String {
+    if crate::xefg::latency() && WANTED.load(Relaxed) != Mode::Off as u8 {
+        return leila_core::i18n::text("status.reflex_xess").to_owned();
+    }
     let wanted = wanted_now();
     if GIVEN.load(Relaxed) != wanted {
         return leila_core::i18n::text("status.reflex_next_frame").to_owned();
@@ -127,6 +153,9 @@ pub fn status() -> String {
 }
 
 fn wanted_now() -> u8 {
+    if crate::xefg::latency() {
+        return Mode::Off as u8;
+    }
     let wanted = WANTED.load(Relaxed);
     if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
 }
@@ -234,6 +263,7 @@ pub(crate) fn set_shown_per_frame(shown: u32) {
     }
     if let Some(api) = api()
         && !api.streamline
+        && !api.intel
         && sync_fg_enabled()
     {
         tell_frame_generation(api, shown);
@@ -246,7 +276,18 @@ fn api() -> Option<&'static Api> {
     if GIVEN.load(Relaxed) != wanted || GIVEN_US.load(Relaxed) != limit {
         give(wanted);
     }
+    if crate::xefg::latency() {
+        return Some(&INTEL);
+    }
     if ACTIVE.load(Relaxed) { API.get()?.as_ref().ok() } else { None }
+}
+
+pub(crate) fn follow() {
+    let _ = api();
+}
+
+fn active() -> bool {
+    ACTIVE.load(Relaxed) || crate::xefg::latency()
 }
 
 #[cold]
@@ -322,18 +363,10 @@ fn load() -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let host = crate::host::host().ok_or("no host device")?;
     if crate::slfg::reflex_ready() {
-        unsafe extern "C" fn unused_mode(_: *mut c_void, _: *mut SleepMode) -> i32 {
-            -1
-        }
-        unsafe extern "C" fn unused_sleep(_: *mut c_void) -> i32 {
-            -1
-        }
-        unsafe extern "C" fn unused_marker(_: *mut c_void, _: *mut Marker) -> i32 {
-            -1
-        }
         tracing::info!("Reflex: through Streamline (its frame generation needs Streamline's Reflex and PCL markers)");
         return Ok(Api {
             streamline: true,
+            intel: false,
             device: 0,
             set_sleep_mode: unused_mode,
             sleep: unused_sleep,
@@ -376,7 +409,7 @@ fn load() -> Result<Api, String> {
     if status != 0 {
         return Err(format!("NvAPI_Initialize: status {status}"));
     }
-    Ok(Api { streamline: false, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker, set_reflex_sync })
+    Ok(Api { streamline: false, intel: false, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker, set_reflex_sync })
 }
 
 static LAST: AtomicU64 = AtomicU64::new(0);
@@ -421,6 +454,12 @@ fn mark(api: &Api, frame: u64, kind: Kind) {
         }
         return;
     }
+    if api.intel {
+        if crate::xefg::mark(frame, kind as u32) < 0 {
+            REFUSED.fetch_add(1, Relaxed);
+        }
+        return;
+    }
     let mut marker = Marker { version: version::<Marker>(), frame, kind: kind as u32, reserved0: 0, reserved: [0; 56] };
     if unsafe { (api.marker)(api.device as *mut c_void, &mut marker) } != 0 {
         REFUSED.fetch_add(1, Relaxed);
@@ -448,11 +487,13 @@ pub fn tick_begin() {
     crate::present_latency::frame_begin();
     let Some(api) = api() else { return };
     let frame = number();
-    if sleep_enabled() {
+    if api.intel || sleep_enabled() {
         let _zone = leila_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let refused = if api.streamline {
             crate::slfg::reflex_sleep(frame) != 0
+        } else if api.intel {
+            crate::xefg::sleep(frame) < 0
         } else {
             unsafe { (api.sleep)(api.device as *mut c_void) != 0 }
         };
@@ -493,7 +534,7 @@ pub fn frame_posted(token: u64) {
         NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
         return;
     }
-    if !ACTIVE.load(Relaxed) {
+    if !active() {
         return;
     }
     let frame = if built != 0 { (built, true) } else { (number(), false) };
@@ -518,7 +559,7 @@ pub(crate) fn submit_begin() {
 
 pub(crate) fn present_begin() -> u64 {
     let Some(api) = api() else { return 0 };
-    if !api.streamline && sync_fg_enabled() {
+    if !api.streamline && !api.intel && sync_fg_enabled() {
         tell_frame_generation(api, shown_per_frame());
     }
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
@@ -532,7 +573,7 @@ pub(crate) fn present_begin() -> u64 {
 static PRESENTING: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn presenting() -> u64 {
-    if ACTIVE.load(Relaxed) { PRESENTING.load(Relaxed) } else { 0 }
+    if active() { PRESENTING.load(Relaxed) } else { 0 }
 }
 
 pub(crate) fn present_end(frame: u64) {
@@ -547,12 +588,13 @@ pub(crate) fn line() {
     let sleeps = SLEEPS.swap(0, Relaxed);
     let slept = SLEPT_US.swap(0, Relaxed);
     let longest = LONGEST_US.swap(0, Relaxed);
-    if !ACTIVE.load(Relaxed) {
+    if !active() {
         return;
     }
     if sleeps != 0 {
         tracing::info!(
-            "  Reflex: {} sleeps before a game tick since the last line, {:.1} ms on average, the longest {:.1} ms",
+            "  {}: {} sleeps before a game tick since the last line, {:.1} ms on average, the longest {:.1} ms",
+            if crate::xefg::latency() { "XeLL" } else { "Reflex" },
             sleeps,
             slept as f64 / 1e3 / sleeps as f64,
             longest as f64 / 1e3,

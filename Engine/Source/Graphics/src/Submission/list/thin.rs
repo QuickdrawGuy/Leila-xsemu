@@ -181,9 +181,12 @@ pub(super) struct Front {
     words: Vec<u64>,
     short: bool,
     saved: usize,
+    tells: bool,
+    told: u64,
     bare: bool,
     refs: Vec<usize>,
     last_ref: usize,
+    deferred_rr: bool,
     closed: bool,
     submitted: bool,
     unrecorded: Vec<Vec<u8>>,
@@ -216,6 +219,9 @@ impl Front {
         {
             recording.abandoned.store(true, Release);
         }
+        if std::mem::take(&mut self.deferred_rr) && self.words.first().is_some_and(|w| w & 0xffff == RR_EVALUATE) {
+            unsafe { drop(Box::from_raw(self.words[1] as *mut RrEvaluate)) };
+        }
         self.words.clear();
         self.saved = 0;
         self.last_ref = 0;
@@ -233,6 +239,8 @@ impl Front {
         self.closed = false;
         self.submitted = false;
         self.short = crate::ownmem::words_on();
+        self.tells = crate::nativedraws::on();
+        self.told = 0;
         if std::mem::take(&mut self.bare) {
             self.words = if self.short { last_word_buf() } else { take_word_buf() };
         }
@@ -311,7 +319,7 @@ impl Front {
 
     fn hand_over(&mut self) {
         let Some(recording) = &self.recording else { return };
-        if self.words.is_empty() {
+        if self.words.is_empty() || self.deferred_rr {
             return;
         }
         self.bare = self.short && self.closed;
@@ -361,6 +369,12 @@ impl Front {
         self.put(CLOSE, &[]);
         self.closed = true;
         self.hand_over();
+    }
+
+    fn release_rr(&mut self) {
+        if std::mem::take(&mut self.deferred_rr) {
+            self.hand_over();
+        }
     }
 }
 
@@ -1213,12 +1227,42 @@ pub(crate) fn for_external(this: This) -> This {
         return this;
     }
     let front = front(this);
+    if front.deferred_rr {
+        RR_EARLY.fetch_add(1, Relaxed);
+        front.release_rr();
+    }
     front.hand_over();
     let Some(recording) = front.recording.clone() else {
         return std::ptr::null();
     };
     recording.wait(false);
     recording.back()
+}
+
+type RrEvaluate = Box<dyn FnOnce(This) + Send>;
+
+static RR_EARLY: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn rr_early() -> u64 {
+    RR_EARLY.load(Relaxed)
+}
+
+pub(crate) fn defer_rr_evaluate(this: This, resources: &[This], run: impl FnOnce(This) + Send + 'static) -> bool {
+    if !is_front(this) {
+        return false;
+    }
+    let front = front(this);
+    if front.closed || front.deferred_rr || front.recording.is_none() {
+        return false;
+    }
+    front.hand_over();
+    for &resource in resources {
+        front.retain(resource);
+    }
+    let run: RrEvaluate = Box::new(run);
+    front.deferred_rr = true;
+    front.put(RR_EVALUATE, &[Box::into_raw(Box::new(run)) as u64]);
+    true
 }
 
 pub(crate) fn submitted_as(this: This) -> This {
@@ -1239,6 +1283,7 @@ pub(crate) fn submitted(lists: &[This], mut early: Option<&mut crate::queue::Ear
     let mut out = Vec::with_capacity(lists.len());
     let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
     let mut pending: Vec<Arc<Recording>> = Vec::new();
+    let mut evaluates: Vec<(usize, This)> = Vec::new();
     if sched_on && lists.len() > 1 {
         for &l in lists {
             if is_front(l)
@@ -1266,6 +1311,9 @@ pub(crate) fn submitted(lists: &[This], mut early: Option<&mut crate::queue::Ear
         }
         front.close();
         front.submitted = true;
+        if front.deferred_rr {
+            evaluates.push((slots.len(), l));
+        }
         if let Some(recording) = front.recording.clone() {
             if !recording.done() {
                 pending.push(recording.clone());
@@ -1273,6 +1321,12 @@ pub(crate) fn submitted(lists: &[This], mut early: Option<&mut crate::queue::Ear
             out.push(std::ptr::null());
             slots.push(Some(recording));
         }
+    }
+    for (slot, l) in evaluates {
+        for before in slots[..slot].iter().flatten() {
+            before.wait(true);
+        }
+        front(l).release_rr();
     }
     let mut sent = 0;
     if !pending.is_empty() {
@@ -1638,6 +1692,8 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
+const RR_EVALUATE: u64 = after(19);
+const TABLE_TOLD: u64 = after(22);
 
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
     if items.is_null() || count == 0 {
@@ -1825,6 +1881,14 @@ extern "system" fn graphics_constants(this: This, slot: u32, count: u32, values:
 fn bind_table(this: This, compute: bool, slot: u32, handle: u64) {
     let noted = crate::tablefill::noted(handle);
     let f = front(this);
+    if f.tells
+        && let Some(layout) = noted
+        && !f.closed
+        && let Some((way, same)) = crate::nativedraws::told(&mut f.told, compute, slot, handle, layout)
+    {
+        let half = u32::from(compute) | u32::from(way) << 1 | slot << 8;
+        return f.put_short(TABLE_TOLD, half, &[handle, layout, same], &[], 4);
+    }
     if f.short && slot < 1 << 16 {
         let half = u32::from(compute) | u32::from(noted.is_some()) << 1 | slot << 2;
         let args = [handle, noted.unwrap_or(0)];
@@ -1986,9 +2050,37 @@ fn is_draw(op: u64) -> bool {
     [Plain::DRAW, Plain::DRAW_INDEXED, Plain::DISPATCH_MESH, Plain::DISPATCH_MESH_X].iter().any(|&d| d as u64 == op)
 }
 
-fn passed_over(list: This) -> bool {
-    let state = unsafe { &(*list.cast::<List>()).state };
-    state.lock().unwrap_or_else(|e| e.into_inner()).may_pass_over()
+fn passed_over(list: This, op: u64) -> bool {
+    let indirect = op == Plain::EXECUTE_INDIRECT as u64;
+    if !indirect && !is_draw(op) {
+        return false;
+    }
+    let list = unsafe { &*list.cast::<List>() };
+    if indirect && list.host.get().and_then(|h| h.as_ref()).is_none_or(|h| h.queries().open()) {
+        return false;
+    }
+    list.state.lock().unwrap_or_else(|e| e.into_inner()).may_pass_over(indirect)
+}
+
+#[inline]
+fn look_ahead(stream: &[u64], at: usize, ahead: &mut crate::listahead::Ahead) -> usize {
+    let head = stream[at];
+    let short = head & PACKED != 0;
+    let (op, len) = if short {
+        (head & 0xffff & !PACKED, (head >> 16 & 0xffff) as usize)
+    } else {
+        (head & 0xffff, (head >> 16) as usize)
+    };
+    let next = at + 1 + len;
+    let w = &stream[at + 1..next.min(stream.len())];
+    match (op, short, w) {
+        (TABLE, true, [handle, more @ ..]) => ahead.table(*handle, more.first().copied()),
+        (TABLE_TOLD, true, [handle, layout, ..]) => ahead.table(*handle, Some(*layout)),
+        (TABLE, false, [flags, handle, layout, ..]) => ahead.table(*handle, (flags & 2 != 0).then_some(*layout)),
+        (_, _, [pipeline, ..]) if op == Plain::SET_PIPELINE as u64 => ahead.pipeline(*pipeline as This),
+        _ => {}
+    }
+    next
 }
 
 #[inline(never)]
@@ -2004,6 +2096,9 @@ fn short_call(list: This, head: u64, w: &[u64]) {
             state::graphics_constants(list, slot, count, values, offset);
         }
         return;
+    }
+    if op == TABLE_TOLD {
+        return told_table(list, (head >> 32) as u32, w);
     }
     let mut full = [0u64; crate::ownmem::MOST_ARGS];
     let w = in_full(op, head, w, &mut full);
@@ -2022,6 +2117,13 @@ fn made_table(list: This, w: &[u64]) {
 }
 
 #[inline]
+fn told_table(list: This, half: u32, w: &[u64]) {
+    let &[handle, layout, same] = w else { return };
+    let (compute, way, slot) = (half & 1 != 0, (half >> 1 & 0x7f) as usize, half >> 8);
+    with_state(list, |_, s| s.set_table_told(compute, slot, handle, layout, way, same));
+}
+
+#[inline]
 fn made_root_view(list: This, w: &[u64]) {
     let (compute, slot) = (w[0] & 1 != 0, (w[0] >> 32) as u32);
     let (address, size) = (w[1], w[2]);
@@ -2032,7 +2134,17 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = abandoned.load(Acquire);
     let unbound = crate::flip::on(crate::flip::LISTS_UNBOUND);
+    let mut ahead = crate::listahead::on().then(|| (crate::listahead::Ahead::new(), 0));
     while i < stream.len() {
+        if let Some((ahead, at)) = &mut ahead
+            && !skip
+            && !abandoned.load(Acquire)
+        {
+            ahead.step();
+            while *at < stream.len().min(i + crate::listahead::WORDS) {
+                *at = look_ahead(stream, *at, ahead);
+            }
+        }
         let head = stream[i];
         if head & PACKED != 0 {
             let len = (head >> 16 & 0xffff) as usize;
@@ -2045,7 +2157,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             if skip {
                 continue;
             }
-            if unbound && is_draw(head & 0xffff & !PACKED) && passed_over(list) {
+            if unbound && passed_over(list, head & 0xffff & !PACKED) {
                 crate::ownmem::passed();
                 continue;
             }
@@ -2068,10 +2180,17 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             }
             continue;
         }
+        if op == RR_EVALUATE {
+            let run = unsafe { Box::from_raw(w[0] as *mut RrEvaluate) };
+            if !skip {
+                run(list);
+            }
+            continue;
+        }
         if skip && op != CLOSE && op != RESET {
             continue;
         }
-        if unbound && is_draw(op) && passed_over(list) {
+        if unbound && passed_over(list, op) {
             crate::ownmem::passed();
             continue;
         }
@@ -2461,11 +2580,69 @@ mod upload_tests {
     }
 
     #[test]
+    fn a_told_table_is_written_with_its_way_and_its_same_slots() {
+        let layout = [0u32, 0, 2 | 2 << 24, 0, 0, 0, 0, 1 << 16];
+        let table = [[3u64; 4]; 2];
+        let (l, t) = (layout.as_ptr() as u64, table.as_ptr() as u64);
+        let written = |tells: bool| {
+            let mut list = closed_list();
+            let this: This = (&*list as *const List).cast();
+            list.thin.begin(0, std::ptr::null());
+            let recording = list.thin.recording.clone().unwrap();
+            super::held(&recording.inner).scheduled = true;
+            (list.thin.tells, list.thin.short) = (tells, false);
+            list.thin.words.clear();
+            for _ in 0..2 {
+                crate::tablefill::filled(t, l);
+                super::graphics_table(this, 3, t);
+            }
+            super::graphics_table(this, 3, t);
+            std::mem::take(&mut list.thin.words)
+        };
+        let told = |same: u64| [super::TABLE_TOLD | PACKED | 3 << 16 | 3 << 40, t, l, same];
+        let bare = [TABLE | 3 << 16, 3 << 32, t, 0];
+        assert_eq!(written(true), [told(0), told(3), bare].concat());
+        let noted = [TABLE | 3 << 16, 2 | 3 << 32, t, l];
+        assert_eq!(written(false), [noted, noted, bare].concat());
+    }
+
+    #[test]
     fn a_noted_table_and_a_sized_view_keep_both_their_words() {
         let mut full = [0; crate::ownmem::MOST_ARGS];
         let head = |op: u64, half: u64| op | PACKED | 2 << 16 | half << 32;
         assert_eq!(super::in_full(TABLE, head(TABLE, 1 | 2 | 9 << 2), &[5, 6], &mut full), [3 | 9 << 32, 5, 6]);
         assert_eq!(super::in_full(ROOT_VIEW, head(ROOT_VIEW, 9 << 1), &[5, 6], &mut full), [9 << 32, 5, 6]);
+    }
+
+    #[test]
+    fn the_same_is_seen_ahead_in_short_and_full_words() {
+        for short in [false, true] {
+            let mut words: Vec<u64> = Vec::new();
+            let mut call = |op: u64, args: &[u64], half: u64, few: &[u64]| {
+                if short {
+                    words.push(op | PACKED | (few.len() as u64) << 16 | half << 32);
+                    words.extend_from_slice(few);
+                } else {
+                    words.push(op | (args.len() as u64) << 16);
+                    words.extend_from_slice(args);
+                }
+            };
+            let pipeline = super::Plain::SET_PIPELINE as u64;
+            call(pipeline, &[0x7000], 0, &[0x7000]);
+            call(TABLE, &[2 | 1 << 32, 0x1000, 0x9000], 2 | 1 << 2, &[0x1000, 0x9000]);
+            call(TABLE, &[1 << 32, 0x2000, 0], 1 << 2, &[0x2000]);
+            call(pipeline, &[0x7000], 0, &[0x7000]);
+            call(pipeline, &[0], 0, &[0]);
+            call(GRAPHICS_CONSTANTS, &[1, 2, 0x5555], 1, &[pipeline]);
+            call(pipeline, &[0x8000], 0, &[0x8000]);
+            let (mut ahead, mut at, mut calls) = (crate::listahead::Ahead::new(), 0, 0);
+            while at < words.len() {
+                at = super::look_ahead(&words, at, &mut ahead);
+                calls += 1;
+            }
+            assert_eq!((at, calls), (words.len(), 7));
+            assert_eq!(ahead.waiting(), (vec![0x7000, 0x8000], vec![(0x1000, 0x9000)]));
+        }
     }
 
     #[test]
@@ -2576,6 +2753,45 @@ mod upload_tests {
 
         list.thin.leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
+    }
+}
+
+#[cfg(test)]
+mod deferred_rr_tests {
+    use super::*;
+
+    #[test]
+    fn an_evaluate_and_all_behind_it_wait_for_the_submission() {
+        let live = Arc::new(());
+        let evaluate = |front: &mut Front| {
+            let held = live.clone();
+            let run: RrEvaluate = Box::new(move |_| drop(held));
+            front.deferred_rr = true;
+            front.put(RR_EVALUATE, &[Box::into_raw(Box::new(run)) as u64]);
+        };
+        let recording = Arc::new(Recording::new(0));
+        held(&recording.inner).scheduled = true;
+        let mut front = Front::default();
+        front.recording = Some(recording.clone());
+        evaluate(&mut front);
+        for _ in 0..chunk() {
+            front.put(ROOT_VIEW, &[0, 0, 0]);
+        }
+        front.close();
+        assert_eq!(recording.handed.load(Relaxed), 0);
+        front.release_rr();
+        assert_eq!(recording.handed.load(Relaxed), 1);
+        let words = held(&recording.inner).chunks.pop_front().unwrap();
+        assert_eq!(words[0] & 0xffff, RR_EVALUATE);
+        assert_eq!(words.last().unwrap() & 0xffff, CLOSE);
+        assert_eq!(Arc::strong_count(&live), 2);
+        let abandoned = AtomicBool::new(true);
+        translate(std::ptr::null(), &words[..2], &abandoned);
+        assert_eq!(Arc::strong_count(&live), 1);
+        front.closed = false;
+        evaluate(&mut front);
+        front.leave();
+        assert_eq!(Arc::strong_count(&live), 1);
     }
 }
 

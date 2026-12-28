@@ -50,7 +50,7 @@ export function Library({
   return (
     <div className="page library-page">
 
-      <div className="library-shelf">
+      <div className="library-shelf" data-row="build" tabIndex={-1}>
         {hasBuild ? (
           <GlowCard className="shelf-item" beam>
             <div className="shelf-item-inner">
@@ -128,7 +128,7 @@ export function Library({
       </div>
 
       <div className="library-grid">
-        <section className="library-tile">
+        <section className="library-tile" data-row="Install directory" tabIndex={-1}>
           <HardDrive size={19} />
           <h3>Install directory</h3>
           <p>Where Leila keeps its files, saves and logs. You can move them or use a folder you already have.</p>
@@ -143,7 +143,7 @@ export function Library({
           </div>
         </section>
 
-        <section className="library-tile">
+        <section className="library-tile" data-row="Prerequisites" tabIndex={-1}>
           <ListChecks size={19} />
           <h3>Prerequisites</h3>
           <p>Checks runtime, memory and storage.</p>
@@ -154,7 +154,7 @@ export function Library({
           </div>
         </section>
 
-        <section className="library-tile">
+        <section className="library-tile" data-row="Community" tabIndex={-1}>
           <Users size={19} />
           <h3>Community</h3>
           <p>News, help and bug reports.</p>

@@ -40,6 +40,10 @@ pub(crate) fn set_windows_identity(identity: Option<WindowsIdentity>) {
     let _ = WINDOWS_IDENTITY.set(identity);
 }
 
+pub(crate) fn windows_identity() -> Option<WindowsIdentity> {
+    WINDOWS_IDENTITY.get().copied().flatten()
+}
+
 enum Scope<'a> {
     NativeWindows(Option<WindowsIdentity>),
     Wine { pix: bool, vkd3d: Option<&'a str> },
@@ -433,6 +437,10 @@ pub(crate) fn folder_there() -> bool {
 
 pub(crate) fn on_disk(name: &str) -> bool {
     store().is_some_and(|store| store.on_disk(name))
+}
+
+pub(crate) fn writes_failed() -> bool {
+    COUNTS.write_failed.load(Relaxed) > 0
 }
 
 pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
@@ -1155,6 +1163,7 @@ fn say(at: &str) {
         .join("; ");
     let loaded: u64 = COUNTS.with_blob.iter().map(Timed::n).sum();
     let made: u64 = COUNTS.without.iter().map(Timed::n).sum();
+    let (released_asked_for, blocked_ms) = super::make::released_asked();
     tracing::info!(
         at,
         loaded_with_blob = loaded,
@@ -1175,10 +1184,13 @@ fn say(at: &str) {
         create_with_blob = %by_kind(&COUNTS.with_blob),
         create_without = %by_kind(&COUNTS.without),
         blob_mb = %blob_mb,
+        released_asked_for,
+        title_waited_ms = format_args!("{blocked_ms:.1}"),
         "pipeline blobs since the start: pipelines created with their blob and made without one (no entry \
          on disk, a damaged entry, or a blob the host refused, by result code), entries written by the writer \
          thread and their MB, its queue now and at most, and the times: writes, GetCachedBlob, reads, creation \
-         with a blob and without by kind, and the MB of the blobs created with by kind"
+         with a blob and without by kind, and the MB of the blobs created with by kind; released pipelines a draw asked for, and the waits of title \
+         threads for any"
     );
 }
 

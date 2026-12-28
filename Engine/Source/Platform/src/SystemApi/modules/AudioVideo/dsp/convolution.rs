@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use super::fft::{
     CFFT_HALF, FFT_SIZE, HALF_BINS, IFFT_SCALE, Spectrum, bit_reverse_swap, c2r_pack_at_level,
@@ -6,6 +6,7 @@ use super::fft::{
 };
 use super::fft_simd::{self, Level};
 use super::{BLOCK_SIZE, CONVOLUTION, StreamDesc};
+use crate::modules::soundlean::{self, DSP_BLOCKS, DSP_LEFT_OUT, DSP_PARTITIONS, DSP_SHARED, count};
 
 const IR_SENTINEL: u32 = 0xFFFF_ACE1;
 
@@ -136,9 +137,80 @@ define_complex_mac!(
     _mm512_sub_ps
 );
 
+struct Response {
+    partitions: Vec<Spectrum>,
+    finite: bool,
+}
+
+static RESPONSES: Mutex<Vec<Weak<Response>>> = Mutex::new(Vec::new());
+
+impl Response {
+    fn new(floats: &[f32]) -> Self {
+        let partitions = floats
+            .chunks_exact(FFT_SIZE)
+            .map(|part| {
+                let mut spec = Spectrum::ZERO;
+                for b in 0..HALF_BINS {
+                    spec.re[b] = part[2 * b];
+                    spec.im[b] = part[2 * b + 1];
+                }
+                spec
+            })
+            .collect();
+        Self { partitions, finite: floats.iter().all(|f| f.is_finite()) }
+    }
+
+    fn is(&self, floats: &[f32]) -> bool {
+        self.partitions.len() * FFT_SIZE == floats.len()
+            && self.partitions.iter().zip(floats.chunks_exact(FFT_SIZE)).all(|(spec, part)| {
+                (0..HALF_BINS).all(|b| {
+                    spec.re[b].to_bits() == part[2 * b].to_bits() && spec.im[b].to_bits() == part[2 * b + 1].to_bits()
+                })
+            })
+    }
+
+    fn shared(floats: &[f32]) -> Arc<Self> {
+        let mut all = RESPONSES.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|r| r.strong_count() != 0);
+        if let Some(same) = all.iter().filter_map(Weak::upgrade).find(|r| r.is(floats)) {
+            count(&DSP_SHARED, 1);
+            return same;
+        }
+        let new = Arc::new(Self::new(floats));
+        all.push(Arc::downgrade(&new));
+        new
+    }
+}
+
+const ZERO_BINS: usize = 64;
+
+fn zero_bins(spec: &Spectrum) -> Option<([u16; ZERO_BINS], usize)> {
+    let (mut bins, mut n) = ([0u16; ZERO_BINS], 0);
+    for at in (0..HALF_BINS).step_by(16) {
+        let (re, im) = (&spec.re[at..at + 16], &spec.im[at..at + 16]);
+        if !re.iter().zip(im).fold(false, |any, (&r, &i)| any | (r == 0.0) | (i == 0.0)) {
+            continue;
+        }
+        for b in 0..16 {
+            if re[b] == 0.0 || im[b] == 0.0 {
+                if n == ZERO_BINS {
+                    return None;
+                }
+                bins[n] = (at + b) as u16;
+                n += 1;
+            }
+        }
+    }
+    Some((bins, n))
+}
+
 pub(super) struct ConvolutionState {
-    ir_partitions: Vec<Spectrum>,
+    own: Arc<Response>,
+    lean: Arc<Response>,
     num_partitions: usize,
+    quiet: Vec<bool>,
+    still: usize,
+    still_out: Option<Box<Spectrum>>,
     ring: Vec<Spectrum>,
     ring_head: usize,
     fft_buf: Box<Spectrum>,
@@ -169,19 +241,23 @@ impl ConvolutionState {
         if num_partitions == 0 {
             return None;
         }
-        let mut ir_partitions = Vec::with_capacity(num_partitions);
-        for p in 0..num_partitions {
-            let part = &ir_slice[p * FFT_SIZE..(p + 1) * FFT_SIZE];
-            let mut spec = Spectrum::ZERO;
-            for b in 0..HALF_BINS {
-                spec.re[b] = part[2 * b];
-                spec.im[b] = part[2 * b + 1];
-            }
-            ir_partitions.push(spec);
-        }
+        let floats = &ir_slice[..num_partitions * FFT_SIZE];
+        let (own, lean) = if soundlean::always() {
+            let one = Response::shared(floats);
+            (one.clone(), one)
+        } else if soundlean::possible() {
+            (Arc::new(Response::new(floats)), Response::shared(floats))
+        } else {
+            let one = Arc::new(Response::new(floats));
+            (one.clone(), one)
+        };
         Some(Self {
-            ir_partitions,
+            own,
+            lean,
             num_partitions,
+            quiet: vec![true; num_partitions],
+            still: 0,
+            still_out: None,
             ring: vec![Spectrum::ZERO; num_partitions],
             ring_head: 0,
             fft_buf: Box::new(Spectrum::ZERO),
@@ -197,6 +273,7 @@ impl ConvolutionState {
             fft_simd::Level::detect(),
             nan_silence(),
             skip_silence(),
+            soundlean::on(),
         );
     }
 
@@ -208,7 +285,7 @@ impl ConvolutionState {
         gains: [f32; 2],
         level: Level,
     ) {
-        self.process_impl(input, output, gains, level, false, false);
+        self.process_impl(input, output, gains, level, false, false, false);
     }
 
     #[cfg(test)]
@@ -220,12 +297,12 @@ impl ConvolutionState {
         level: Level,
         sanitize: bool,
     ) {
-        self.process_impl(input, output, gains, level, sanitize, false);
+        self.process_impl(input, output, gains, level, sanitize, false, false);
     }
 
     #[cfg(test)]
     fn process_with(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2], skip_quiet: bool) {
-        self.process_impl(input, output, gains, Level::Scalar, false, skip_quiet);
+        self.process_impl(input, output, gains, Level::Scalar, false, skip_quiet, false);
     }
 
     fn process_impl(
@@ -236,6 +313,7 @@ impl ConvolutionState {
         level: Level,
         sanitize: bool,
         skip_quiet: bool,
+        lean: bool,
     ) {
         debug_assert!(level.available());
         let input: &[f32; BLOCK_SIZE] = input[..BLOCK_SIZE].try_into().unwrap();
@@ -261,6 +339,8 @@ impl ConvolutionState {
                 self.silent_blocks += 1;
                 if self.silent_blocks > self.num_partitions {
                     self.ring[self.ring_head] = Spectrum::ZERO;
+                    self.quiet[self.ring_head] = true;
+                    self.still = 0;
                     self.ring_head = ring_next(self.ring_head, self.num_partitions);
                     output.fill(0.0);
                     SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -273,49 +353,37 @@ impl ConvolutionState {
             self.silent_blocks = 0;
         }
 
+        let n = self.num_partitions;
+        let head = self.ring_head;
+        let quiet = input.iter().all(|s| s.to_bits() << 1 == 0);
+        if quiet && input.iter().all(|s| s.to_bits() == 0) {
+            self.still = (self.still + 1).min(n + 1);
+        } else {
+            self.still = 0;
+            self.still_out = None;
+        }
+        if lean {
+            count(&DSP_BLOCKS, 1);
+            count(&DSP_PARTITIONS, n);
+        }
+        if lean && self.still > n
+            && let Some(out) = &self.still_out
+        {
+            self.ring_head = ring_next(head, n);
+            count(&DSP_LEFT_OUT, n);
+            give(out, output, gains);
+            return;
+        }
+
         let plan = fft_plan();
         pack_zero_padded_input(input, &mut self.fft_buf, plan);
         fft1024_at_level::<false, true>(&mut self.fft_buf, plan, level);
-        r2c_unpack_at_level(&self.fft_buf, &mut self.ring[self.ring_head], plan, level);
+        r2c_unpack_at_level(&self.fft_buf, &mut self.ring[head], plan, level);
+        self.quiet[head] = quiet;
 
-        let n = self.num_partitions;
-        let head = self.ring_head;
-        match level {
-            #[cfg(target_arch = "x86_64")]
-            Level::Avx512 => unsafe {
-                cmul_init_avx512(&mut self.fft_buf, &self.ring[head], &self.ir_partitions[0]);
-                for k in 1..n {
-                    let x_part = &self.ring[ring_slot(head, n, k)];
-                    let ir_part = &self.ir_partitions[k];
-                    cmac_accumulate_avx512(&mut self.fft_buf, x_part, ir_part);
-                }
-            },
-            #[cfg(target_arch = "x86_64")]
-            Level::Avx2 => unsafe {
-                cmul_init_avx2(&mut self.fft_buf, &self.ring[head], &self.ir_partitions[0]);
-                for k in 1..n {
-                    let x_part = &self.ring[ring_slot(head, n, k)];
-                    let ir_part = &self.ir_partitions[k];
-                    cmac_accumulate_avx2(&mut self.fft_buf, x_part, ir_part);
-                }
-            },
-            #[cfg(target_arch = "x86_64")]
-            Level::Sse2 => unsafe {
-                cmul_init_sse2(&mut self.fft_buf, &self.ring[head], &self.ir_partitions[0]);
-                for k in 1..n {
-                    let x_part = &self.ring[ring_slot(head, n, k)];
-                    let ir_part = &self.ir_partitions[k];
-                    cmac_accumulate_sse2(&mut self.fft_buf, x_part, ir_part);
-                }
-            },
-            _ => {
-                cmul_init_scalar(&mut self.fft_buf, &self.ring[head], &self.ir_partitions[0]);
-                for k in 1..n {
-                    let x_part = &self.ring[ring_slot(head, n, k)];
-                    let ir_part = &self.ir_partitions[k];
-                    cmac_accumulate_scalar(&mut self.fft_buf, x_part, ir_part);
-                }
-            }
+        if !(lean && self.sum_heard(level)) {
+            let response = if lean { &self.lean } else { &self.own };
+            sum(&mut self.fft_buf, &self.ring, &response.partitions, head, level);
         }
         self.ring_head = ring_next(head, n);
 
@@ -323,15 +391,110 @@ impl ConvolutionState {
         bit_reverse_swap(&mut self.fft_buf, plan);
         fft1024_at_level::<true, false>(&mut self.fft_buf, plan, level);
 
-        let gain_start = gains[0];
-        let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
-        for j in 0..CFFT_HALF {
-            let i0 = 2 * j;
-            let i1 = i0 + 1;
-            let g0 = gain_start + gain_step * (i0 as f32);
-            let g1 = gain_start + gain_step * (i1 as f32);
-            output[i0] = self.fft_buf.re[CFFT_HALF + j] * IFFT_SCALE * g0;
-            output[i1] = self.fft_buf.im[CFFT_HALF + j] * IFFT_SCALE * g1;
+        if self.still >= n && self.still_out.is_none() {
+            self.still_out = Some(self.fft_buf.clone());
+        }
+        give(&self.fft_buf, output, gains);
+    }
+
+    fn sum_heard(&mut self, level: Level) -> bool {
+        let (n, head) = (self.num_partitions, self.ring_head);
+        let left_out = self.quiet.iter().filter(|&&q| q).count();
+        if left_out == 0 || left_out == n || !self.lean.finite {
+            return false;
+        }
+        let (ring, ir) = (&self.ring, &self.lean.partitions);
+        let mut first = true;
+        for k in 0..n {
+            let slot = ring_slot(head, n, k);
+            if !self.quiet[slot] {
+                term(&mut self.fft_buf, &ring[slot], &ir[k], first, level);
+                first = false;
+            }
+        }
+        let Some((bins, zeros)) = zero_bins(&self.fft_buf) else { return false };
+        for &b in &bins[..zeros] {
+            let b = usize::from(b);
+            for k in 0..n {
+                let (x, h) = (&ring[ring_slot(head, n, k)], &ir[k]);
+                let re = x.re[b] * h.re[b] - x.im[b] * h.im[b];
+                let im = x.re[b] * h.im[b] + x.im[b] * h.re[b];
+                if k == 0 {
+                    (self.fft_buf.re[b], self.fft_buf.im[b]) = (re, im);
+                } else {
+                    self.fft_buf.re[b] += re;
+                    self.fft_buf.im[b] += im;
+                }
+            }
+        }
+        count(&DSP_LEFT_OUT, left_out);
+        true
+    }
+}
+
+#[inline(always)]
+fn term(dst: &mut Spectrum, x: &Spectrum, h: &Spectrum, first: bool, level: Level) {
+    match level {
+        #[cfg(target_arch = "x86_64")]
+        Level::Avx512 => unsafe { if first { cmul_init_avx512(dst, x, h) } else { cmac_accumulate_avx512(dst, x, h) } },
+        #[cfg(target_arch = "x86_64")]
+        Level::Avx2 => unsafe { if first { cmul_init_avx2(dst, x, h) } else { cmac_accumulate_avx2(dst, x, h) } },
+        #[cfg(target_arch = "x86_64")]
+        Level::Sse2 => unsafe { if first { cmul_init_sse2(dst, x, h) } else { cmac_accumulate_sse2(dst, x, h) } },
+        _ => if first { cmul_init_scalar(dst, x, h) } else { cmac_accumulate_scalar(dst, x, h) },
+    }
+}
+
+fn give(block: &Spectrum, output: &mut [f32; BLOCK_SIZE], gains: [f32; 2]) {
+    let gain_start = gains[0];
+    let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
+    for j in 0..CFFT_HALF {
+        let i0 = 2 * j;
+        let i1 = i0 + 1;
+        let g0 = gain_start + gain_step * (i0 as f32);
+        let g1 = gain_start + gain_step * (i1 as f32);
+        output[i0] = block.re[CFFT_HALF + j] * IFFT_SCALE * g0;
+        output[i1] = block.im[CFFT_HALF + j] * IFFT_SCALE * g1;
+    }
+}
+
+fn sum(dst: &mut Spectrum, ring: &[Spectrum], ir: &[Spectrum], head: usize, level: Level) {
+    let n = ir.len();
+    match level {
+        #[cfg(target_arch = "x86_64")]
+        Level::Avx512 => unsafe {
+            cmul_init_avx512(dst, &ring[head], &ir[0]);
+            for k in 1..n {
+                let x_part = &ring[ring_slot(head, n, k)];
+                let ir_part = &ir[k];
+                cmac_accumulate_avx512(dst, x_part, ir_part);
+            }
+        },
+        #[cfg(target_arch = "x86_64")]
+        Level::Avx2 => unsafe {
+            cmul_init_avx2(dst, &ring[head], &ir[0]);
+            for k in 1..n {
+                let x_part = &ring[ring_slot(head, n, k)];
+                let ir_part = &ir[k];
+                cmac_accumulate_avx2(dst, x_part, ir_part);
+            }
+        },
+        #[cfg(target_arch = "x86_64")]
+        Level::Sse2 => unsafe {
+            cmul_init_sse2(dst, &ring[head], &ir[0]);
+            for k in 1..n {
+                let x_part = &ring[ring_slot(head, n, k)];
+                let ir_part = &ir[k];
+                cmac_accumulate_sse2(dst, x_part, ir_part);
+            }
+        },
+        _ => {
+            cmul_init_scalar(dst, &ring[head], &ir[0]);
+            for k in 1..n {
+                let x_part = &ring[ring_slot(head, n, k)];
+                let ir_part = &ir[k];
+                cmac_accumulate_scalar(dst, x_part, ir_part);
+            }
         }
     }
 }
@@ -521,6 +684,151 @@ mod tests {
         let skipped = SKIPPED.load(std::sync::atomic::Ordering::Relaxed) - before;
         assert_eq!(skipped, 7, "only blocks after the quiet ring may be skipped");
         assert!(got.iter().all(|&s| s == 0.0));
+    }
+
+    fn assert_lean_is_the_same(ir: &[f32], blocks: &[Vec<f32>], level: Level, what: &str) {
+        let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, ir);
+        let mut full = ConvolutionState::from_desc(&desc).unwrap();
+        let mut lean = ConvolutionState::from_desc(&desc).unwrap();
+        let mut turned = ConvolutionState::from_desc(&desc).unwrap();
+        let mut rng = 0x5151_u64;
+        for (at, input) in blocks.iter().enumerate() {
+            let gains = [next_rand_f32(&mut rng), next_rand_f32(&mut rng)];
+            let [mut a, mut b, mut c] = [const { [1.0f32; BLOCK_SIZE] }; 3];
+            full.process_impl(input, &mut a, gains, level, false, false, false);
+            lean.process_impl(input, &mut b, gains, level, false, false, true);
+            turned.process_impl(input, &mut c, gains, level, false, false, at % 5 < 2);
+            for i in 0..BLOCK_SIZE {
+                assert_eq!(a[i].to_bits(), b[i].to_bits(), "{what}: block {at} sample {i} {level:?}");
+                assert_eq!(a[i].to_bits(), c[i].to_bits(), "{what}, turned: block {at} sample {i} {level:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn passing_over_blocks_of_zeros_gives_the_same_bits() {
+        let left_out = DSP_LEFT_OUT.load(std::sync::atomic::Ordering::Relaxed);
+        for n in [1usize, 2, 3, 7, 20] {
+            let random = make_random_ir(n, 77 + n as u64);
+            let mut holes = random.clone();
+            for (i, h) in holes.iter_mut().enumerate() {
+                match i % 7 {
+                    0 => *h = 0.0,
+                    1 => *h = -0.0,
+                    2 => *h *= 1e-38,
+                    _ => {}
+                }
+            }
+            holes[FFT_SIZE * (n - 1)..].fill(-0.0);
+            let mut broken = random.clone();
+            broken[5] = f32::INFINITY;
+            broken[FFT_SIZE * n - 9] = f32::NAN;
+            let mut rng = 0xC0FFEE_u64 + n as u64;
+            let mut blocks = vec![vec![0.0f32; BLOCK_SIZE]; 2];
+            for i in 0..6 * n + 12 {
+                blocks.push(match i % 6 {
+                    0 | 3 => (0..BLOCK_SIZE).map(|_| next_rand_f32(&mut rng)).collect(),
+                    1 => vec![-0.0; BLOCK_SIZE],
+                    2 => (0..BLOCK_SIZE).map(|j| if j == 700 { 1e-40 } else { 0.0 }).collect(),
+                    _ => vec![0.0; BLOCK_SIZE],
+                });
+            }
+            blocks.extend(vec![vec![0.0; BLOCK_SIZE]; 2 * n + 4]);
+            blocks.push((0..BLOCK_SIZE).map(|_| next_rand_f32(&mut rng)).collect());
+            blocks.extend(vec![vec![0.0; BLOCK_SIZE]; n + 3]);
+            blocks.push((0..BLOCK_SIZE).map(|j| if j == 3 { f32::NAN } else { 0.0 }).collect());
+            blocks.extend(vec![vec![0.0; BLOCK_SIZE]; n + 3]);
+            for level in simd_levels() {
+                for (ir, what) in [(&random, "random"), (&holes, "zeros"), (&broken, "not finite")] {
+                    assert_lean_is_the_same(ir, &blocks, level, what);
+                    std::thread::scope(|s| {
+                        s.spawn(|| {
+                            #[cfg(target_arch = "x86_64")]
+                            #[allow(deprecated)]
+                            unsafe {
+                                use std::arch::x86_64::{_mm_getcsr, _mm_setcsr};
+                                _mm_setcsr(_mm_getcsr() | 0x8040);
+                            }
+                            assert_lean_is_the_same(ir, &blocks, level, what);
+                        });
+                    });
+                }
+            }
+        }
+        assert!(DSP_LEFT_OUT.load(std::sync::atomic::Ordering::Relaxed) > left_out + 1000);
+    }
+
+    #[test]
+    fn streams_of_one_response_share_it_and_no_other() {
+        let ir = make_random_ir(5, 0xFEED_0001);
+        let mut other = ir.clone();
+        *other.last_mut().unwrap() += 1.0;
+        let first = Response::shared(&ir);
+        assert!(Arc::ptr_eq(&first, &Response::shared(&ir.clone())));
+        let changed = Response::shared(&other);
+        assert!(!Arc::ptr_eq(&first, &changed));
+        assert!(!Arc::ptr_eq(&first, &Response::shared(&ir[..4 * FFT_SIZE])));
+        let (plus, minus) = (Response::shared(&[0.0; FFT_SIZE]), Response::shared(&[-0.0; FFT_SIZE]));
+        assert!(!Arc::ptr_eq(&plus, &minus));
+        let gone = Arc::downgrade(&changed);
+        drop(changed);
+        assert!(gone.upgrade().is_none());
+        assert!(Arc::ptr_eq(&first, &Response::shared(&ir)));
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn sound_bench() {
+        use std::hint::black_box;
+        const N: usize = 77;
+        const STREAMS: usize = 8;
+        let level = Level::detect();
+        let irs = [make_random_ir(N, 1), make_random_ir(N, 2)];
+        let mut rng = 9u64;
+        let input: Vec<f32> = (0..BLOCK_SIZE).map(|_| next_rand_f32(&mut rng)).collect();
+        let mut other = vec![1u8; 64 << 20];
+        for quiet in [false, true] {
+            for shared in [false, true] {
+                let mut streams: Vec<_> = (0..STREAMS)
+                    .map(|s| {
+                        let ir = &irs[s / 4];
+                        let mut state =
+                            ConvolutionState::from_desc(&test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, ir)).unwrap();
+                        if shared {
+                            state.lean = Response::shared(ir);
+                            state.own = state.lean.clone();
+                        }
+                        state
+                    })
+                    .collect();
+                let mut kept: Vec<_> = streams.iter().map(|s| Arc::as_ptr(&s.lean)).collect();
+                kept.sort_unstable();
+                kept.dedup();
+                let bytes = (STREAMS + kept.len()) * N * size_of::<Spectrum>();
+                let zeros = vec![0.0f32; BLOCK_SIZE];
+                let mut out = vec![0.0f32; BLOCK_SIZE];
+                let mut times = Vec::new();
+                for round in 0..200 {
+                    other.iter_mut().step_by(64).for_each(|b| *b = b.wrapping_add(1));
+                    black_box(&other);
+                    let since = std::time::Instant::now();
+                    for (s, stream) in streams.iter_mut().enumerate() {
+                        let x = if quiet && s % 2 == 1 { &zeros } else { &input };
+                        stream.process_impl(x, &mut out, [1.0, 1.0], level, false, false, shared);
+                        black_box(&out);
+                    }
+                    if round >= 100 {
+                        times.push(since.elapsed().as_secs_f64() * 1e6);
+                    }
+                }
+                times.sort_by(f64::total_cmp);
+                println!(
+                    "{STREAMS} streams of {N}, half without sound {quiet}, lean {shared}: {:.1} MB held, {:.0} us a tick",
+                    bytes as f64 / 1e6,
+                    times[times.len() / 2]
+                );
+            }
+        }
     }
 
     #[test]

@@ -510,6 +510,16 @@ static LOGGED: AtomicU32 = AtomicU32::new(0);
 static REPLACING: AtomicBool = AtomicBool::new(false);
 
 #[cfg(windows)]
+pub fn zero_loops_fault(on: bool) -> Option<u64> {
+    zero_thunk::fault_again(on).then(|| BY_KIND[0].load(Relaxed))
+}
+
+#[cfg(not(windows))]
+pub fn zero_loops_fault(_on: bool) -> Option<u64> {
+    None
+}
+
+#[cfg(windows)]
 pub(crate) fn configure() {
     insertq_thunk::configure();
     zero_thunk::configure();

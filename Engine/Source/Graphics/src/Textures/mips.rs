@@ -170,9 +170,13 @@ struct Mips {
     free: VecDeque<u32>,
     buffers: BTreeMap<usize, Buffer>,
     store: Store,
+    compact: compact::Compact,
 }
 
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
+
+#[path = "compact.rs"]
+pub(crate) mod compact;
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1428,7 +1432,7 @@ impl Store {
             asked
         };
         let floor = trim_floor(asked, f.reserve(), self.limit);
-        let (goal, _in_reach) = trim_goal(free, self.kept_bytes, asked, floor, crate::cardmem::trim_v2());
+        let (goal, _in_reach) = trim_goal(free, self.kept_bytes, asked, floor, crate::cardmem::trim_v2() && !crate::cardroom::short());
         let _ = make_free(free, goal, || self.drop_oldest(frame));
     }
 
@@ -1978,9 +1982,12 @@ struct Loading {
     field: bool,
     told: bool,
     objects: u32,
+    had_object: bool,
     row_prefix: Option<Arc<[u8]>>,
+    small: Option<Arc<Small>>,
     unsent: Option<Unsent>,
     sent: bool,
+    moved_from: Option<Arc<Hosted>>,
     landing: Option<Arc<Land>>,
 }
 
@@ -2065,9 +2072,12 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             field: false,
             told: false,
             objects: 0,
+            had_object: false,
             row_prefix,
+            small: shape.as_deref().zip(hosted.as_deref()).and_then(|(shape, hosted)| keep_small(shape, hosted, bytes)),
             unsent: None,
             sent: false,
+            moved_from: None,
             landing: land.clone(),
         })),
     };
@@ -2460,9 +2470,12 @@ mod loaded_detile_tests {
                 field: false,
                 told: false,
                 objects: 0,
+                had_object: false,
                 row_prefix: None,
+                small: None,
                 unsent: None,
                 sent: false,
+                moved_from: None,
                 landing,
             })),
         };
@@ -2609,6 +2622,7 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
         };
         if let Some(l) = r.loaded.as_mut() {
             l.objects += 1;
+            l.had_object = true;
         }
         Ok(hosted)
     });
@@ -2623,6 +2637,7 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
                     && let Some(l) = r.loaded.as_mut()
                 {
                     l.row_prefix = None;
+                    l.small = None;
                 }
             });
             add(OBJECTS_MADE, 1);
@@ -2707,15 +2722,100 @@ pub(crate) fn sent(handle: u64) {
         {
             l.unsent = None;
             l.sent = true;
+            l.moved_from = None;
         }
     });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SmallKeep {
+    Off,
+    On,
+    Check,
+}
+
+fn small_keep_of(check: bool, on: impl FnOnce() -> bool) -> SmallKeep {
+    if check {
+        SmallKeep::Check
+    } else if on() {
+        SmallKeep::On
+    } else {
+        SmallKeep::Off
+    }
+}
+
+fn small_keep() -> SmallKeep {
+    static KEEP: OnceLock<SmallKeep> = OnceLock::new();
+    *KEEP.get_or_init(|| {
+        const NAME: &str = "LEILA_SMALL_TEXTURE_KEEP";
+        let check = std::env::var(NAME).is_ok_and(|v| v.trim().eq_ignore_ascii_case("check"));
+        let keep = small_keep_of(check, || leila_core::switch::on(NAME));
+        if keep != SmallKeep::Off {
+            tracing::info!(?keep, "mips: small loaded textures are read from the bytes they were placed with ({NAME})");
+        }
+        keep
+    })
+}
+
+const SMALL_BYTES: usize = 4096;
+const SMALL_MOST: usize = 1024;
+static SMALLS: AtomicUsize = AtomicUsize::new(0);
+
+struct Small(Box<[u8]>);
+
+impl Small {
+    fn new(bytes: &[u8]) -> Option<Arc<Self>> {
+        if bytes.len() != SMALL_BYTES {
+            return None;
+        }
+        SMALLS.fetch_update(Relaxed, Relaxed, |n| (n < SMALL_MOST).then_some(n + 1)).ok()?;
+        Some(Arc::new(Small(bytes.into())))
+    }
+}
+
+impl Drop for Small {
+    fn drop(&mut self) {
+        SMALLS.fetch_sub(1, Relaxed);
+    }
+}
+
+fn keep_small(shape: &Shape, hosted: &Hosted, bytes: &[u8]) -> Option<Arc<Small>> {
+    use leila_formats::texture::Dimension;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+    if bytes.len() != SMALL_BYTES || small_keep() == SmallKeep::Off {
+        return None;
+    }
+    let (layout, host) = (shape.layout(), hosted.desc());
+    let kept = host.Format == DXGI_FORMAT_R8G8B8A8_UNORM
+        && host.Width == 32
+        && layout.size == SMALL_BYTES as u64
+        && layout.slices == 1
+        && layout.desc.samples == 1
+        && layout.desc.dimension != Dimension::Tex3d
+        && shape.levels().0 == 0;
+    if kept { Small::new(bytes) } else { None }
+}
+
+fn small_image(layout: &leila_formats::texture::Layout, tiled: &[u8], rows: u32, row_bytes: u32) -> Option<Vec<u8>> {
+    let m = layout.mips.first()?;
+    if m.depth != 1 || m.height != rows || m.width.checked_mul(layout.desc.element_bytes)? != row_bytes {
+        return None;
+    }
+    let row = row_bytes as usize;
+    let size = row.checked_mul(rows as usize)?;
+    if size > SMALL_BYTES {
+        return None;
+    }
+    let mut image = vec![0u8; size];
+    layout.detile(tiled, 0, 0, &mut image, row, size).ok()?;
+    Some(image)
 }
 
 pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     let _zone = leila_tracy::zone!("mips: a loaded level's image");
     enum Got {
         Upload(ID3D12Resource, *const u8, Plan),
-        Card(Arc<Hosted>, Plan),
+        Card(Arc<Hosted>, Plan, Option<Vec<u8>>),
     }
     let got = loop {
         let looked = with_mips(|m| -> Result<Option<Got>, Arc<Land>> {
@@ -2758,7 +2858,15 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
                     }
                     Ok(Some(Got::Upload(u.buffer.clone(), u.base, plan)))
                 }
-                None if l.sent => Ok(Some(Got::Card(hosted, plan))),
+                None if l.sent => {
+                    let small = match (&l.small, plan.parts.as_slice()) {
+                        (Some(small), [(0, _)]) if level == 0 && plan.depth == 1 => {
+                            small_image(shape.layout(), &small.0, plan.rows, plan.row_bytes)
+                        }
+                        _ => None,
+                    };
+                    Ok(Some(Got::Card(l.moved_from.clone().unwrap_or(hosted), plan, small)))
+                }
                 None => {
                     premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it had no upload memory"));
                     Ok(None)
@@ -2775,27 +2883,101 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         }
     };
     let Some(got) = got else { return None };
-    let (hosted, plan) = match got {
+    let (hosted, plan, small) = match got {
         Got::Upload(buffer, base, plan) => {
             let bytes = unsafe { tight_upload(base, &plan.parts, plan.rows, plan.row_bytes) };
             drop(buffer);
             add(IMAGES_UPLOAD, 1);
             return Some(plan.image(bytes));
         }
-        Got::Card(hosted, plan) => (hosted, plan),
+        Got::Card(hosted, plan, small) => (hosted, plan, small),
+    };
+    let small = match small {
+        Some(bytes) if small_keep() == SmallKeep::On => return Some(plan.image(bytes)),
+        small => small,
     };
     let began = std::time::Instant::now();
     let read = crate::host::host()
         .zip(hosted.made())
         .and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total));
-    add(WAIT_US, began.elapsed().as_micros() as u64);
+    let waited = began.elapsed();
+    add(WAIT_US, waited.as_micros() as u64);
     let Some(bytes) = read else {
         premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} could not be read back from the card"));
         return None;
     };
     add(IMAGES_CARD, 1);
     let bytes = unsafe { tight(bytes.as_ptr(), &plan.parts, plan.rows, plan.row_bytes) };
+    if let Some(small) = small {
+        small_checked(small == bytes, waited);
+    }
     Some(plan.image(bytes))
+}
+
+fn small_checked(same: bool, waited: std::time::Duration) {
+    static READ: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    let us = waited.as_micros() as u64;
+    let reads = READ[0].fetch_add(1, Relaxed) + 1;
+    let all_us = READ[1].fetch_add(us, Relaxed) + us;
+    let different = READ[2].fetch_add(u64::from(!same), Relaxed) + u64::from(!same);
+    if reads.is_power_of_two() || (!same && different <= 16) {
+        tracing::info!(
+            reads,
+            different,
+            this_ms = us as f64 / 1e3,
+            all_ms = all_us as f64 / 1e3,
+            "mips: small textures read back from the card, against the bytes kept (LEILA_SMALL_TEXTURE_KEEP=check)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod small_texture_tests {
+    use super::{Small, SmallKeep, small_image, small_keep_of};
+    use leila_formats::texture::{Desc, Dimension, Layout, Swizzle};
+
+    #[test]
+    fn the_switch_is_off_on_or_a_check() {
+        assert_eq!(small_keep_of(false, || false), SmallKeep::Off);
+        assert_eq!(small_keep_of(false, || true), SmallKeep::On);
+        assert_eq!(small_keep_of(true, || true), SmallKeep::Check);
+    }
+
+    #[test]
+    fn only_a_whole_tile_is_kept_and_a_reader_keeps_it() {
+        assert!(Small::new(&[0; 4095]).is_none() && Small::new(&[0; 8192]).is_none());
+        let mut title = vec![3u8; 4096];
+        let small = Small::new(&title).expect("room for one");
+        let reader = small.clone();
+        drop(small);
+        title.fill(0);
+        assert!(reader.0.iter().all(|&b| b == 3));
+    }
+
+    #[test]
+    fn a_kept_tile_gives_back_its_rows() {
+        for height in [1, 32] {
+            let layout = Layout::new(&Desc {
+                dimension: Dimension::Tex2d,
+                width: 32,
+                height,
+                depth: 1,
+                mips: 1,
+                element_bytes: 4,
+                block: 1,
+                samples: 1,
+                swizzle: Swizzle(5),
+            })
+            .expect("a layout");
+            let rows: Vec<u8> = (0..128 * height).map(|i| (i * 7 + i / 251) as u8).collect();
+            let mut tiled = vec![0u8; layout.size as usize];
+            layout.tile(&mut tiled, 0, 0, &rows, 128, rows.len()).expect("tiled");
+            assert_eq!(small_image(&layout, &tiled, height, 128).as_deref(), Some(rows.as_slice()));
+            assert!(small_image(&layout, &tiled, height + 1, 128).is_none());
+            assert!(small_image(&layout, &tiled, height, 64).is_none());
+            assert!(small_image(&layout, &tiled[..100], height, 128).is_none());
+        }
+    }
 }
 
 pub fn placed_row_prefix(handle: u64, len: usize) -> Option<Arc<[u8]>> {

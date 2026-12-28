@@ -12,7 +12,7 @@ function SourcePicker({ value, pad, family, onChange }: {
     return <select className="pc-select" aria-label="Key or mouse button" value={current} onChange={e => onChange(e.target.value)}>
       {!Object.values(keyboardGroups).flat().includes(current) && <option value={current}>{value}</option>}
       {Object.entries(keyboardGroups).map(([group, list]) => <optgroup key={group} label={group}>
-        {list.map(key => <option key={key}>{key}</option>)}
+        {list.map(key => <option key={key} value={key}>{key}</option>)}
       </optgroup>)}
     </select>;
   }
@@ -43,7 +43,7 @@ function SourcePicker({ value, pad, family, onChange }: {
     </select>}
     {hat && <select className="pc-select" aria-label="D-pad direction" value={hat}
       onChange={e => onChange(source + "." + index + "." + e.target.value + direction)}>
-      {["up", "right", "down", "left"].map(d => <option key={d}>{d}</option>)}
+      {["up", "right", "down", "left"].map(d => <option key={d} value={d}>{d}</option>)}
     </select>}
     {(axis || trigger) && <select className="pc-select" aria-label="Axis mode" value={modifier}
       onChange={e => onChange(e.target.value + base + direction)}>

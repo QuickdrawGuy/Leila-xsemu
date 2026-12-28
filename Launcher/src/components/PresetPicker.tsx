@@ -45,7 +45,7 @@ export function giveUp(p: PresetInfo) {
   return p.givesUp ? `Gives up: ${p.givesUp}` : "";
 }
 
-function usePresetActions(flush: () => Promise<void>, options: Options, onApplied: (o: Options) => void) {
+export function usePresetActions(flush: () => Promise<void>, options: Options, onApplied: (o: Options) => void) {
   const [error, setError] = useState("");
   const [working, setWorking] = useState(false);
   const busy = useRef(false);
@@ -65,6 +65,7 @@ function usePresetActions(flush: () => Promise<void>, options: Options, onApplie
   return {
     error,
     working,
+    apply: run,
     pick: (id: string) => run(() => api.presetsApply(id, options)),
     undo: () => run(() => api.presetsUndo()),
   };
@@ -86,23 +87,23 @@ export function PresetPicker({ options, saved, locked, flush, onApplied, onCusto
   const before = custom ? find(status?.chosen) : undefined;
 
   return (
-    <section className="settings-card glass-card">
+    <section className="settings-card glass-card preset-card" data-row="Performance preset" tabIndex={-1}>
       <div className="enhancement-header">
-        <h3>Preset</h3>
+        <h3>Performance preset</h3>
         {status?.canUndo && (
           <button className="secondary-button" onClick={undo} disabled={locked} aria-disabled={working}>
             <Undo2 size={13} /> Undo
           </button>
         )}
       </div>
-      <p className="card-description">One click sets up how the game looks. Quality is the one the others are compared with. A preset keeps your resolution, brightness and controls.</p>
+      <p className="card-description">One click sets up how the game looks. Quality is the one the others are compared with. A preset keeps your resolution, brightness, weather and controls.</p>
       {status?.reason && (
         <p className="preset-reason">
           <Sparkles size={14} />
           <span>{status.reason}</span>
         </p>
       )}
-      <p className="card-description">Frame generation is {options.frameGen === "off" || options.upscaler === "off" ? "off" : "on"} now. A preset keeps your choice, but 6 GB Cards and 4 GB Cards turn it off. On a new setup it starts on with Quality Light and Older Processor, and off with Quality, so use the same choice when you compare them.</p>
+      <p className="card-description">Frame generation is {options.frameGen === "off" || options.upscaler === "off" ? "off" : "on"} now. A preset keeps your choice, but 6 GB Cards and 4 GB Cards turn it off. A new setup starts with it on, except on those two, so use the same choice when you compare presets.</p>
       {locked && <p className="inline-notice">Close the game to change the preset.</p>}
       {error && <p className="inline-notice error" role="alert">{error}</p>}
       {grouped(list).map((g) => (
@@ -113,7 +114,7 @@ export function PresetPicker({ options, saved, locked, flush, onApplied, onCusto
               const active = status?.current === p.id;
               const warning = status?.tooSmall?.[p.id];
               return (
-                <button key={p.id} className="preset-item" aria-pressed={active} disabled={locked} aria-disabled={working} onClick={() => pick(p.id)}>
+                <button key={p.id} data-row={`preset:${p.id}`} className="preset-item" aria-pressed={active} disabled={locked} aria-disabled={working} onClick={() => pick(p.id)}>
                   <span className="preset-head">
                     <strong>{p.name}</strong>
                     {active && <Check size={14} className="preset-check" />}
@@ -133,13 +134,13 @@ export function PresetPicker({ options, saved, locked, flush, onApplied, onCusto
       <div className="preset-group" role="group" aria-label="Your own setup">
         <h4>Your own setup</h4>
         <div className="preset-list">
-          <button className="preset-item" aria-pressed={custom} disabled={locked} onClick={onCustom}>
+          <button data-row="preset:custom" className="preset-item" aria-pressed={custom} disabled={locked} onClick={onCustom}>
             <span className="preset-head">
               <strong>Custom</strong>
               {custom && <Check size={14} className="preset-check" />}
             </span>
             <span className="preset-text">Opens the settings, where you can change anything you want.</span>
-            <span className="preset-for">{custom ? (before ? `You are on your own setup, started from ${before.name}.` : "You are on your own setup now.") : "Starts from the preset you have now. Leila shows Custom as soon as you change how the game looks."}</span>
+            <span className="preset-for">{custom ? (status?.best && before ? `Leila fitted these settings to this PC, starting from ${before.name}.` : before ? `You are on your own setup, started from ${before.name}.` : "You are on your own setup now.") : "Starts from the preset you have now. Leila shows Custom as soon as you change how the game looks."}</span>
           </button>
         </div>
       </div>
@@ -197,7 +198,7 @@ export function PresetQuick({ options, saved, locked, flush, onApplied, onCustom
           {shown.description}<br />
           {warning ? <><span className="quick-preset-warning">{warning}</span><br /></> : <>Best for: {shown.forWhom}<br /></>}
           {giveUp(shown)}
-        </> : status?.current === CUSTOM ? "Your own setup. Press Custom to change more, or pick a preset to go back to a known one." : "")}
+        </> : status?.current === CUSTOM ? (status.best ? "Leila fitted these settings to this PC. " : "Your own setup. ") + "Press Custom to change more, or pick a preset to go back to a known one." : "")}
       </small>
     </div>
   );

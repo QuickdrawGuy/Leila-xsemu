@@ -12,7 +12,7 @@ thread_local! {
     static CARD_RANGES: RefCell<Vec<(usize, usize)>> = RefCell::new(Vec::with_capacity(3));
 }
 
-static ORIGINALS: [AtomicUsize; 18] = [const { AtomicUsize::new(0) }; 18];
+static ORIGINALS: [AtomicUsize; 24] = [const { AtomicUsize::new(0) }; 24];
 const WRITEBACK: usize = 0;
 const FLIP: usize = 1;
 const ENQUEUE_LISTS: usize = 2;
@@ -32,6 +32,12 @@ const VIEW_FINISH: usize = 15;
 const MATERIAL_COPY_PARAM: usize = 16;
 #[cfg(feature = "diagnostics")]
 const HIT_RECORD: usize = 17;
+const PAGE_TAKE: usize = 18;
+const COMPUTE_PAGE_TAKE: usize = 19;
+const CONTEXT_CLOSE: usize = 20;
+const CONTEXT_CLOSE_LIST: usize = 21;
+const COMPUTE_CLOSE: usize = 22;
+const COMPUTE_CLOSE_LIST: usize = 23;
 
 unsafe fn original<F: Copy>(row: usize) -> F {
     let at = ORIGINALS[row].load(Ordering::Acquire);
@@ -46,7 +52,7 @@ unsafe fn global<T: Copy>(address: usize) -> T {
     unsafe { (address as *const T).read_volatile() }
 }
 
-static SEEN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static SEEN: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 const WALK_STOPPED: usize = 0;
 const OUTSIDE: usize = 1;
 const STALE_MARK: usize = 2;
@@ -55,6 +61,18 @@ const END_PHASE_BELOW_TRIM: usize = 4;
 const ASYNC_KICK_ALLOCATED: usize = 5;
 const BIND_WHILE_SETTING: usize = 6;
 const BIND_WAITED: usize = 7;
+const JOB_LATE: usize = 8;
+
+fn late_jobs_end_nothing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leila_core::switch::on("LEILA_LATE_JOB");
+        if on {
+            tracing::info!("heap events: a write-back job that came after the flip ends no range (LEILA_LATE_JOB=1)");
+        }
+        on
+    })
+}
 
 fn seen(what: usize, n: u64) {
     SEEN[what].fetch_add(n, Ordering::Relaxed);
@@ -69,33 +87,48 @@ struct Pool {
     base: usize,
     page: usize,
     marks: Box<[AtomicUsize]>,
+    lows: Box<[AtomicUsize]>,
 }
 
 impl Pool {
     fn mark(&self, memory: usize) -> Option<&AtomicUsize> {
+        self.marks.get(self.index(memory)?)
+    }
+
+    fn low(&self, memory: usize) -> Option<&AtomicUsize> {
+        self.lows.get(self.index(memory)?)
+    }
+
+    fn index(&self, memory: usize) -> Option<usize> {
         let offset = memory.wrapping_sub(self.base);
-        if offset % self.page != 0 {
-            return None;
-        }
-        self.marks.get(offset / self.page)
+        (offset % self.page == 0).then_some(offset / self.page)
     }
 }
 
 struct Marks {
-    heaps: Mutex<[(usize, usize); 3]>,
+    heaps: Mutex<[(usize, usize, u64); 3]>,
     pool: OnceLock<Pool>,
 }
 
-static MARKS: Marks = Marks { heaps: Mutex::new([(0, 0); 3]), pool: OnceLock::new() };
+static MARKS: Marks = Marks { heaps: Mutex::new([(0, 0, 0); 3]), pool: OnceLock::new() };
 
 impl Marks {
-    fn job_wrote(&self, i: usize, base: usize, end: usize) {
-        self.heaps.lock().unwrap_or_else(PoisonError::into_inner)[i] = (base, end);
+    fn job_wrote(&self, i: usize, base: usize, end: usize, built: u64) {
+        self.heaps.lock().unwrap_or_else(PoisonError::into_inner)[i] = (base, end, built);
     }
 
-    fn job_end(&self, i: usize, base: usize) -> Option<usize> {
-        let (of, end) = std::mem::take(&mut self.heaps.lock().unwrap_or_else(PoisonError::into_inner)[i]);
-        (of == base && base != 0).then_some(end)
+    fn job_end(&self, i: usize, base: usize, built: u64, strict: bool) -> Option<usize> {
+        let (of, end, at) = std::mem::take(&mut self.heaps.lock().unwrap_or_else(PoisonError::into_inner)[i]);
+        if of != base || base == 0 {
+            return None;
+        }
+        if at != built {
+            seen(JOB_LATE, 1);
+            if strict {
+                return None;
+            }
+        }
+        Some(end)
     }
 
     fn pool(&self, t: &HeapEvents, image: usize) -> Option<&Pool> {
@@ -113,8 +146,8 @@ impl Marks {
         if base == 0 || page == 0 || count == 0 {
             return None;
         }
-        let marks = (0..count).map(|_| AtomicUsize::new(0)).collect();
-        let _ = self.pool.set(Pool { base, page, marks });
+        let none = || (0..count).map(|_| AtomicUsize::new(0)).collect();
+        let _ = self.pool.set(Pool { base, page, marks: none(), lows: none() });
         self.pool.get()
     }
 }
@@ -136,7 +169,8 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
         for (i, &heap) in f.written_back.iter().enumerate() {
             let base: usize = unsafe { global(image + f.base + size_of::<u64>() * heap) };
             if base != 0 && base == address {
-                MARKS.job_wrote(i, base, address + len);
+                let built: u64 = unsafe { global(image + f.frame_count) };
+                MARKS.job_wrote(i, base, address + len, built);
             }
         }
     }
@@ -232,6 +266,7 @@ fn push_card_range(cards: &mut Vec<(usize, usize)>, buffer: usize, size: usize) 
 
 unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
     let f = &t.frame_heaps;
+    let built: u64 = unsafe { global(image + f.frame_count) };
     for (i, &heap) in f.written_back.iter().enumerate() {
         let (base, state) = unsafe {
             (
@@ -239,7 +274,7 @@ unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
                 global::<u64>(image + f.state + size_of::<u64>() * heap),
             )
         };
-        let start = MARKS.job_end(i, base).unwrap_or(base);
+        let start = MARKS.job_end(i, base, built, late_jobs_end_nothing()).unwrap_or(base);
         let end = base + (state as u32) as usize;
         if base != 0 && end > start {
             heapfeed::written(start, end - start, Event::Flip);
@@ -303,6 +338,8 @@ unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
     let tp = &t.transient;
     let (pool, bytes) = unsafe { (global::<usize>(image + tp.pool_base), global::<u64>(image + tp.pool_size) as usize) };
     heapfeed::transient_pool((pool, pool + bytes));
+    let (pools, bytes) = unsafe { (global::<usize>(image + f.gpupool), global::<u64>(image + f.gpupool_size) as usize) };
+    heapfeed::steady_region((pools, pools + bytes));
     heapfeed::flipped();
 }
 
@@ -312,7 +349,8 @@ fn print_seen() {
         "heap events: since the start: page walks stopped at the pool's length {}, pages or cursors outside the \
          pool {}, marks of a page's earlier lifetime {}; bytes below the trimmed cursor at the nested enqueue: \
          kicks {}, ends of phase {}; transient bytes allocated inside an async kick {}; material binds ended while a \
-         material setter ran {}, waiting for a setter of the bound material {}",
+         material setter ran {}, waiting for a setter of the bound material {}; \
+         heaps written back by a job of the frame before {}",
         n(WALK_STOPPED),
         n(OUTSIDE),
         n(STALE_MARK),
@@ -321,6 +359,7 @@ fn print_seen() {
         n(ASYNC_KICK_ALLOCATED),
         n(BIND_WHILE_SETTING),
         n(BIND_WAITED),
+        n(JOB_LATE),
     );
 }
 
@@ -383,6 +422,7 @@ static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::
 unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) {
     let tp = &t.transient;
     let mut freed = Vec::new();
+    let low = |memory| MARKS.pool(t, image).and_then(|p| p.low(memory)).map_or(0, |low| low.load(Ordering::Acquire));
     unsafe {
         walk_freed(t, image, batch, |pool, memory, page| {
             freed.push(memory);
@@ -390,7 +430,7 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
         });
         walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
             if memory != 0 && memory != held.kept && !freed.contains(&memory) {
-                heapfeed::page_written(memory, page, Event::TransientRetired);
+                heapfeed::page_written_from(memory, page, Event::TransientRetired, low(memory));
             }
         });
     }
@@ -399,7 +439,7 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
         && let Some(mark) = MARKS.pool(t, image).and_then(|p| p.mark(memory))
         && mark.load(Ordering::Acquire) == cursor
     {
-        heapfeed::page_written(memory, cursor - memory, Event::TransientRetired);
+        heapfeed::page_written_from(memory, cursor - memory, Event::TransientRetired, low(memory));
     }
 }
 
@@ -424,8 +464,9 @@ fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
             end
         }
     };
+    let low = pool.and_then(|p| p.low(memory)).map_or(0, |low| low.swap(0, Ordering::AcqRel));
     if top > memory {
-        heapfeed::page_written(memory, top - memory, Event::TransientRelease);
+        heapfeed::page_written_from(memory, top - memory, Event::TransientRelease, low);
     }
 }
 
@@ -567,10 +608,83 @@ extern "system" fn discarding(queue: usize, batch: usize) -> u64 {
                 if let Some(mark) = pool.and_then(|p| p.mark(memory)) {
                     mark.store(0, Ordering::Release);
                 }
+                if let Some(low) = pool.and_then(|p| p.low(memory)) {
+                    low.store(0, Ordering::Release);
+                }
             })
         };
     }
     original(queue, batch)
+}
+
+unsafe fn left(t: &HeapEvents, image: usize, cmdbuf: usize) {
+    let state = unsafe { page_state(t, cmdbuf) };
+    let Some(pool) = MARKS.pool(t, image).filter(|_| state.record != 0) else { return };
+    if let Some(low) = pool.low(state.memory) {
+        let inside = (state.memory..=state.memory + pool.page).contains(&state.cursor);
+        low.store(if inside { state.cursor } else { 0 }, Ordering::Release);
+    }
+}
+
+fn page_taken(row: usize, cmdbuf_at: impl FnOnce(&HeapEvents) -> usize, ctx: usize, memory: usize, bytes: usize) -> usize {
+    let original: extern "system" fn(usize, usize, usize) -> usize = unsafe { original(row) };
+    let Some((t, image)) = TABLE.get() else { return original(ctx, memory, bytes) };
+    unsafe { left(t, *image, ctx + cmdbuf_at(t)) };
+    let record = original(ctx, memory, bytes);
+    if record != 0
+        && let Some(pool) = MARKS.pool(t, *image)
+        && let Some(low) = pool.low(unsafe { load(record + t.transient.page_memory_at) })
+    {
+        low.store(0, Ordering::Release);
+    }
+    record
+}
+
+extern "system" fn taking_page(ctx: usize, memory: usize, bytes: usize) -> usize {
+    page_taken(PAGE_TAKE, |t| t.transient.context_cmdbuf_at, ctx, memory, bytes)
+}
+
+extern "system" fn taking_compute_page(ctx: usize, memory: usize, bytes: usize) -> usize {
+    page_taken(COMPUTE_PAGE_TAKE, |t| t.transient.cursors.compute_cmdbuf_at, ctx, memory, bytes)
+}
+
+thread_local! {
+    static CLOSING: Cell<usize> = const { Cell::new(0) };
+}
+
+extern "system" fn closing(cmdbuf: usize, keep: usize) -> usize {
+    let original: extern "system" fn(usize, usize) -> usize = unsafe { original(CONTEXT_CLOSE) };
+    let before = CLOSING.replace(if keep & 0xff == 0 { cmdbuf } else { 0 });
+    let result = original(cmdbuf, keep);
+    CLOSING.set(before);
+    result
+}
+
+extern "system" fn closing_compute(cmdbuf: usize) -> usize {
+    let original: extern "system" fn(usize) -> usize = unsafe { original(COMPUTE_CLOSE) };
+    let before = CLOSING.replace(cmdbuf);
+    let result = original(cmdbuf);
+    CLOSING.set(before);
+    result
+}
+
+fn list_closed(row: usize, cmdbuf: usize) -> usize {
+    let original: extern "system" fn(usize) -> usize = unsafe { original(row) };
+    let result = original(cmdbuf);
+    if CLOSING.get() == cmdbuf
+        && let Some((t, image)) = TABLE.get()
+    {
+        unsafe { left(t, *image, cmdbuf) };
+    }
+    result
+}
+
+extern "system" fn closing_list(cmdbuf: usize) -> usize {
+    list_closed(CONTEXT_CLOSE_LIST, cmdbuf)
+}
+
+extern "system" fn closing_compute_list(cmdbuf: usize) -> usize {
+    list_closed(COMPUTE_CLOSE_LIST, cmdbuf)
 }
 
 extern "system" fn kicking(cmdbuf: usize, token: usize, ctx: usize) -> u64 {
@@ -1229,13 +1343,56 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
             Err(e) => tracing::debug!("hook: the hit records' builder at title+{:#x} not placed: {e}", f.rva),
         }
     }
+    if heapfeed::cursors_wanted() {
+        let c = &e.transient.cursors;
+        let detours: [(&Function, usize, usize); 6] = [
+            (&c.take, taking_page as *const () as usize, PAGE_TAKE),
+            (&c.compute_take, taking_compute_page as *const () as usize, COMPUTE_PAGE_TAKE),
+            (&c.close_list, closing_list as *const () as usize, CONTEXT_CLOSE_LIST),
+            (&c.compute_close_list, closing_compute_list as *const () as usize, COMPUTE_CLOSE_LIST),
+            (&c.close, closing as *const () as usize, CONTEXT_CLOSE),
+            (&c.compute_close, closing_compute as *const () as usize, COMPUTE_CLOSE),
+        ];
+        for (f, hook, row) in detours {
+            if let Err(e) = unsafe { leila_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &ORIGINALS[row]) } {
+                tracing::warn!("hook: a transient page's cursor at title+{:#x} not placed: {e} (LEILA_FEED_LEAN)", f.rva);
+                break;
+            }
+        }
+    }
     heapfeed::hooked();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{inside, next_buffer, push_card_range, CARD_RANGES};
+    use super::{inside, next_buffer, push_card_range, Marks, Pool, CARD_RANGES};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    #[test]
+    fn a_page_has_a_mark_and_a_last_cursor_of_its_own() {
+        let none = || (0..3).map(|_| AtomicUsize::new(0)).collect();
+        let pool = Pool { base: 0x10_0000, page: 0x2_0000, marks: none(), lows: none() };
+        pool.low(0x12_0000).unwrap().store(0x13_0000, Ordering::Relaxed);
+        assert_eq!([0x10_0000, 0x12_0000, 0x14_0000].map(|m| pool.low(m).unwrap().load(Ordering::Relaxed)), [0, 0x13_0000, 0]);
+        assert_eq!(pool.mark(0x12_0000).unwrap().load(Ordering::Relaxed), 0);
+        assert!([0x12_0001, 0x16_0000, 0xe_0000, 0].iter().all(|&m| pool.low(m).is_none() && pool.mark(m).is_none()));
+    }
+
+    #[test]
+    fn a_job_of_the_frame_before_ends_no_range() {
+        let marks = Marks { heaps: Mutex::new([(0, 0, 0); 3]), pool: OnceLock::new() };
+        marks.job_wrote(0, 0x1000, 0x1080, 7);
+        assert_eq!([marks.job_end(0, 0x1000, 7, true), marks.job_end(0, 0x1000, 7, true)], [Some(0x1080), None]);
+        marks.job_wrote(0, 0x2000, 0x2040, 7);
+        assert_eq!(marks.job_end(0, 0x2000, 8, true), None);
+        marks.job_wrote(0, 0x2000, 0x2040, 7);
+        assert_eq!(marks.job_end(0, 0x2000, 8, false), Some(0x2040), "only counted without the switch");
+        marks.job_wrote(0, 0x2000, 0x2040, 7);
+        marks.job_wrote(0, 0x2000, 0x20c0, 8);
+        assert_eq!(marks.job_end(0, 0x2000, 8, true), Some(0x20c0));
+    }
 
     #[test]
     fn the_buffer_after_the_last_is_the_first_and_unused_slots_are_none() {

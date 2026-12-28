@@ -112,7 +112,9 @@ fn wanted() -> bool {
 }
 
 fn fg_enabled() -> bool {
-    crate::dlssfg::generated_each() != 0 || (crate::slfg::live() && crate::dlssfg::asked_count() != 0)
+    crate::dlssfg::generated_each() != 0
+        || (crate::slfg::live() && crate::dlssfg::asked_count() != 0)
+        || crate::xefg::latency()
 }
 
 static API: OnceLock<Result<Api, String>> = OnceLock::new();

@@ -93,6 +93,18 @@ static TITLE_US: AtomicU32 = AtomicU32::new(0);
 static ASKED_FPS: AtomicU32 = AtomicU32::new(0);
 
 fn cap_pacing() -> bool {
+    HOLD_CAP.load(Ordering::Relaxed) || cap_pacing_asked()
+}
+
+static HOLD_CAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn hold_cap(chosen: bool) {
+    if HOLD_CAP.swap(chosen, Ordering::Relaxed) != chosen && clock().is_some() {
+        restart_clock("frame-rate cap held or let go");
+    }
+}
+
+fn cap_pacing_asked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = leila_core::switch::on("LEILA_FRAME_CAP_PACE");
@@ -182,6 +194,12 @@ pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
+#[cfg(test)]
+pub(crate) fn pass_for_test(frames: u64) {
+    FRAME.fetch_add(frames, Ordering::Relaxed);
+    crate::host::tick();
+}
+
 static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 fn last(kind: u32) -> &'static AtomicU64 {
@@ -268,6 +286,7 @@ pub(crate) extern "system" fn wait(
         crate::host::tick();
         crate::cardmem::pressure_tick(frame);
         crate::pager::relief_tick();
+        crate::storagelean::tick();
         crate::texjobs::frame();
         crate::stall::start();
         crate::reflex::submit_begin();

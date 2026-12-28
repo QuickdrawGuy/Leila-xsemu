@@ -140,6 +140,32 @@ float linear_depth(float d) {
     return (near_plane * far_plane) / (near_plane + rz * (far_plane - near_plane));
 }
 
+float light_at(int2 at) {
+    float3 c = color_in.Load(int3(at, 0)).rgb;
+    return dot(float3(valid(c.r), valid(c.g), valid(c.b)), float3(0.2126, 0.7152, 0.0722));
+}
+
+float spark(int2 id) {
+    float here = light_at(id);
+    if (here <= 4.0) {
+        return 0.0;
+    }
+    float sum = 0.0;
+    float count = 0.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            int2 q = id + int2(x, y);
+            if ((x == 0 && y == 0) || any(q < 0) || q.x >= int(width) || q.y >= int(height)) {
+                continue;
+            }
+            sum += light_at(q);
+            count += 1.0;
+        }
+    }
+    float contrast = saturate((here / max(sum / max(count, 1.0), 0.25) - 2.5) / 1.5);
+    return saturate((here - 4.0) / 12.0) * 0.85 * contrast;
+}
+
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -194,7 +220,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         float3 c = color_in[id.xy].rgb;
         float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
         float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
-        reactive_out[id.xy] = saturate((luma - 4.0) / 12.0) * 0.85;
+        reactive_out[id.xy] = (flags & 32u) != 0u ? spark(int2(id.xy)) : saturate((luma - 4.0) / 12.0) * 0.85;
     }
     float4 normal_texel = normals_in[id.xy];
     float4 albedo_texel = albedo_in[id.xy];
@@ -422,6 +448,11 @@ fn targets(device: &ID3D12Device, size: [u32; 2]) -> Result<[ID3D12Resource; 5],
         textures: made.clone(),
     });
     Ok(made)
+}
+
+pub(super) fn hit_target(size: [u32; 2]) -> Option<ID3D12Resource> {
+    let [_, _, _, hit, _] = targets(&crate::host::host()?.device, size).ok()?;
+    Some(hit)
 }
 
 pub(super) fn direct_hit(format: u32, width: u64, height: u32, render: [u32; 2]) -> bool {
@@ -667,13 +698,15 @@ fn constants(
     reactive: bool,
     fill: bool,
     depth: Option<([f32; 2], bool)>,
+    raw: bool,
 ) -> [u32; 18] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
     let flags = u32::from(hit)
         | (u32::from(reactive) << 1)
         | (u32::from(fill) << 2)
         | (u32::from(depth.is_some()) << 3)
-        | (u32::from(depth.is_some_and(|(_, inverted)| inverted)) << 4);
+        | (u32::from(depth.is_some_and(|(_, inverted)| inverted)) << 4)
+        | (u32::from(raw) << 5);
     let mut words = [
         render[0],
         render[1],
@@ -717,6 +750,7 @@ pub(super) fn record(
     view: Option<super::View>,
     depth: Option<DepthGuide<'_>>,
     fill: bool,
+    raw: bool,
 ) -> Result<[ID3D12Resource; 5], String> {
     let Some(host) = crate::host::host() else {
         return Err("host device unavailable".to_owned());
@@ -748,7 +782,7 @@ pub(super) fn record(
     };
     let heap = guide_views(&host.device, inputs, hit, color, depth.map(|(t, f, _, _)| (t, f)), &outputs)
         .map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
-    let words = constants(render, view, hit.is_some(), color.is_some(), fill, depth.map(|(_, _, p, i)| (p, i)));
+    let words = constants(render, view, hit.is_some(), color.is_some(), fill, depth.map(|(_, _, p, i)| (p, i)), raw);
     for tex in &outputs {
         list.keep(tex);
         list.private_use(tex, true);
@@ -961,11 +995,12 @@ mod tests {
             Some(DXGI_FORMAT_R16_UNORM)
         );
         assert_eq!(depth_view_format(DXGI_FORMAT_R8G8B8A8_UNORM), None);
-        let words = constants(render, None, true, false, true, Some(([0.1, 1000.0], true)));
+        let words = constants(render, None, true, false, true, Some(([0.1, 1000.0], true)), false);
         assert_eq!(words[15], 1 | (1 << 2) | (1 << 3) | (1 << 4));
         assert_eq!(words[16], 0.1f32.to_bits());
         assert_eq!(words[17], 1000.0f32.to_bits());
-        assert_eq!(constants(render, None, true, false, false, None)[15], 1);
+        assert_eq!(constants(render, None, true, false, false, None, false)[15], 1);
+        assert_eq!(constants(render, None, false, true, false, None, true)[15], 2 | (1 << 5));
         assert!(SOURCE.contains("if ((flags & 4u) != 0u)"));
         assert!(SOURCE.contains("if (fill_rough < 0.48)"));
         assert!(SOURCE.contains("hit_out[id.xy] = hit_distance;"));

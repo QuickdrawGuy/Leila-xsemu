@@ -16,6 +16,10 @@ pub fn wanted() -> bool {
     *ON.get_or_init(|| wanted_for(std::env::var("LEILA_UPSCALER").ok().as_deref()))
 }
 
+pub fn offered() -> bool {
+    NGX.get().is_some() || crate::host::host_if_initialized().is_some_and(|h| h.is_rtx())
+}
+
 fn wanted_for(value: Option<&str>) -> bool {
     value.is_none_or(|v| {
         let v = v.trim();
@@ -143,7 +147,30 @@ fn rr_sampling_floor_keeps_the_titles_resolution_rules() {
     assert_eq!(sized(5120, 1440, ultra_wide, DLSS).0, 4096);
 }
 
+static RENDER: AtomicU64 = AtomicU64::new(0);
+
+fn note_render(size: [u32; 2]) {
+    if size.contains(&0) {
+        return;
+    }
+    let packed = u64::from(size[0]) << 32 | u64::from(size[1]);
+    let before = RENDER.swap(packed, Relaxed);
+    if before != 0 && before != packed {
+        crate::rrraw::state::reset_boot_generation();
+    }
+}
+
+pub(crate) fn raw_render() -> Option<[u32; 2]> {
+    let packed = RENDER.load(Relaxed);
+    (packed != 0).then(|| [(packed >> 32) as u32, packed as u32])
+}
+
 pub fn ask_upscaler(which: Option<u32>) {
+    if crate::rrraw::state::boot_mode() && which.is_some_and(|w| w != DLSS) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!("raw reflections are on: another upscaler needs a restart with LEILA_RR_RAW=0"));
+        return;
+    }
     let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO | XESS)).unwrap_or(DEFAULT);
     ASKED_UPSCALER.store(which, Relaxed);
 }
@@ -156,6 +183,10 @@ pub fn missing(upscaler: u32, why: &str) {
 
 pub(crate) fn why_missing(upscaler: u32) -> Option<&'static str> {
     MISSING.get(upscaler.checked_sub(1)? as usize)?.get().map(String::as_str)
+}
+
+pub fn is_missing(upscaler: u32) -> bool {
+    why_missing(upscaler).is_some()
 }
 
 pub fn ask_scale(scale: f64) {
@@ -670,6 +701,10 @@ static NGX: OnceLock<Ngx> = OnceLock::new();
 
 pub(crate) fn ngx() -> Option<&'static Ngx> {
     NGX.get()
+}
+
+pub fn rr_at_start() -> bool {
+    rr_available() && asked_upscaler() == DLSS && crate::rr::asked()
 }
 
 pub fn rr_available() -> bool {
@@ -1260,7 +1295,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         "upscaler: the title made its FidelityFX context"
     );
     crate::hitch::note("the title remade its upscaler context (its frame reset)", None);
-    unsafe { context.write(Box::into_raw(Box::new(ctx)).cast()) };
+    unsafe { context.write(Arc::into_raw(Arc::new(ctx)).cast_mut().cast()) };
     code
 }
 
@@ -1272,7 +1307,7 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     if ctx.is_null() {
         return FFX_PARAMETER;
     }
-    drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
+    drop(unsafe { Arc::from_raw(ctx.cast::<Context>().cast_const()) });
     if mask_combine::enabled() {
         mask_combine::release();
     }
@@ -1601,6 +1636,7 @@ struct Refusals {
     super_resolution: [Option<FeatureRequest>; 2],
     ray_reconstruction: [Option<FeatureRequest>; 2],
     separate: bool,
+    blocked: u32,
 }
 
 impl Refusals {
@@ -1642,10 +1678,29 @@ fn feature_exposure_fits(feature: bool, request: bool, strict: bool) -> bool {
 
 impl Context {
     fn rr_refused(&self, request: FeatureRequest) -> bool {
+        self.rr_refused_in(request, crate::rrraw::state::boot_mode())
+    }
+
+    fn rr_refused_in(&self, request: FeatureRequest, raw: bool) -> bool {
         let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
-        refused.blocks(FeatureKind::RayReconstruction, request)
+        if !refused.blocks(FeatureKind::RayReconstruction, request) {
+            return false;
+        }
+        if !raw {
+            return true;
+        }
+        refused.blocked += 1;
+        if refused.blocked < RAW_RETRY {
+            return true;
+        }
+        refused.blocked = 0;
+        refused.set(FeatureKind::RayReconstruction, None);
+        tracing::info!("Ray Reconstruction: the feature is tried again, raw reflections need it");
+        false
     }
 }
+
+const RAW_RETRY: u32 = 600;
 
 fn rr_exact_size() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1743,6 +1798,13 @@ fn ensure_feature(
     (feature, made_here)
 }
 
+static SR_USED: AtomicU64 = AtomicU64::new(0);
+
+fn frees_idle_feature() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leila_core::switch::on("LEILA_DLSS_IDLE_FREE"))
+}
+
 fn release_idle(slot: &Mutex<Option<Arc<Feature>>>) {
     let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
     drop(old);
@@ -1782,6 +1844,62 @@ fn view_to_clip(planes: [f32; 2], fov: f32, aspect: f32, depth_inverted: bool) -
         [0.0, 0.0, a, -1.0],
         [0.0, 0.0, b, 0.0],
     ])
+}
+
+const CLIP_HOLD_FRAMES: u32 = 8;
+
+fn clip_hold() -> bool {
+    static HOLD: OnceLock<bool> = OnceLock::new();
+    *HOLD.get_or_init(|| !leila_core::switch::off("LEILA_RR_CLIP_HOLD"))
+}
+
+type LastClip = Option<([[f32; 4]; 4], [[f32; 4]; 4], u32)>;
+
+fn held_clip(last: &mut LastClip, view: [[f32; 4]; 4], clip: Option<[[f32; 4]; 4]>) -> Option<[[f32; 4]; 4]> {
+    match (clip, last.as_mut()) {
+        (Some(clip), _) => {
+            *last = Some((view, clip, 0));
+            Some(clip)
+        }
+        (None, Some((seen, held, misses))) if *seen == view && *misses < CLIP_HOLD_FRAMES => {
+            *misses += 1;
+            Some(*held)
+        }
+        _ => None,
+    }
+}
+
+fn forward_z([mut to_view, mut to_clip]: [[[f32; 4]; 4]; 2]) -> [[[f32; 4]; 4]; 2] {
+    for row in &mut to_view {
+        row[2] = -row[2];
+    }
+    to_clip[2] = to_clip[2].map(|v| -v);
+    [to_view, to_clip]
+}
+
+fn raw_guides(
+    list: &crate::host::HostList,
+    frame: crate::rrraw::state::BootFrame,
+    guides: &crate::rr::Guides,
+    title_depth: This,
+    render: [u32; 2],
+    jitter: [f32; 2],
+    camera: Option<crate::rrraw::hit::Camera>,
+) -> Result<ID3D12Resource, &'static str> {
+    use crate::rrraw;
+    if !guides.converted {
+        return Err("the guides of this frame are the title's own textures");
+    }
+    let depth = crate::resource::host_resource(title_depth).ok_or("the raw evaluate has no scene depth")?;
+    let hit = crate::rr::hit_target(render).ok_or("no hit distance guide")?;
+    let camera = camera.ok_or("no camera for the raw reflections")?;
+    let trace = rrraw::boot_hit_trace(frame, depth, render, camera)?;
+    let targets = rrraw::guides::Targets { specular: &guides.specular, normals: &guides.normals, hit: &hit };
+    let key = rrraw::guides::surfaces::capture_key().filter(|_| frame.token.knobs.guides);
+    list.flush_pending_barriers();
+    rrraw::record_surface_chain(list, &trace, depth, &guides.albedo, targets, jitter, frame.token, key)?;
+    list.keep(&hit);
+    Ok(hit)
 }
 
 fn luma_reactive(title_reactive: bool, fallback: bool, title_mask: bool) -> bool {
@@ -1983,7 +2101,6 @@ fn set_eval_common(
 }
 
 pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u32 {
-    let _zone = leila_tracy::zone!("upscaler: evaluate");
     if context.is_null() || desc.is_null() {
         return FFX_PARAMETER;
     }
@@ -1995,8 +2112,75 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     if ctx.is_null() {
         return FFX_PARAMETER;
     }
-    let ctx = unsafe { &*ctx.cast::<Context>() };
+    let shared = ctx.cast::<Context>().cast_const();
+    let ctx = unsafe { &*shared };
     let title_list = read::<usize>(desc, 0x10) as This;
+    if raw_in_order(ctx) && crate::list::is_front(title_list) {
+        let owned = unsafe {
+            Arc::increment_strong_count(shared);
+            Arc::from_raw(shared)
+        };
+        let kept = unsafe { desc.cast::<[u8; 0x1B0]>().read_unaligned() };
+        let resources = [0x18, 0x48, 0x78, 0xA8, 0x138, MASK_OFFSET, TRANSPARENCY_OFFSET].map(|offset| {
+            let resource = read::<usize>(desc, offset) as This;
+            if crate::resource::host_copy_made(resource).is_some() { resource } else { std::ptr::null() }
+        });
+        let inputs = crate::dlssfg::TitleFrameInputs::capture();
+        if crate::list::defer_rr_evaluate(title_list, &resources, move |back| {
+            inputs.replay(|| dispatch_recorded(&owned, kept.as_ptr(), back));
+        }) {
+            return FFX_OK;
+        }
+    }
+    dispatch_recorded(ctx, desc, title_list)
+}
+
+fn raw_in_order(ctx: &Context) -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    ctx.fsr.is_none()
+        && ctx.xess.is_none()
+        && crate::rrraw::state::boot_surfaces()
+        && crate::rr::ready()
+        && *ASKED.get_or_init(|| !leila_core::switch::off("LEILA_RR_IN_ORDER"))
+}
+
+#[derive(Default)]
+struct RawOrder {
+    evaluates: u32,
+    own_camera: u32,
+    own_surfaces: u32,
+    off: [f32; 2],
+}
+
+fn note_raw_order(own: Option<&crate::rrraw::hit::Camera>, title: Option<crate::rrraw::hit::Camera>, render: [u32; 2]) {
+    static ORDER: Mutex<Option<RawOrder>> = Mutex::new(None);
+    let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let o = order.get_or_insert_with(RawOrder::default);
+    o.evaluates += 1;
+    o.own_camera += u32::from(own.is_some());
+    o.own_surfaces +=
+        u32::from(crate::rr::gbuffer::latest_for(render).is_some_and(|b| b.frame == crate::queue::presented() + 1));
+    if let (Some(own), Some(title)) = (own, title) {
+        let far = (0..3).map(|i| (own.position[i] - title.position[i]).powi(2)).sum::<f32>().sqrt();
+        let facing = (0..3).map(|i| own.view_to_world[2][i] * title.view_to_world[2][i]).sum::<f32>();
+        o.off = [o.off[0].max(far), o.off[1].max(facing.clamp(-1.0, 1.0).acos().to_degrees())];
+    }
+    if o.evaluates == 600 {
+        tracing::info!(
+            evaluates = o.evaluates,
+            own_camera = o.own_camera,
+            own_surfaces = o.own_surfaces,
+            title_camera_off_m = o.off[0],
+            title_camera_off_deg = o.off[1],
+            early = crate::list::rr_early(),
+            "raw reflections: what Ray Reconstruction had of its own frame"
+        );
+        *o = RawOrder::default();
+    }
+}
+
+fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
+    let _zone = leila_tracy::zone!("upscaler: evaluate");
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
@@ -2006,6 +2190,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     }
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
     let render: [u32; 2] = [read(desc, 0x178), read(desc, 0x17C)];
+    note_render(render);
     let upscale: [u32; 2] = dispatch_upscale([read(desc, 0x180), read(desc, 0x184)], ctx.max_upscale);
     let frame_ms: f32 = read(desc, 0x190);
     let pre_exposure: f32 = read(desc, 0x194);
@@ -2171,7 +2356,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             return;
         };
         let vector_area = if ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0 { upscale } else { render };
-        let clean = sanitize::when(sanitize::enabled(), || {
+        let clean = sanitize::when(sanitize::enabled() || crate::rrraw::state::boot_mode(), || {
             sanitize::record_pair(list, state, color, render, vectors, vector_area)
         });
         let eval_color = clean.0.as_ref().map_or(color, Interface::as_raw);
@@ -2194,6 +2379,25 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if crate::rr::ready() {
             state.before_foreign(list);
             foreign_state = true;
+            let raw_frame = crate::rrraw::state::boot_frame();
+            let title_jitter = [read(desc, 0x168), read(desc, 0x16C)];
+            let raw_camera = raw_frame.and_then(|frame| {
+                let own = crate::resource::host_resource(title_depth)
+                    .and_then(|depth| crate::rrraw::boot_trace_camera(frame, depth, render, title_jitter));
+                let title = crate::dlssfg::title_camera().and_then(|camera| {
+                    let aspect = render[0] as f32 / render[1].max(1) as f32;
+                    crate::rrraw::hit::Camera::from_world(
+                        camera.matrix,
+                        view_to_clip(planes, read(desc, 0x1A4), aspect, depth_inverted)?,
+                    )
+                });
+                note_raw_order(own.as_ref(), title, render);
+                own.or(title)
+            });
+            if let Some(camera) = &raw_camera {
+                crate::rr::note_raw_view(camera);
+            }
+            let request = FeatureRequest { auto_exposure: auto_exposure && raw_frame.is_none(), ..request };
             let title_reactive = crate::rr::quality().title_reactive;
             let fallback = crate::rr::reactive_fallback();
             let mut reactive = if title_reactive && fallback {
@@ -2233,14 +2437,36 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 if let Some(f) = made {
                     let map = Map { params: f.params as *mut Params, layout: ngx.layout };
                     let matrices = guides.view.and_then(|v| {
-                        v.projection.filter(|_| depth_inverted).or_else(|| {
-                            view_to_clip(
-                                planes,
-                                read(desc, 0x1A4),
-                                render[0] as f32 / render[1].max(1) as f32,
-                                depth_inverted,
-                            )
-                        }).map(|clip| (v.world_to_view, clip))
+                        let fov: f32 = read(desc, 0x1A4);
+                        let clip = v.projection.filter(|_| depth_inverted).or_else(|| {
+                            view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted)
+                        });
+                        if !clip_hold() {
+                            return clip.map(|clip| (v.world_to_view, clip));
+                        }
+                        if clip.is_none() {
+                            static SAID: AtomicU32 = AtomicU32::new(0);
+                            if SAID.load(Relaxed) < 16 {
+                                SAID.fetch_add(1, Relaxed);
+                                tracing::info!(?planes, fov, depth_inverted, "Ray Reconstruction: camera planes/FOV rejected for a frame");
+                            }
+                        }
+                        static LAST_CLIP: Mutex<LastClip> = Mutex::new(None);
+                        let mut last = LAST_CLIP.lock().unwrap_or_else(|e| e.into_inner());
+                        held_clip(&mut last, v.world_to_view, clip).map(|clip| (v.world_to_view, clip))
+                    });
+                    let matrices = match matrices {
+                        Some((to_view, to_clip)) if raw_camera.is_some() => {
+                            let [to_view, to_clip] = forward_z([to_view, to_clip]);
+                            Some((to_view, to_clip))
+                        }
+                        other => other,
+                    };
+                    let raw_reset = raw_frame.is_some() && crate::rrraw::state::boot_eval_reset();
+                    let raw_hit = raw_frame.and_then(|frame| {
+                        raw_guides(list, frame, &guides, title_depth, render, title_jitter, raw_camera)
+                            .inspect_err(|why| crate::rrraw::state::boot_refused(frame, why))
+                            .ok()
                     });
                     if title_reactive && !fallback {
                         let mask = ReactiveMask::from_title(list, desc, render);
@@ -2262,7 +2488,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     let combined = glass.as_ref().and_then(|glass| {
                         mask_combine::record(list, reactive.as_ref().map(|m| &m.texture), &glass.texture, render)
                     });
-                    let mut hit = guides.hit.as_ref().map(Interface::as_raw);
+                    let mut hit = raw_hit.as_ref().or(guides.hit.as_ref()).map(Interface::as_raw);
                     if crate::rr::quality().hit_distance {
                         if matrices.is_none() || guides.specular_mv.is_some() {
                             hit = None;
@@ -2273,7 +2499,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     crate::cardzones::own(list, CARD_UPSCALING);
                     let (result, reset) = {
                         let held = lock();
-                        let reset = f.history.needs_reset(dispatch, reset || crate::rr::switching(true));
+                        let reset = f.history.needs_reset(dispatch, reset || crate::rr::switching(true) || raw_reset);
                         set_eval_common(
                             &held, &map, eval_color, eval_out, depth, eval_vectors, exposure, jitter, scale, reset, render, pre_exposure,
                             frame_ms,
@@ -2309,6 +2535,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     if let Some(glass) = &glass {
                         glass.restore(list);
                     }
+                    if let Some(frame) = raw_frame {
+                        let (hit, reconstructed) = (hit.is_some() && raw_hit.is_some(), succeeded(result));
+                        list.after_signal(move |fence| {
+                            let sent = fence.queue == crate::queues::GRAPHICS && fence.value != u64::MAX;
+                            crate::rrraw::state::boot_evaluated(frame, hit && sent, reconstructed && sent, sent);
+                        });
+                    }
                     if succeeded(result) {
                         crate::rr::eval_succeeded();
                         rr = true;
@@ -2328,7 +2561,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             release_idle(&ctx.rr_feature);
         }
         let (feature, result, reset) = match taken {
-            Some(taken) => taken,
+            Some(taken) => {
+                if crate::cardmem::over_target()
+                    && frees_idle_feature()
+                    && crate::host::long_ago(SR_USED.load(Relaxed), 60_000, 120)
+                {
+                    release_idle(&ctx.feature);
+                }
+                taken
+            }
             None => {
                 let (feature, made_here) =
                     ensure_feature(ngx, ctx, &ctx.feature, list, request, None, FeatureKind::SuperResolution);
@@ -2339,6 +2580,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     }
                     return;
                 };
+                crate::host::note_used(&SR_USED);
                 crate::cardzones::own(list, "layer: upscaler (DLSS)");
                 let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
                 crate::cardzones::own(list, CARD_UPSCALING);
@@ -2608,6 +2850,16 @@ mod tests {
     }
 
     #[test]
+    fn raw_reflections_try_a_refused_ray_reconstruction_again_now_and_then() {
+        let refused = context_with_rr_refusal(Some(request()));
+        assert!((0..super::RAW_RETRY * 2).all(|_| refused.rr_refused_in(request(), false)), "final without them");
+        assert!((1..super::RAW_RETRY).all(|_| refused.rr_refused_in(request(), true)));
+        assert!(!refused.rr_refused_in(request(), true), "tried once more");
+        refused.refused.lock().unwrap().set(FeatureKind::RayReconstruction, Some(request()));
+        assert!(refused.rr_refused_in(request(), true), "and refused again");
+    }
+
+    #[test]
     fn a_refusal_is_forgotten_when_the_sizes_change() {
         let mut refused = Refusals::default();
         refused.set(FeatureKind::RayReconstruction, Some(request()));
@@ -2673,6 +2925,22 @@ mod tests {
         assert_eq!(sorted_planes([10000.0, 0.15]), [0.15, 10000.0]);
         assert_eq!(sorted_planes([0.15, 10000.0]), [0.15, 10000.0]);
         assert!(view_to_clip(sorted_planes([10000.0, 0.15]), 0.66, 2.37, true).is_some());
+    }
+
+    #[test]
+    fn a_still_camera_keeps_its_clip_matrix_for_a_few_frames() {
+        let (cam, other) = ([[1.0; 4]; 4], [[2.0; 4]; 4]);
+        let good = view_to_clip([1.0, 100.0], 0.5, 1.0, true);
+        assert!(good.is_some());
+        let mut last = None;
+        assert_eq!(super::held_clip(&mut last, cam, None), None);
+        assert_eq!(super::held_clip(&mut last, cam, good), good);
+        assert_eq!(super::held_clip(&mut last, other, None), None);
+        for _ in 0..super::CLIP_HOLD_FRAMES {
+            assert_eq!(super::held_clip(&mut last, cam, None), good);
+        }
+        assert_eq!(super::held_clip(&mut last, cam, None), None);
+        assert_eq!(super::held_clip(&mut last, cam, good), good);
     }
 
     const NGX_SUCCESS: u32 = 1;
@@ -2946,6 +3214,23 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod raw_camera_tests {
+    #[test]
+    fn a_camera_turned_to_run_forward_puts_every_point_where_it_was() {
+        let (s, c) = 0.7f32.sin_cos();
+        let to_view = [[c, 0.0, s, 0.0], [0.0, 1.0, 0.0, 0.0], [-s, 0.0, c, 0.0], [3.0, -2.0, -40.0, 1.0]];
+        let to_clip = super::view_to_clip([0.1, 5000.0], 1.0, 16.0 / 9.0, true).unwrap();
+        let product = |[a, b]: [[[f32; 4]; 4]; 2]| -> [[f32; 4]; 4] {
+            std::array::from_fn(|r| std::array::from_fn(|k| (0..4).map(|i| a[r][i] * b[i][k]).sum()))
+        };
+        let turned = super::forward_z([to_view, to_clip]);
+        assert_eq!(product(turned), product([to_view, to_clip]));
+        assert_eq!((to_clip[2][3], turned[1][2][3]), (-1.0, 1.0));
+        assert_eq!(turned[0][3][2], 40.0, "what is ahead has a positive depth");
+    }
 }
 
 #[cfg(test)]

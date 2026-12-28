@@ -45,7 +45,8 @@ const DOWN: usize = 4;
 const UP: usize = 5;
 const RESOLVE: usize = 6;
 const INTERFACE: usize = 7;
-const PASSES: usize = 8;
+const GUIDES: usize = 8;
+const PASSES: usize = 9;
 
 const F_DEPTH_INVERTED: u32 = 1;
 const F_HDR: u32 = 2;
@@ -345,6 +346,36 @@ fn write_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
     }
 }
 
+fn keys_desc(elements: u64) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: elements * 4,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    }
+}
+
+fn make_levels(render: [u32; 2]) -> Result<(Vec<ID3D12Resource>, Vec<[u32; 2]>), String> {
+    let mut levels = Vec::with_capacity(LEVELS + 1);
+    let mut sizes = Vec::with_capacity(LEVELS + 1);
+    let mut s = render;
+    for l in 0..=LEVELS {
+        if l > 0 {
+            s = [s[0].div_ceil(2).max(1), s[1].div_ceil(2).max(1)];
+        }
+        let desc = texture_desc(s, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        levels.push(make_resource(&desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "a motion level")?);
+        sizes.push(s);
+    }
+    Ok((levels, sizes))
+}
+
 impl Context {
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2]) -> Result<Context, String> {
         let host = crate::host::host().ok_or("no host device")?;
@@ -353,29 +384,8 @@ impl Context {
         let state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dilated = make_resource(&texture_desc(render, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "the dilated motion")?;
         let elements = u64::from(render[0].max(1)) * u64::from(render[1].max(1));
-        let keys_desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: elements * 4,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DXGI_FORMAT_UNKNOWN,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: uav,
-            ..Default::default()
-        };
-        let keys = make_resource(&keys_desc, state, "the scatter keys")?;
-        let mut levels = Vec::with_capacity(LEVELS + 1);
-        let mut level_size = Vec::with_capacity(LEVELS + 1);
-        let mut s = render;
-        for l in 0..=LEVELS {
-            if l > 0 {
-                s = [s[0].div_ceil(2).max(1), s[1].div_ceil(2).max(1)];
-            }
-            levels.push(make_resource(&texture_desc(s, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "a motion level")?);
-            level_size.push(s);
-        }
+        let keys = make_resource(&keys_desc(elements), state, "the scatter keys")?;
+        let (levels, level_size) = make_levels(render)?;
         let picture = make_resource(&texture_desc(size, format, D3D12_RESOURCE_FLAG_NONE), HISTORY_REST, "the picture before")?;
         let memory = 8 * u64::from(render[0]) * u64::from(render[1]) * 2 + elements * 4 + 4 * u64::from(size[0]) * u64::from(size[1]);
         Ok(Context {
@@ -601,6 +611,151 @@ impl Context {
     }
 }
 
+pub(crate) struct Guides {
+    render: [u32; 2],
+    dilated: ID3D12Resource,
+    keys: ID3D12Resource,
+    levels: Vec<ID3D12Resource>,
+    level_size: Vec<[u32; 2]>,
+    pub(crate) depth: ID3D12Resource,
+    pub(crate) vectors: ID3D12Resource,
+    pub(crate) memory: u64,
+}
+
+unsafe impl Send for Guides {}
+unsafe impl Sync for Guides {}
+
+pub(crate) struct Carried<'a> {
+    pub depth: &'a ID3D12Resource,
+    pub vectors: &'a ID3D12Resource,
+    pub render: [u32; 2],
+    pub vectors_scale: [f32; 2],
+    pub planes: [f32; 2],
+    pub depth_inverted: bool,
+    pub t: f32,
+}
+
+impl Guides {
+    pub(crate) fn make(render: [u32; 2]) -> Result<Guides, String> {
+        let host = crate::host::host().ok_or("no host device")?;
+        shared(&host.device)?;
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let elements = u64::from(render[0].max(1)) * u64::from(render[1].max(1));
+        let dilated = make_resource(&texture_desc(render, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "the dilated motion")?;
+        let keys = make_resource(&keys_desc(elements), state, "the scatter keys")?;
+        let (levels, level_size) = make_levels(render)?;
+        let depth = make_resource(&texture_desc(render, DXGI_FORMAT_R32_FLOAT, uav), HISTORY_REST, "the carried depth")?;
+        let vectors = make_resource(&texture_desc(render, DXGI_FORMAT_R16G16_FLOAT, uav), HISTORY_REST, "the carried motion")?;
+        Ok(Guides { render, dilated, keys, levels, level_size, depth, vectors, memory: elements * (8 + 4 + 11 + 4 + 4) })
+    }
+
+    pub(crate) fn carry(&self, list: &ID3D12GraphicsCommandList, f: &Carried) -> Result<(), String> {
+        let host = crate::host::host().ok_or("no host device")?;
+        let device = &host.device;
+        let shared = shared(device)?;
+        if f.render[0] > self.render[0] || f.render[1] > self.render[1] {
+            return Err(format!("the frame's {}x{} does not fit its guides", f.render[0], f.render[1]));
+        }
+        let mut constants = Constants {
+            rsz: [f.render[0].max(1), f.render[1].max(1)],
+            rsz_a: [f.render[0].max(1), f.render[1].max(1)],
+            osz: f.render,
+            vscale: f.vectors_scale,
+            vscale_a: f.vectors_scale,
+            t: f.t,
+            flags: if f.depth_inverted { F_DEPTH_INVERTED } else { 0 },
+            near: f.planes[0],
+            far: f.planes[1],
+            ..Default::default()
+        };
+        let first = shared.next.fetch_add(2, Relaxed);
+        let tables = [0u32, 1].map(|k| {
+            let slot = first.wrapping_add(k) % TABLES * TABLE;
+            let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
+            unsafe {
+                for at in 0..SRVS {
+                    let from = if at % 2 == 0 { f.depth } else { f.vectors };
+                    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: read_format(from.GetDesc().Format),
+                        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+                        },
+                    };
+                    device.CreateShaderResourceView(from, Some(&desc), cpu(at));
+                }
+                let texture = |resource: &ID3D12Resource, at: u32| {
+                    let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: resource.GetDesc().Format,
+                        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+                    };
+                    device.CreateUnorderedAccessView(resource, None::<&ID3D12Resource>, Some(&desc), cpu(at));
+                };
+                texture(if k == 0 { &self.dilated } else { &self.vectors }, SRVS);
+                let keys = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_UINT,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            FirstElement: 0,
+                            NumElements: self.render[0].max(1) * self.render[1].max(1),
+                            ..Default::default()
+                        },
+                    },
+                };
+                device.CreateUnorderedAccessView(&self.keys, None::<&ID3D12Resource>, Some(&keys), cpu(SRVS + 1));
+                for (l, level) in self.levels.iter().enumerate() {
+                    texture(level, SRVS + 2 + l as u32);
+                }
+                texture(&self.depth, TABLE - 1);
+            }
+            D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) }
+        });
+        unsafe {
+            let mut pass = |pass: usize, table: usize, level: usize, size: [u32; 2]| {
+                constants.level = level as u32;
+                list.SetPipelineState(&shared.pipelines[pass]);
+                list.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
+                list.SetComputeRootDescriptorTable(1, tables[table]);
+                list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+                let after: Vec<_> = post_pass_uavs(pass, level)
+                    .into_iter()
+                    .map(|target| {
+                        uav_barrier_for(match target {
+                            UavTarget::Dilated => &self.dilated,
+                            UavTarget::Keys => &self.keys,
+                            UavTarget::Level(l) => &self.levels[l],
+                        })
+                    })
+                    .collect();
+                if !after.is_empty() {
+                    list.ResourceBarrier(&after);
+                }
+            };
+            list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
+            list.SetComputeRootSignature(&shared.root);
+            pass(PREP, 0, 0, f.render);
+            pass(CLEAR, 0, 0, f.render);
+            pass(KEYS, 0, 0, f.render);
+            pass(SCATTER, 0, 0, f.render);
+            for l in 0..LEVELS {
+                pass(DOWN, 0, l, self.level_size[l + 1]);
+            }
+            for l in (0..LEVELS).rev() {
+                pass(UP, 0, l, self.level_size[l]);
+            }
+            let ours = [&self.depth, &self.vectors];
+            list.ResourceBarrier(&ours.map(|r| transition(r, HISTORY_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)));
+            pass(GUIDES, 1, 0, f.render);
+            list.ResourceBarrier(&ours.map(|r| transition(r, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, HISTORY_REST)));
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn interface_ready() -> bool {
     crate::host::host().is_some_and(|host| shared(&host.device).is_ok())
 }
@@ -708,7 +863,7 @@ fn post_pass_uavs(pass: usize, level: usize) -> Vec<UavTarget> {
         SCATTER => vec![UavTarget::Level(0)],
         DOWN if level < LEVELS => vec![UavTarget::Level(level + 1), UavTarget::Level(level)],
         UP if level < LEVELS => vec![UavTarget::Level(level), UavTarget::Level(level + 1)],
-        RESOLVE => vec![UavTarget::Keys, UavTarget::Level(0)],
+        RESOLVE | GUIDES => vec![UavTarget::Keys, UavTarget::Level(0)],
         _ => vec![],
     }
 }

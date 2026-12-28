@@ -263,6 +263,27 @@ pub(crate) fn entry_cache() -> bool {
     })
 }
 
+fn feed_lean_set() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !leila_core::switch::off("LEILA_FEED_LEAN");
+        if on {
+            tracing::info!("the title's writes: bytes no one wrote or no list reads are left alone (LEILA_FEED_LEAN)");
+        }
+        on
+    })
+}
+
+#[inline]
+pub(crate) fn feed_lean() -> bool {
+    feed_lean_set() != crate::flip::on(crate::flip::FEED_LEAN)
+}
+
+pub(crate) fn feed_lean_wanted() -> bool {
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    *WANTED.get_or_init(|| feed_lean_set() || crate::flip::switches(crate::flip::FEED_LEAN))
+}
+
 #[inline]
 pub(crate) fn wddm_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -369,7 +390,7 @@ pub(crate) fn arena_in_place() -> bool {
         let on = leila_core::switch::on("LEILA_ARENA_IN_PLACE");
         tracing::info!(on, "perf: streaming arena read in place (LEILA_ARENA_IN_PLACE)");
         on
-    })
+    }) || feed_lean()
 }
 
 #[cfg(test)]

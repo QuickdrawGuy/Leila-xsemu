@@ -2,9 +2,11 @@ import type { Fix, Gpu, Options, Status } from "./api";
 
 export type Target =
   | { to: "fix"; id: string }
-  | { to: "settings"; tab: string }
-  | { to: "help"; topic: string }
-  | { to: "check" | "driver" | "library" };
+  | { to: "settings"; tab: string; row?: string }
+  | { to: "controls"; pad?: boolean; row?: string }
+  | { to: "help"; topic?: string }
+  | { to: "play" | "library"; row?: string }
+  | { to: "check" | "driver" | "fixes" | "credits" | "theme" };
 
 export type Issue = { id: string; title: string; text: string; action: string; target: Target; shown?: (gpu?: Gpu | null) => boolean };
 export type NextStep = { text: string; action: string; target: Target };
@@ -20,7 +22,9 @@ export function fixOn(o: Options, fix: Fix) {
 const maybeRx6000 = (gpu?: Gpu | null) =>
   !gpu || gpu.vendor === "Other" || (gpu.vendor === "AMD" && !gpu.integrated && !/\bRX\s*(\d{3}\b|[579]\d{3})|vega/i.test(gpu.name));
 
-const ISSUES: Issue[] = [
+export const LOW_FPS: Target = { to: "settings", tab: "preset", row: "Performance preset" };
+
+export const ISSUES: Issue[] = [
   {
     id: "blurry",
     title: "The picture goes blurry for a moment",
@@ -47,7 +51,7 @@ const ISSUES: Issue[] = [
     title: "Low FPS",
     text: "Choose a lighter preset. Each one says what it gives up.",
     action: "See presets",
-    target: { to: "settings", tab: "preset" },
+    target: { to: "settings", tab: "preset", row: "Performance preset" },
   },
   {
     id: "first",

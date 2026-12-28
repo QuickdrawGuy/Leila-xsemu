@@ -136,6 +136,12 @@ fn compile(
     if to.ancestors().skip(1).take(2).filter_map(Path::file_name).any(|name| name == "sun-alpha") {
         command.arg("-DLEILA_SUN_ALPHA=1");
     }
+    if to.ancestors().skip(1).take(2).filter_map(Path::file_name).any(|name| name == "local-average") {
+        command.arg("-DLEILA_LOCAL_SHADOW_AVERAGE=1");
+    }
+    if to.ancestors().skip(1).take(2).filter_map(Path::file_name).any(|name| name == "lamp-tiles") {
+        command.arg("-DLEILA_LAMP_SHADOW_TILES=1");
+    }
     if sixteen_bit {
         command.arg("-enable-16bit-types");
     }
@@ -273,6 +279,8 @@ fn replacements() {
         let no_rt = source.lines().any(|line| line.trim() == "#include \"trace_shadow_rays.hlsli\"");
         let steady_gi = source.contains("#ifdef LEILA_GI_STEADY");
         let steady = out.join("gi-steady");
+        let local_average = source.contains("#ifdef LEILA_LOCAL_SHADOW_AVERAGE");
+        let lamp_tiles = source.contains("#ifdef LEILA_LAMP_SHADOW_TILES");
         let variants: Vec<(PathBuf, Option<u32>, &str, bool, bool)> = [
             (out.clone(), uses_layout.then_some(1_000_000), "-O3", false, false),
         ]
@@ -296,6 +304,17 @@ fn replacements() {
         .chain(uses_sun_alpha.then(|| (out.join("sun-alpha"), uses_layout.then_some(1_000_000), "-O3", false, false)))
         .chain((uses_sun_alpha && uses_layout).then(|| {
             (out.join("sun-alpha").join("heap-2097152"), Some(2_097_152), "-O3", false, false)
+        }))
+        .chain(
+            local_average
+                .then(|| (out.join("local-average"), uses_layout.then_some(1_000_000), "-O3", false, false)),
+        )
+        .chain((local_average && uses_layout).then(|| {
+            (out.join("local-average").join("heap-2097152"), Some(2_097_152), "-O3", false, false)
+        }))
+        .chain(lamp_tiles.then(|| (out.join("lamp-tiles"), uses_layout.then_some(1_000_000), "-O3", false, false)))
+        .chain((lamp_tiles && uses_layout).then(|| {
+            (out.join("lamp-tiles").join("heap-2097152"), Some(2_097_152), "-O3", false, false)
         }))
         .chain(no_rt.then(|| (out.join("no-rt"), uses_layout.then_some(1_000_000), "-O3", false, true)))
         .chain((no_rt && uses_layout).then(|| {

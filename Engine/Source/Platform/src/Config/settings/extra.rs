@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use crate::modules::gameinput::mouse;
+
 use super::State;
 use super::menu;
 
@@ -15,6 +17,25 @@ pub(super) struct Start {
     pub(super) store: Store,
     pub(super) values: &'static [(&'static str, &'static str)],
     pub(super) first: Option<&'static str>,
+}
+
+impl Start {
+    pub(super) fn all(&self) -> &'static [(&'static str, &'static str)] {
+        if self.key == "graphics_card" { cards() } else { self.values }
+    }
+}
+
+fn cards() -> &'static [(&'static str, &'static str)] {
+    static CARDS: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
+    CARDS.get_or_init(|| {
+        let mut list = vec![("", "menu.choice.auto")];
+        if !cfg!(test) {
+            for (numbers, name) in leila_gpu::cardpick::list() {
+                list.push((numbers.leak(), name.leak()));
+            }
+        }
+        list
+    })
 }
 
 const OFF_ON: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on")];
@@ -32,6 +53,12 @@ pub(super) const STARTS: &[Start] = &[
         store: Store::Controls,
         values: &[("1", "1"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1.25", "1.25"), ("1.5", "1.5"), ("2", "2"), ("3", "3")],
         first: Some("LEILA_MOUSE_SENS"),
+    },
+    Start {
+        key: "ads_sensitivity",
+        store: Store::Controls,
+        values: &[("1", "1"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1.25", "1.25"), ("1.5", "1.5"), ("2", "2")],
+        first: None,
     },
     Start { key: "invert_y", store: Store::Controls, values: OFF_ON, first: Some("LEILA_MOUSE_INVERT_Y") },
     Start { key: "wheel_invert", store: Store::Controls, values: OFF_ON, first: Some("LEILA_WHEEL_SCROLL_INVERT") },
@@ -102,7 +129,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "fg_backend",
         store: Store::Menu,
-        values: &[("ngx", "look.fg_backend.leila"), ("streamline", "Streamline")],
+        values: &[("ngx", "look.fg_backend.leila"), ("streamline", "NVIDIA Streamline")],
         first: Some("LEILA_FG_BACKEND"),
     },
     Start {
@@ -164,7 +191,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "stream_budget",
         store: Store::Menu,
-        values: &[("", "menu.value.default"), ("2000", "2000 MB"), ("3000", "3000 MB"), ("4000", "4000 MB"), ("5000", "5000 MB"), ("6000", "6000 MB")],
+        values: &[("", "menu.value.default"), ("2000", "2000 MB"), ("2500", "2500 MB"), ("3000", "3000 MB"), ("4000", "4000 MB"), ("5000", "5000 MB"), ("6000", "6000 MB")],
         first: Some("--stream-budget"),
     },
     Start {
@@ -182,7 +209,267 @@ pub(super) const STARTS: &[Start] = &[
         ],
         first: None,
     },
+    Start { key: "sharp_angles", store: Store::Menu, values: OFF_ON, first: Some("LEILA_ANISO_16") },
+    Start { key: "fast_textures", store: Store::Menu, values: OFF_ON, first: Some("LEILA_TEX_JOB_LIMITS") },
+    Start { key: "steady_light", store: Store::Menu, values: OFF_ON, first: Some("LEILA_GI_STEADY") },
+    Start { key: "leaf_shadows", store: Store::Menu, values: OFF_ON, first: Some("LEILA_SUN_ALPHA_FAR") },
+    Start { key: "closed_shadows", store: Store::Menu, values: OFF_ON, first: Some("LEILA_SHADOW_COVERAGE") },
+    Start {
+        key: "glass",
+        store: Store::Menu,
+        values: &[("0", "menu.value.default"), ("clean", "look.glass.clean"), ("soft", "look.glass.soft")],
+        first: Some("LEILA_ALPHA_RESOLVE_GRID"),
+    },
+    Start { key: "window_fence", store: Store::Menu, values: OFF_ON, first: Some("LEILA_WINDOW_FENCE") },
+    Start { key: "depth_of_field", store: Store::Menu, values: ON_OFF, first: Some("LEILA_DOF") },
+    Start { key: "rain", store: Store::Menu, values: OFF_ON, first: Some("LEILA_RAIN") },
+    Start {
+        key: "weather",
+        store: Store::Menu,
+        values: &[("0", "menu.choice.off"), ("classic", "look.weather.changing"), ("seasons", "look.weather.seasons")],
+        first: Some("LEILA_WEATHER"),
+    },
+    Start {
+        key: "dlss_model",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("J", "J"), ("K", "K"), ("L", "L"), ("M", "M"), ("E", "look.dlss.classic")],
+        first: Some("LEILA_DLSS_PRESET"),
+    },
+    Start { key: "clear_particles", store: Store::Menu, values: OFF_ON, first: Some("LEILA_DLSS_REACTIVE") },
+    Start { key: "menu_edges", store: Store::Menu, values: OFF_ON, first: Some("LEILA_HDR_FIXES") },
+    Start { key: "single_bars", store: Store::Menu, values: OFF_ON, first: Some("LEILA_ULTRAWIDE_LETTERBOX") },
+    Start { key: "memory_back", store: Store::Menu, values: OFF_ON, first: Some("LEILA_EVICT_IDLE") },
+    Start { key: "memory_ease", store: Store::Menu, values: OFF_ON, first: Some("LEILA_STREAM_PRESSURE") },
+    Start { key: "whole_world", store: Store::Menu, values: OFF_ON, first: Some("LEILA_GEOMETRY_WHOLE") },
+    Start { key: "light_shapes", store: Store::Menu, values: ON_OFF, first: Some("LEILA_MESH_LEAN") },
+    Start { key: "straight_to_card", store: Store::Menu, values: &[("1", "menu.choice.auto"), ("0", "menu.choice.off"), ("2", "look.card_way.new")], first: Some("LEILA_CARD_WINDOW") },
+    Start { key: "fsr_multi", store: Store::Menu, values: OFF_ON, first: Some("LEILA_FSR_MULTI") },
+    Start { key: "fg_even_steps", store: Store::Menu, values: OFF_ON, first: Some("LEILA_FG_EVEN_STEPS") },
+    Start { key: "graphics_card", store: Store::Menu, values: &[("", "menu.choice.auto")], first: Some("LEILA_GRAPHICS_CARD") },
+    Start { key: "cores_fit", store: Store::Menu, values: OFF_ON, first: Some("LEILA_CORES_FIT") },
+    Start { key: "card_uploads", store: Store::Menu, values: OFF_ON, first: Some("LEILA_CARD_UPLOADS") },
+    Start { key: "upload_order", store: Store::Menu, values: OFF_ON, first: Some("LEILA_COPIES_BEFORE_TILES") },
+    Start { key: "storage_held", store: Store::Menu, values: OFF_ON, first: Some("LEILA_STORAGE_HELD") },
+    Start { key: "lists_ahead", store: Store::Menu, values: OFF_ON, first: Some("LEILA_LISTS_AHEAD") },
+    Start { key: "late_unmap", store: Store::Menu, values: OFF_ON, first: Some("LEILA_LATE_UNMAP") },
+    Start { key: "volume_alias", store: Store::Menu, values: OFF_ON, first: Some("LEILA_VOLUME_ALIAS") },
+    Start { key: "card_tables", store: Store::Menu, values: OFF_ON, first: Some("LEILA_CARD_TABLES") },
+    Start {
+        key: "async_compute",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
+        first: Some("LEILA_ASYNC_COMPUTE"),
+    },
+    Start {
+        key: "fg_own_queue",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("compute", "menu.choice.on"), ("0", "menu.choice.off")],
+        first: Some("LEILA_FG_OFFLOAD"),
+    },
+    Start { key: "native_draws", store: Store::Menu, values: OFF_ON, first: Some("LEILA_NATIVE_DRAWS") },
+    Start {
+        key: "compare",
+        store: Store::Menu,
+        values: &[
+            ("0", "menu.choice.off"),
+            ("native", "look.compare.native"),
+            ("uploads", "look.compare.uploads"),
+            ("ahead", "look.compare.ahead"),
+            ("cleanup", "look.compare.cleanup"),
+            ("storage", "look.compare.storage"),
+            ("draws", "look.compare.draws"),
+        ],
+        first: Some("LEILA_COMPARE"),
+    },
+    Start { key: "hair_shadows", store: Store::Menu, values: OFF_ON, first: Some("LEILA_HAIR_TILE_SHADOWS") },
+    Start { key: "small_text", store: Store::Menu, values: OFF_ON, first: Some("LEILA_PLANE_AREA") },
+    Start { key: "hdr", store: Store::Menu, values: OFF_ON, first: Some("LEILA_HDR") },
+    Start {
+        key: "hdr_brightness",
+        store: Store::Menu,
+        values: &[
+            ("150", "150"),
+            ("80", "80"),
+            ("100", "100"),
+            ("120", "120"),
+            ("180", "180"),
+            ("200", "200"),
+            ("250", "250"),
+            ("300", "300"),
+            ("400", "400"),
+            ("500", "500"),
+        ],
+        first: Some("LEILA_HDR_PAPER_WHITE"),
+    },
+    Start {
+        key: "kept_textures",
+        store: Store::Menu,
+        values: &[("", "menu.choice.auto"), ("128", "128 MB"), ("256", "256 MB"), ("512", "512 MB")],
+        first: Some("LEILA_KEPT_MIPS_MB"),
+    },
+    Start { key: "hudless", store: Store::Menu, values: ON_OFF, first: Some("LEILA_FG_HUDLESS") },
+    Start { key: "skip_intro", store: Store::Menu, values: OFF_ON, first: Some("LEILA_SKIP_INTRO") },
+    Start { key: "room_echo", store: Store::Menu, values: ON_OFF, first: Some("LEILA_DSP_REVERB") },
+    Start { key: "discord", store: Store::Menu, values: OFF_ON, first: Some("LEILA_DISCORD") },
+    Start { key: "mod_menu", store: Store::Menu, values: ON_OFF, first: Some("LEILA_MOD_MENU") },
+    Start { key: "long_loads", store: Store::Menu, values: OFF_ON, first: Some("LEILA_TITLE_WATCHDOG") },
+    Start {
+        key: "touchpad",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("map", "look.touchpad.map"), ("split", "look.touchpad.split"), ("off", "menu.choice.off")],
+        first: Some("LEILA_DS_TOUCHPAD"),
+    },
+    Start {
+        key: "effect_wait",
+        store: Store::Menu,
+        values: &[("", "menu.choice.off"), ("2", "2 ms"), ("4", "4 ms"), ("8", "8 ms"), ("12", "12 ms"), ("16", "16 ms")],
+        first: Some("LEILA_PIPELINE_WAIT_MS"),
+    },
+    Start {
+        key: "processor",
+        store: Store::Menu,
+        values: &[("fast", "look.processor.fast"), ("together", "look.processor.together")],
+        first: Some("LEILA_CORES"),
+    },
+    Start { key: "keyboard_mouse", store: Store::Menu, values: ON_OFF, first: Some("LEILA_KEYBOARD_MOUSE") },
+    Start { key: "ds_speaker", store: Store::Menu, values: OFF_ON, first: Some("LEILA_DS_SPEAKER") },
+    Start {
+        key: "ds_speaker_volume",
+        store: Store::Menu,
+        values: &[("75", "75%"), ("25", "25%"), ("50", "50%"), ("100", "100%")],
+        first: Some("LEILA_DS_SPEAKER_VOLUME"),
+    },
+    Start { key: "ds_speaker_radio", store: Store::Menu, values: ON_OFF, first: Some("LEILA_DS_SPEAKER_RADIO") },
+    Start { key: "pad_lights", store: Store::Menu, values: OFF_ON, first: Some("LEILA_PAD_LIGHTS") },
+    Start { key: "photo_pictures", store: Store::Menu, values: OFF_ON, first: Some("LEILA_PHOTO_FOLDER") },
+    Start { key: "shader_bar", store: Store::Menu, values: ON_OFF, first: Some("LEILA_SHADER_BAR") },
 ];
+
+pub(super) const PICTURE: &[&str] = &[
+    "sharp_angles",
+    "fast_textures",
+    "steady_light",
+    "leaf_shadows",
+    "closed_shadows",
+    "glass",
+    "window_fence",
+    "depth_of_field",
+    "rain",
+    "weather",
+    "dlss_model",
+    "clear_particles",
+    "menu_edges",
+    "single_bars",
+    "memory_back",
+    "memory_ease",
+    "whole_world",
+    "light_shapes",
+    "straight_to_card",
+    "fsr_multi",
+    "fg_even_steps",
+    "graphics_card",
+    "cores_fit",
+    "card_uploads",
+    "upload_order",
+    "storage_held",
+    "lists_ahead",
+    "late_unmap",
+    "volume_alias",
+    "card_tables",
+    "async_compute",
+    "fg_own_queue",
+    "native_draws",
+    "compare",
+    "hair_shadows",
+    "small_text",
+    "hdr",
+    "hdr_brightness",
+    "kept_textures",
+    "hudless",
+    "skip_intro",
+    "room_echo",
+    "discord",
+    "mod_menu",
+    "long_loads",
+    "touchpad",
+    "effect_wait",
+    "processor",
+    "keyboard_mouse",
+    "ds_speaker",
+    "ds_speaker_volume",
+    "ds_speaker_radio",
+    "pad_lights",
+    "photo_pictures",
+    "shader_bar",
+];
+
+pub(super) fn why_not(s: &State, i: usize) -> Option<&'static str> {
+    let hdr = || leila_gpu::hdr::hdr_enabled() || start("hdr").is_some_and(|i| current(s, i) == 1);
+    match STARTS[i].key {
+        "dlss_model" | "clear_particles" if !leila_gpu::dlss::offered() => Some("look.why.rtx"),
+        "mfg_unlocker" | "fg_backend" if !leila_gpu::nvidia_card() => Some("look.why.nvidia"),
+        "mfg_unlocker" | "fg_backend" if leila_gpu::dlssfg::needs_newer_rtx() => Some("look.why.frames_dlss"),
+        "graphics_card" if STARTS[i].all().len() < 3 => Some("look.why.one_card"),
+        "cores_fit" if start("processor").is_some_and(|i| seen(s, i) == 1) => Some("look.why.cores_together"),
+        "card_uploads" if !leila_gpu::card_writes_offered() => Some("look.why.direct"),
+        "late_unmap" if few_cores() => Some("look.why.six_cores"),
+        "volume_alias" if !leila_gpu::radeon_card() => Some("look.why.any_radeon"),
+        "card_tables" if leila_gpu::card_writes_offered() => Some("look.why.not_needed"),
+        "closed_shadows" if !leila_gpu::shadow_coverage_offered() => Some("look.why.card"),
+        "whole_world" if !leila_gpu::geometry_whole_offered() => Some("look.why.big_card"),
+        "hdr_brightness" | "menu_edges" if !hdr() => Some("look.why.hdr"),
+        "single_bars" if !leila_gpu::vrs::ultrawide() => Some("look.why.wide"),
+        "panel_view" if leila_gpu::overlay::perf::size() == leila_gpu::overlay::perf::Size::Off => Some("look.why.panel"),
+        "ds_speaker_volume" | "ds_speaker_radio" if start("ds_speaker").is_some_and(|i| seen(s, i) == 0) => Some("look.why.speaker"),
+        "discord" if std::env::var_os("LEILA_DISCORD_APP_ID").is_none() => Some("look.why.launcher"),
+        _ => None,
+    }
+}
+
+fn few_cores() -> bool {
+    crate::modules::placement::physical_cores().is_some_and(|n| n < 6)
+}
+
+pub(super) fn blocked(s: &State, i: usize) -> Option<&'static str> {
+    why_not(s, i).filter(|_| current(s, i) == default_of(&STARTS[i]))
+}
+
+pub(super) fn left_out(i: usize) -> bool {
+    super::NOT_IN_SAFE_PICTURE.contains(&STARTS[i].key) && super::safe_picture()
+}
+
+pub(super) fn seen(s: &State, i: usize) -> usize {
+    if PICTURE.contains(&STARTS[i].key) && fixed(i) {
+        chosen(&STARTS[i], |var| std::env::var(var).ok())
+    } else {
+        current(s, i)
+    }
+}
+
+fn chosen(o: &Start, read: impl Fn(&str) -> Option<String>) -> usize {
+    let value = |var: &str| read(var).map(|v| v.trim().to_ascii_lowercase()).unwrap_or_default();
+    let on = |v: &str| matches!(v, "1" | "on" | "true" | "yes");
+    let now = value(o.first.unwrap_or_default());
+    match o.key {
+        "glass" if on(&value("LEILA_ALPHA_RESOLVE_SOFT")) => 2,
+        "depth_of_field" | "hudless" | "room_echo" | "mod_menu" | "long_loads" | "keyboard_mouse" | "ds_speaker_radio" | "shader_bar" => {
+            usize::from(now == "0")
+        }
+        "straight_to_card" if !matches!(now.as_str(), "0" | "off" | "false" | "no") && value("LEILA_HEAP_DIRECT") == "2" => 2,
+        "light_shapes" | "straight_to_card" => usize::from(matches!(now.as_str(), "0" | "off" | "false" | "no")),
+        "fast_textures" => usize::from(!matches!(now.as_str(), "" | "0" | "off" | "false" | "100")),
+        "hdr_brightness" | "kept_textures" | "effect_wait" | "ds_speaker_volume" => nearest(o, &now).unwrap_or(0),
+        "weather" | "dlss_model" | "touchpad" | "processor" | "graphics_card" | "async_compute" | "fg_own_queue" | "compare" => o.all().iter().position(|(v, _)| v.eq_ignore_ascii_case(&now)).unwrap_or(0),
+        _ => usize::from(on(&now)),
+    }
+}
+
+fn nearest(o: &Start, value: &str) -> Option<usize> {
+    let number = |v: &str| v.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+    let wanted = number(value)?;
+    let listed = o.all().iter().enumerate().filter_map(|(i, (v, _))| Some((i, (number(v)? - wanted).abs())));
+    listed.min_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(i, _)| i)
+}
 
 pub(super) fn start(key: &str) -> Option<usize> {
     STARTS.iter().position(|s| s.key == key)
@@ -193,12 +480,11 @@ pub(super) fn name(text: &'static str) -> &'static str {
 }
 
 fn controls_path() -> PathBuf {
-    let mut places = Vec::new();
-    if let Ok(p) = std::env::var("LEILA_CONTROLS_INI")
-        && !p.trim().is_empty()
-    {
-        places.push(PathBuf::from(p.trim()));
+    if let Some(live) = mouse::live_path() {
+        return live;
     }
+    let explicit = std::env::var("LEILA_CONTROLS_INI").ok().map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()).map(PathBuf::from);
+    let mut places: Vec<PathBuf> = explicit.iter().cloned().collect();
     let exe = std::env::current_exe().ok();
     if let Some(root) = exe.as_deref().and_then(|e| e.parent()).and_then(|p| p.parent()) {
         places.push(root.join("controls.ini"));
@@ -209,7 +495,11 @@ fn controls_path() -> PathBuf {
     if let Ok(cwd) = std::env::current_dir() {
         places.push(cwd.join("controls.ini"));
     }
-    places.into_iter().find(|p| p.is_file()).or(beside).unwrap_or_else(|| PathBuf::from("controls.ini"))
+    first_or_named(places, explicit).or(beside).unwrap_or_else(|| PathBuf::from("controls.ini"))
+}
+
+fn first_or_named(places: Vec<PathBuf>, named: Option<PathBuf>) -> Option<PathBuf> {
+    places.into_iter().find(|p| p.is_file()).or(named)
 }
 
 fn controls_value(key: &str) -> Option<String> {
@@ -225,7 +515,9 @@ fn controls_value_in(text: &str, key: &str) -> Option<String> {
 }
 
 fn set_controls_value(key: &str, to: &str) -> std::io::Result<()> {
-    set_controls_value_at(&controls_path(), key, to)
+    set_controls_value_at(&controls_path(), key, to)?;
+    mouse::note_written(key, to);
+    Ok(())
 }
 
 fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io::Result<()> {
@@ -254,6 +546,9 @@ fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io
     if !found {
         out.push(format!("{key} = {to}"));
     }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
     std::fs::write(path, out.join("\r\n") + "\r\n")
 }
 
@@ -268,21 +563,47 @@ pub(super) fn current(s: &State, i: usize) -> usize {
     if o.key == "panel_view" {
         return usize::from(leila_gpu::overlay::perf::size() == leila_gpu::overlay::perf::Size::Medium);
     }
+    if o.key == "ads_sensitivity" {
+        return nearest(o, &mouse::ads_sensitivity().to_string()).unwrap_or_else(|| default_of(o));
+    }
     let kept = match o.store {
         Store::Menu => menu::value(s, o.key),
         Store::Controls => controls_value(o.key),
     };
-    kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or_else(|| default_of(o))
+    let Some(kept) = kept else { return default_of(o) };
+    let near = || if matches!(o.key, "hdr_brightness" | "kept_textures" | "effect_wait" | "ds_speaker_volume") { nearest(o, &kept) } else { None };
+    o.all().iter().position(|(v, _)| *v == kept).or_else(near).unwrap_or_else(|| default_of(o))
 }
 
-fn default_of(o: &Start) -> usize {
-    if o.key == "panel_scale" { o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0) } else { 0 }
+pub(super) fn default_of(o: &Start) -> usize {
+    if o.key == "panel_scale" { o.all().iter().position(|(v, _)| *v == "100").unwrap_or(0) } else { 0 }
+}
+
+fn reset_of(o: &Start, launcher: bool, dlss_frames: bool) -> usize {
+    let own = match o.key {
+        "display_mode" if launcher => "borderless",
+        "fg_backend" if launcher && dlss_frames => "streamline",
+        "discord" if launcher => "1",
+        _ => return default_of(o),
+    };
+    o.all().iter().position(|(v, _)| *v == own).unwrap_or_else(|| default_of(o))
+}
+
+pub(super) fn reset(s: &mut State, i: usize, launcher: bool) {
+    let o = &STARTS[i];
+    if fixed(i) || o.key == "graphics_preset" {
+        return;
+    }
+    let to = reset_of(o, launcher, leila_gpu::dlssfg::offers(1));
+    if current(s, i) != to {
+        set(s, i, to);
+    }
 }
 
 pub(super) fn fixed(i: usize) -> bool {
     match STARTS[i].first {
         Some(first) if first.starts_with("--") => std::env::args().any(|a| a == first || a.starts_with(&format!("{first}="))),
-        Some(var) => env_chooses(std::env::var_os(var).as_deref()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
+        Some(var) => env_chooses(std::env::var_os(var).as_deref()) && !is_set_by_menu(var) && !launchers_own(var),
         None => false,
     }
 }
@@ -291,18 +612,33 @@ pub fn env_chooses(value: Option<&std::ffi::OsStr>) -> bool {
     value.and_then(|v| v.to_str()).is_some_and(|v| !v.trim().is_empty())
 }
 
+pub fn launchers_own(var: &str) -> bool {
+    matches!(var, "LEILA_GRAPHICS_CARD" | "LEILA_ASYNC_COMPUTE" | "LEILA_ASYNC_COMPUTE_FEATURES" | "LEILA_FG_OFFLOAD")
+        && std::env::var("LEILA_LAUNCHER").is_ok_and(|v| v.trim() == "1")
+}
+
 static SET_BY_MENU: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
 pub fn set_by_menu(var: &'static str) {
     SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).push(var);
 }
 
+pub(super) fn is_set_by_menu(var: &str) -> bool {
+    SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|set| *set == var)
+}
+
+pub(super) fn compare_once(s: &mut State) {
+    if is_set_by_menu("LEILA_COMPARE") {
+        menu::set_value(s, "compare", Some("0"));
+    }
+}
+
 pub(super) fn set(s: &mut State, i: usize, to: usize) {
     let o = &STARTS[i];
-    let value = o.values[to].0;
+    let value = o.all()[to].0;
     if o.key == "panel_shown" {
         leila_gpu::overlay::perf::set_size(leila_gpu::overlay::perf::Size::of(to as u32));
-        leila_core::say!("settings       menu: panel_shown -> {}", name(o.values[to].1));
+        leila_core::say!("settings       menu: panel_shown -> {}", name(o.all()[to].1));
         return;
     }
     if o.key == "panel_view" {
@@ -313,6 +649,11 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         return;
     }
     match o.store {
+        Store::Controls if o.key == "ads_sensitivity" => {
+            if let Err(e) = mouse::set_ads_sensitivity(value.parse().unwrap_or(1.0)) {
+                leila_core::say!("settings       menu: controls.ini not written ({e})");
+            }
+        }
         Store::Menu => menu::set_value(s, o.key, (to != default_of(o) && !value.is_empty()).then_some(value)),
         Store::Controls => {
             if let Err(e) = set_controls_value(o.key, value) {
@@ -322,41 +663,46 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     }
     if o.key.starts_with("panel_") {
         leila_gpu::overlay::panels::set(o.key, value);
-        leila_core::say!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
+        leila_core::say!("settings       menu: {} -> {}", o.key, name(o.all()[to].1));
         return;
     }
     if o.key == "display_mode" {
         let now = leila_gpu::set_borderless(value == "borderless");
-        leila_core::say!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
+        leila_core::say!("settings       menu: display_mode -> {}{}", name(o.all()[to].1), if now { "" } else { " at the next start" });
         return;
     }
     if o.key == "ds_trigger_strength" {
         crate::modules::gameinput::set_dualsense_trigger_intensity(value);
-        leila_core::say!("settings       menu: ds_trigger_strength -> {}", name(o.values[to].1));
+        leila_core::say!("settings       menu: ds_trigger_strength -> {}", name(o.all()[to].1));
         return;
     }
     if o.key == "ds_lightbar" {
         crate::modules::gameinput::set_dualsense_lightbar((value != "dynamic").then_some(value));
-        leila_core::say!("settings       menu: ds_lightbar -> {}", name(o.values[to].1));
+        leila_core::say!("settings       menu: ds_lightbar -> {}", name(o.all()[to].1));
         return;
     }
     if o.key == "ds_haptics" {
         let now = crate::modules::gameinput::set_dualsense_haptics(value);
         leila_core::say!(
             "settings       menu: ds_haptics -> {}{}",
-            name(o.values[to].1),
+            name(o.all()[to].1),
             if now { "" } else { " at the next start" }
         );
+        return;
+    }
+    if o.key == "ds_speaker_volume" {
+        let now = crate::modules::gameinput::set_dualsense_speaker_volume(value.parse().unwrap_or(75));
+        leila_core::say!("settings       menu: ds_speaker_volume -> {}{}", name(o.all()[to].1), if now { "" } else { " at the next start" });
         return;
     }
     if o.key == "haptics_gain" {
         if let Ok(db) = value.parse::<f32>() {
             crate::modules::gameinput::set_dualsense_haptics_gain_db(db);
         }
-        leila_core::say!("settings       menu: haptics_gain -> {}", name(o.values[to].1));
+        leila_core::say!("settings       menu: haptics_gain -> {}", name(o.all()[to].1));
         return;
     }
-    leila_core::say!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
+    leila_core::say!("settings       menu: {} at the next start -> {}", o.key, name(o.all()[to].1));
 }
 
 pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
@@ -368,12 +714,12 @@ pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
     }
     let o = &STARTS[i];
     let wanted = if borderless { "borderless" } else { "windowed" };
-    let to = o.values.iter().position(|(v, _)| *v == wanted).unwrap_or(0);
+    let to = o.all().iter().position(|(v, _)| *v == wanted).unwrap_or(0);
     if current(s, i) == to {
         return;
     }
-    menu::set_value(s, o.key, (to != 0).then_some(o.values[to].0));
-    leila_core::say!("settings       Alt+Enter: display_mode -> {} (kept for the next start)", name(o.values[to].1));
+    menu::set_value(s, o.key, (to != 0).then_some(o.all()[to].0));
+    leila_core::say!("settings       Alt+Enter: display_mode -> {} (kept for the next start)", name(o.all()[to].1));
 }
 
 const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[
@@ -574,6 +920,31 @@ mod tests {
     }
 
     #[test]
+    fn a_new_controls_file_goes_where_the_launcher_looks() {
+        let dir = std::env::temp_dir().join(format!("leila-controls-place-{}", std::process::id()));
+        let named = dir.join("data").join("controls.ini");
+        let other = dir.join("controls.ini");
+        std::fs::create_dir_all(&dir).unwrap();
+        let places = || vec![named.clone(), other.clone()];
+        assert_eq!(first_or_named(places(), Some(named.clone())), Some(named.clone()));
+        assert_eq!(first_or_named(vec![other.clone()], None), None);
+        set_controls_value_at(&named, "invert_y", "1").unwrap();
+        assert_eq!(controls_value_at(&named, "invert_y").as_deref(), Some("1"));
+        std::fs::remove_file(&named).unwrap();
+        std::fs::write(&other, "").unwrap();
+        assert_eq!(first_or_named(places(), Some(named.clone())), Some(other.clone()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_aim_speed_row_shows_the_closest_of_its_values() {
+        let aim = &STARTS[start("ads_sensitivity").expect("ads_sensitivity")];
+        for (is, shown) in [("1", "1"), ("0.5", "0.5"), ("0.6", "0.5"), ("0.1", "0.25"), ("2", "2"), ("1.4", "1.5")] {
+            assert_eq!(nearest(aim, is).map(|i| aim.values[i].0), Some(shown), "{is}");
+        }
+    }
+
+    #[test]
     fn heap_line_says_the_size_and_nothing_without_an_nvidia_driver() {
         assert_eq!(heap_line(None), None);
         assert_eq!(
@@ -694,6 +1065,45 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_puts_back_what_the_launcher_resets_to() {
+        let text = |key: &str, launcher, frames| {
+            let o = &STARTS[start(key).expect(key)];
+            o.values[reset_of(o, launcher, frames)].0
+        };
+        assert_eq!((text("display_mode", true, false), text("display_mode", false, false)), ("borderless", "windowed"));
+        assert_eq!((text("fg_backend", true, true), text("fg_backend", true, false), text("fg_backend", false, true)), ("streamline", "ngx", "ngx"));
+        for launcher in [false, true] {
+            assert_eq!(text("panel_scale", launcher, true), "100");
+            for key in PICTURE.iter().filter(|key| !matches!(**key, "display_mode" | "discord")) {
+                let o = &STARTS[start(key).expect(key)];
+                assert_eq!(reset_of(o, launcher, true), 0, "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_reset_is_kept_for_the_next_start() {
+        let dir = std::env::temp_dir().join(format!("leila-extra-reset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        std::fs::write(dir.join("menu_style.ini"), "rain = 1\nweather = seasons\npanel_scale = 50\ntext = large\n").unwrap();
+        let mut s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        for key in ["rain", "weather", "panel_scale", "graphics_preset"] {
+            reset(&mut s, start(key).expect(key), true);
+        }
+        let file = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(file, "text = large\n");
+    }
+
+    #[test]
     fn a_controls_row_shows_the_value_the_game_reads() {
         let text = "\u{FEFF}sensitivity = 2\ninvert_y = 1\nINVERT_Y = 0\nwheel_invert = 1\nwheel_invert =\n";
         assert_eq!(controls_value_in(text, "sensitivity").as_deref(), Some("2"));
@@ -710,6 +1120,55 @@ mod tests {
         for &(v, name) in &card.values[1..] {
             assert_eq!(name, format!("{v} MB"));
         }
+    }
+
+    #[test]
+    fn a_picture_option_has_its_texts_and_shows_what_was_chosen_outside() {
+        for key in PICTURE {
+            let o = &STARTS[start(key).expect(key)];
+            assert!(o.first.is_some() && o.store == Store::Menu, "{key}");
+            for text in ["label", "about"] {
+                assert!(leila_core::i18n::lookup(&format!("look.start.{key}.{text}")).is_some(), "{key}.{text}");
+            }
+        }
+        let seen = |key: &str, set: &[(&str, &str)]| {
+            chosen(&STARTS[start(key).unwrap()], |var| {
+                set.iter().find(|(k, _)| *k == var).map(|(_, v)| (*v).to_owned())
+            })
+        };
+        assert_eq!(seen("sharp_angles", &[("LEILA_ANISO_16", "1")]), 1);
+        assert_eq!(seen("sharp_angles", &[("LEILA_ANISO_16", "0")]), 0);
+        assert_eq!(seen("fast_textures", &[("LEILA_TEX_JOB_LIMITS", "auto")]), 1);
+        assert_eq!(seen("depth_of_field", &[("LEILA_DOF", "0")]), 1);
+        assert_eq!(seen("light_shapes", &[("LEILA_MESH_LEAN", "0")]), 1);
+        assert_eq!(seen("light_shapes", &[("LEILA_MESH_LEAN", "1")]), 0);
+        assert_eq!(seen("straight_to_card", &[("LEILA_CARD_WINDOW", "off")]), 1);
+        assert_eq!(seen("straight_to_card", &[("LEILA_CARD_WINDOW", "auto")]), 0);
+        assert_eq!(seen("straight_to_card", &[("LEILA_CARD_WINDOW", "auto"), ("LEILA_HEAP_DIRECT", "2")]), 2);
+        assert_eq!(seen("straight_to_card", &[("LEILA_CARD_WINDOW", "0"), ("LEILA_HEAP_DIRECT", "2")]), 1);
+        assert_eq!(seen("glass", &[("LEILA_ALPHA_RESOLVE_GRID", "1")]), 1);
+        assert_eq!(seen("glass", &[("LEILA_ALPHA_RESOLVE_GRID", "1"), ("LEILA_ALPHA_RESOLVE_SOFT", "1")]), 2);
+        assert_eq!(seen("weather", &[("LEILA_WEATHER", "seasons")]), 2);
+        assert_eq!(seen("dlss_model", &[("LEILA_DLSS_PRESET", "K")]), 2);
+        assert_eq!(seen("hdr_brightness", &[("LEILA_HDR_PAPER_WHITE", "210")]), 5);
+        assert_eq!(seen("kept_textures", &[("LEILA_KEPT_MIPS_MB", "512")]), 3);
+        assert_eq!(seen("hdr", &[("LEILA_HDR", "1")]), 1);
+        assert_eq!(seen("hudless", &[("LEILA_FG_HUDLESS", "0")]), 1);
+        assert_eq!(seen("long_loads", &[("LEILA_TITLE_WATCHDOG", "0")]), 1);
+        assert_eq!(seen("processor", &[("LEILA_CORES", "together")]), 1);
+        assert_eq!(seen("touchpad", &[("LEILA_DS_TOUCHPAD", "split")]), 2);
+        assert_eq!(seen("effect_wait", &[("LEILA_PIPELINE_WAIT_MS", "7")]), 3);
+        assert_eq!(seen("fsr_multi", &[("LEILA_FSR_MULTI", "1")]), 1);
+        assert_eq!(seen("fg_even_steps", &[("LEILA_FG_EVEN_STEPS", "0")]), 0);
+        assert_eq!(seen("cores_fit", &[("LEILA_CORES_FIT", "1")]), 1);
+        assert_eq!(seen("graphics_card", &[("LEILA_GRAPHICS_CARD", "ffff:ffff")]), 0);
+        assert_eq!(seen("async_compute", &[("LEILA_ASYNC_COMPUTE", "0")]), 2);
+        assert_eq!(seen("fg_own_queue", &[("LEILA_FG_OFFLOAD", "compute")]), 1);
+        assert_eq!(seen("fg_own_queue", &[("LEILA_FG_OFFLOAD", "auto")]), 0);
+        assert_eq!(seen("compare", &[("LEILA_COMPARE", "uploads")]), 2);
+        assert_eq!(seen("window_fence", &[("LEILA_WINDOW_FENCE", "1")]), 1);
+        assert_eq!(seen("upload_order", &[("LEILA_COPIES_BEFORE_TILES", "1")]), 1);
+        assert_eq!(seen("native_draws", &[("LEILA_NATIVE_DRAWS", "1")]), 1);
     }
 
     #[test]

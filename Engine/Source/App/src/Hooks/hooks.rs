@@ -224,7 +224,7 @@ pub(crate) fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -
     total.next_multiple_of(2 << 20) as u32
 }
 
-const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+pub(crate) const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 const SETTINGS_COPY: u32 = 0x01d7_0b98;
 const STOCK_SETTINGS_COPY: &str = "9d8829e6720f7624fd7004b8905ccfd6e1d9c6610ec186100f8350e091344038";
@@ -458,7 +458,9 @@ fn parse_alias_pages(raw: &str) -> Option<u32> {
 }
 
 fn alias_pages() -> u32 {
-    let Ok(raw) = std::env::var("LEILA_ALIAS_PAGES") else { return ALIAS_PAGES_DEFAULT };
+    let Ok(raw) = std::env::var("LEILA_ALIAS_PAGES") else {
+        return if leila_gpu::rrraw::requested() { 0xFFFF } else { ALIAS_PAGES_DEFAULT };
+    };
     match parse_alias_pages(&raw) {
         Some(n) => n,
         None => {
@@ -1691,11 +1693,18 @@ pub fn descriptor_tables(blake3_hex: &str, base: usize) {
         ("descriptor_table_fill", table_filled_gfx as *const () as usize),
         ("cctx_descriptor_table_fill_impl", table_filled_compute as *const () as usize),
     ];
+    let mut placed = 0;
     for (((name, hook), f), original) in fills.into_iter().zip(&tables.fills).zip(&TABLE_FILLS) {
         match unsafe { leila_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (descriptor tables)", f.rva),
+            Ok(()) => {
+                placed += 1;
+                tracing::debug!("hook: {name} at title+{:#x} (descriptor tables)", f.rva);
+            }
             Err(e) => tracing::error!("hook: {name} at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
         }
+    }
+    if placed == TABLE_FILLS.len() {
+        leila_hle::nativedraws::known();
     }
 }
 
@@ -2289,11 +2298,11 @@ pub fn turn_limit(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: none for this build (turn limit): the motion vectors of fast turns stay short");
         return;
     };
-    if !leila_core::switch::on("LEILA_TURN_FIX") {
-        tracing::debug!("hook: the title's limit on the camera's turn between frames is left (LEILA_TURN_FIX is off)");
+    if !leila_hle::settings::start_on("turn_fix") {
+        tracing::debug!("hook: the title's limit on the camera's turn between frames is left (turn_fix is off)");
         return;
     }
-    tracing::info!("hook: LEILA_TURN_FIX=1: taking out the title's camera turn limit");
+    tracing::info!("hook: turn_fix is on: taking out the title's camera turn limit");
     match unsafe { leila_loader::patch(base + l.rva, l.old, l.new) } {
         Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
         Err(e) => tracing::warn!("hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short", l.rva),

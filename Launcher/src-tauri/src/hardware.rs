@@ -1,3 +1,4 @@
+use crate::best::{self, Wish};
 use crate::config::{Config, Options};
 use crate::presets;
 use crate::system::{Specs, Storage};
@@ -294,6 +295,12 @@ fn intel_igpu(gpu: &crate::system::Gpu, cpu: &str) -> Option<IntelI> {
     None
 }
 
+pub fn xess_frames_card(gpu: &crate::system::Gpu) -> bool {
+    let name = gpu.name.to_ascii_uppercase();
+    gpu.vendor != "Intel"
+        || !(INTEL_IGPU_XE_IDS.contains(&gpu.device_id) || ["IRIS", "UHD", "HD GRAPHICS"].iter().any(|old| name.contains(old)))
+}
+
 fn intel_igpu_card_name(name: &str, kind: IntelI) -> &'static str {
     match kind {
         IntelI::Arc => {
@@ -530,38 +537,112 @@ pub fn facts(pc: &Pc) -> presets::Facts {
         video_memory_gb: (pc.vram > 0).then_some(pc.vram),
         rtx_series: series,
         slow_processor: slow_cpu(pc),
+        power: power(&pc.gpu, pc.laptop),
+        arc: pc.gpu.starts_with("Arc"),
+        no_start: pc.no_barriers || card_for(pc).is_some_and(lacks_something),
+        screen: (0, 0),
     }
 }
 
 pub fn facts_of(specs: &Specs) -> presets::Facts {
     let pc = detect(specs);
     let gpu = specs.gpu.as_ref();
+    let known = power(&pc.gpu, pc.laptop);
     presets::Facts {
+        power: if pc.gpu == "Other" { gpu.map_or(known, |g| power(&g.name, pc.laptop)) } else { known },
+        arc: pc.gpu.starts_with("Arc") || gpu.is_some_and(crate::launch::intel_arc),
         memory_gb: ((specs.ram_mb + 512) / 1024) as u32,
         video_memory_gb: gpu.map(|g| ((g.vram_mb + 512) / 1024) as u32).filter(|&v| v > 0),
         rtx_series: gpu.and_then(crate::system::rtx_series),
         slow_processor: slow_cpu(&pc) && (specs.cores > 0 || specs.threads <= 8),
+        no_start: pc.no_barriers || gpu.is_some_and(|g| crate::system::lacks_enhanced_barriers(g) || g.rdna1()),
         ..facts(&pc)
     }
 }
 
-fn lighter(id: &str) -> &'static str {
-    match id {
-        presets::START => "performance",
-        "console" => "low-memory",
-        _ => "very-low-memory",
+pub fn facts_here(specs: &Specs) -> presets::Facts {
+    presets::Facts { screen: crate::system::screen(), ..facts_of(specs) }
+}
+
+pub fn card_name(specs: &Specs) -> String {
+    let raw = specs.gpu.as_ref().map(|g| g.name.replace("(TM)", "").replace("(R)", "")).unwrap_or_default();
+    let words: Vec<&str> = raw.split_whitespace().filter(|w| !["NVIDIA", "AMD", "INTEL", "GEFORCE", "GPU"].contains(&w.to_uppercase().as_str())).collect();
+    let words = if words.len() > 2 && words[0] == "Radeon" && words[1] == "RX" { &words[1..] } else { &words[..] };
+    words.join(" ")
+}
+
+fn power(name: &str, laptop: bool) -> u32 {
+    let name = name.to_ascii_uppercase();
+    let model = |prefix: &str| {
+        let number = crate::system::number_after(&name, prefix)?;
+        let digits = number.to_string();
+        let rest = name[name.find(prefix)?..].split_once(&digits)?.1.trim_start().to_string();
+        Some((number, rest))
+    };
+    let arc = name.contains("ARC").then(|| {
+        name.split(|c: char| !c.is_ascii_alphanumeric()).find_map(|w| {
+            let number = w.get(1..4).filter(|_| w.starts_with(['A', 'B']))?.parse::<u32>().ok()?;
+            Some((w.starts_with('B'), number, w.ends_with('M')))
+        })
+    });
+    let (class, mobile) = if let Some((number, rest)) = model("RTX") {
+        let (ti, better) = (rest.starts_with("TI"), rest.contains("SUPER"));
+        let class = match number {
+            2050 | 3050 => 1,
+            2060 | 2070 | 3060 if !ti => 2,
+            4050 | 5050 => 2,
+            2080 | 3060 | 3070 | 4060 | 5060 => 3,
+            3080 | 3090 | 5070 if !(ti && number == 5070) => 4,
+            4070 if !(ti && better) => 4,
+            4070 | 4080 | 5070 | 5080 => 5,
+            4090 | 5090 => 6,
+            _ => 0,
+        };
+        (class, false)
+    } else if name.contains("GTX") {
+        (1, false)
+    } else if let Some((number, rest)) = model("RX") {
+        let xt = rest.contains("XT");
+        let class = match number {
+            400..=599 | 5300..=5799 | 6300..=6599 => 1,
+            6700 if xt => 3,
+            6600..=6700 | 7600..=7699 => 2,
+            6701..=6799 => 3,
+            6800 if !xt => 3,
+            6800..=6999 | 7800..=7899 => 4,
+            7700..=7799 | 9060..=9069 => 3,
+            7900 if rest.contains("GRE") => 4,
+            7900..=7999 => 5,
+            9070 if !xt => 4,
+            9070..=9099 => 5,
+            _ => 0,
+        };
+        (class, rest.starts_with(['M', 'S']))
+    } else if let Some(Some((second, number, mobile))) = arc {
+        let class = match (second, number) {
+            (false, 300..=399) => 1,
+            (false, 500..=799) => 2,
+            (true, 580..=589) => 3,
+            (true, 500..=579) => 2,
+            _ => 0,
+        };
+        (class, mobile)
+    } else {
+        (0, false)
+    };
+    match (class, laptop || mobile) {
+        (0, true) => 1,
+        (_, true) => (class - 1).max(1),
+        _ => class,
     }
 }
 
-fn sharper(id: &str, pc: &Pc) -> &'static str {
-    match id {
-        "very-low-memory" if !shares_memory(pc) => "low-memory",
-        "very-low-memory" => "very-low-memory",
-        "console" if pc.vram >= presets::FULL_TEXTURES_GB => presets::START,
-        presets::START if pc.vram >= presets::ROOMY_GB && pc.ram >= 32 => "console-sharp",
-        presets::START => "sharp",
-        _ => "console",
-    }
+fn lacks_something(card: &Card) -> bool {
+    card.vendor == "AMD" && (card.device_ids.iter().any(|&id| is_polaris_id(id)) || crate::system::amd_rdna1_model(&card.name))
+}
+
+pub fn own_fixes(pc: &Pc) -> Vec<&'static str> {
+    card_for(pc).into_iter().flat_map(|c| c.fixes.iter().map(String::as_str)).chain(storage_fixes(pc)).collect()
 }
 
 fn storage_fixes(pc: &Pc) -> Vec<&'static str> {
@@ -578,10 +659,15 @@ fn storage_fixes(pc: &Pc) -> Vec<&'static str> {
 const OWNED: &[&str] = &["LEILA_INFLATE_CACHE", "LEILA_DSTORAGE_CACHE_GB", "LEILA_PACK_COPIES", "LEILA_KEEP_WORLD_LOAD", "LEILA_AMD_GLASS_PREPASS"];
 
 pub fn resolve(pc: &Pc, cfg: &Config) -> Result<Plan, String> {
-    plan(pc, cfg.options.clone(), cfg.presets.clone())
+    plan_on(crate::system::screen(), pc, cfg.options.clone(), cfg.presets.clone())
 }
 
-pub fn plan(pc: &Pc, mut o: Options, mut saved: presets::Saved) -> Result<Plan, String> {
+#[cfg(test)]
+pub fn plan(pc: &Pc, o: Options, saved: presets::Saved) -> Result<Plan, String> {
+    plan_on((0, 0), pc, o, saved)
+}
+
+fn plan_on(screen: (u32, u32), pc: &Pc, mut o: Options, mut saved: presets::Saved) -> Result<Plan, String> {
     let c = catalog();
     let card = card_for(pc).ok_or("Pick a graphics card and its memory size.")?;
     if !c.cpu.iter().any(|p| p.id == pc.cpu) {
@@ -593,29 +679,25 @@ pub fn plan(pc: &Pc, mut o: Options, mut saved: presets::Saved) -> Result<Plan, 
     if pc.low_power && !pc.laptop {
         return Err("Lower power applies to laptops only.".into());
     }
-    let (best, _) = presets::recommend(&facts(pc));
-    let id = match pc.focus {
-        Focus::Balanced => best.id,
-        Focus::Performance => lighter(best.id),
-        Focus::Quality => sharper(best.id, pc),
+    let wish = match pc.focus {
+        Focus::Balanced => Wish::Balanced,
+        Focus::Performance => Wish::Smoother,
+        Focus::Quality => Wish::BestPicture,
     };
-    let preset = presets::find(id).ok_or("That preset does not exist.")?;
     let before = presets::Undo::of(&o, &saved);
-    presets::apply(preset, &mut o, &mut saved);
-    saved.undo = Some(Box::new(before));
     let shared = shares_memory(pc);
-    if shared {
-        o.resolution = "720".into();
-    } else if o.resolution == "720" {
+    if !shared && o.resolution == "720" {
         o.resolution = "1080".into();
     }
+    let preset = best::fit(&presets::Facts { screen, ..facts(pc) }, wish, &mut o, &mut saved);
+    saved.undo = Some(Box::new(before));
     if o.frame_gen == "dlss" && !facts(pc).rtx_series.is_some_and(|s| s >= 4) {
         o.frame_gen = "fsr".into();
     }
     for key in OWNED {
         o.fixes.remove(*key);
     }
-    for key in card.fixes.iter().map(String::as_str).chain(storage_fixes(pc)) {
+    for key in own_fixes(pc) {
         o.fixes.insert(key.into(), true);
     }
     o.validate()?;

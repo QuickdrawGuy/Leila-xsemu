@@ -5,6 +5,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::shadow::Shadow;
+use crate::storagelean::held;
 
 pub(crate) const LARGE: u64 = 256 << 20;
 const TAIL: u64 = 1 << 20;
@@ -148,6 +149,9 @@ struct Piece {
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     kind: Kind,
     written: bool,
+    sum: Option<[u8; 32]>,
+    asked: u64,
+    again: bool,
     span: Option<crate::sparse::Span>,
     #[cfg(feature = "diagnostics")]
     bound: bool,
@@ -172,6 +176,24 @@ enum Rest {
     Own(u32),
 }
 
+struct Asleep {
+    address: u64,
+    slot: u32,
+    offset: u64,
+    len: u64,
+    used: usize,
+    sum: [u8; 32],
+    system: usize,
+    asked: u64,
+    span: Option<crate::sparse::Span>,
+    since: std::time::Instant,
+}
+
+const ASLEEP_MOST: u64 = 48 << 20;
+const ASLEEP_LARGEST: u64 = 16 << 20;
+const ASLEEP_LEAST: usize = 4 << 10;
+const ASLEEP_TIME: std::time::Duration = std::time::Duration::from_secs(4);
+
 struct Upload {
     buffer: ID3D12Resource,
     data: *mut u8,
@@ -193,6 +215,8 @@ struct State {
     by_system: crate::host::FastMap<usize, Vec<u64>>,
     by_object: crate::host::FastMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
+    asleep: VecDeque<Asleep>,
+    fills: u64,
     copies: Vec<crate::host::CopyUp>,
     bytes: u64,
     upload: Option<Upload>,
@@ -419,11 +443,43 @@ impl State {
         if self.by_object.get(&p.object) == Some(&address) {
             self.by_object.remove(&p.object);
         }
-        let started = crate::host::submissions().0;
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
+        if let Some(sum) = p.sum.filter(|_| !p.written && !own && p.len <= ASLEEP_LARGEST && keeps()) {
+            let (slot, offset, len, used, span) = (p.slot, p.offset, p.len, p.used, p.span);
+            let since = std::time::Instant::now();
+            self.asleep.push_back(Asleep { address, slot, offset, len, used, sum, system: p.system, asked: p.asked, span, since });
+            self.let_sleep(ASLEEP_MOST, since);
+            return;
+        }
+        let started = crate::host::submissions().0;
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
         self.resting.push_back((started, rest));
         NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
+    }
+
+    fn let_sleep(&mut self, most: u64, now: std::time::Instant) {
+        let mut held: u64 = self.asleep.iter().map(|a| a.len).sum();
+        while self.asleep.front().is_some_and(|a| held > most || now.saturating_duration_since(a.since) > ASLEEP_TIME) {
+            let Some(a) = self.asleep.pop_front() else { break };
+            held -= a.len;
+            self.rest(a);
+        }
+    }
+
+    fn rest(&mut self, a: Asleep) {
+        let units = Rest::Units(a.slot, (a.offset / UNIT) as u32, (a.len / UNIT) as u32, a.span);
+        self.resting.push_back((crate::host::submissions().0, units));
+        NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
+    }
+
+    fn asleep_at(&self, system: usize, used: usize) -> Option<(u64, [u8; 32])> {
+        let a = self.asleep.iter().rfind(|a| a.system == system && a.used == used)?;
+        (a.asked != 0).then_some((a.asked, a.sum))
+    }
+
+    fn wake(&mut self, used: usize, sum: &[u8; 32]) -> Option<Asleep> {
+        let at = self.asleep.iter().rposition(|a| a.used == used && a.sum == *sum)?;
+        self.asleep.remove(at)
     }
 
     fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
@@ -522,6 +578,44 @@ fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
     free.insert(first, n);
 }
 
+fn keeps() -> bool {
+    crate::storagelean::on() && !crate::cardmem::over_target()
+}
+
+pub(crate) fn look() {
+    if let Some(s) = state().as_mut()
+        && !s.asleep.is_empty()
+    {
+        s.let_sleep(if keeps() { ASLEEP_MOST } else { 0 }, std::time::Instant::now());
+    }
+}
+
+const PART: usize = 32 << 10;
+
+fn summed(system: usize, len: usize, to: Option<*mut u8>) -> Option<[u8; 32]> {
+    thread_local! {
+        static PARTS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    PARTS.with_borrow_mut(|part| {
+        part.resize(PART, 0);
+        let mut hash = blake3::Hasher::new();
+        let mut at = 0;
+        while at < len {
+            let n = PART.min(len - at);
+            let part = &mut part[..n];
+            if !crate::host::read_title((system + at) as *const u8, part) {
+                return None;
+            }
+            hash.update(part);
+            if let Some(to) = to {
+                unsafe { crate::storagelean::copy_past(part, to.add(at)) };
+            }
+            at += n;
+        }
+        Some(*hash.finalize().as_bytes())
+    })
+}
+
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
 static SAID_BUFFER: std::sync::Once = std::sync::Once::new();
 static SAID_UPLOAD: std::sync::Once = std::sync::Once::new();
@@ -549,7 +643,24 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let kind = kind_of(vtable);
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
     let settled_drop;
-    let (address, id) = {
+    let summing = kind == Kind::Placed && bind & 0x80 == 0 && len >= ASLEEP_LEAST && crate::storagelean::on();
+    let fills = if summing {
+        state().as_ref().filter(|s| s.asleep.iter().any(|a| a.used == len)).map(|s| s.fills)
+    } else {
+        None
+    };
+    let (asked, same) = if summing && len >= held::ASK_LEAST && held::on() {
+        let before = state().as_ref().and_then(|s| s.asleep_at(system, len));
+        match held::unwritten(system, len, before.map_or(0, |(since, _)| since)) {
+            Some((asked, true)) => (asked, before.map(|(_, sum)| sum)),
+            Some((asked, false)) => (asked, None),
+            None => (0, None),
+        }
+    } else {
+        (0, None)
+    };
+    let known = fills.and_then(|_| same.or_else(|| summed(system, len, None)));
+    let (address, id, there) = {
         let mut g = state();
         let s = g.get_or_insert_with(State::default);
         settled_drop = s.settle();
@@ -575,8 +686,12 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 }
             }
         }
-        let Some((slot, offset, span)) = s.room(plen) else {
+        let known = known.filter(|_| fills == Some(s.fills));
+        let woken = known.and_then(|sum| s.wake(len, &sum));
+        let there = woken.is_some();
+        let Some((slot, offset, span)) = woken.map(|a| (a.slot, a.offset, a.span)).or_else(|| s.room(plen)) else {
             add(REFUSED, 1);
+            s.let_sleep(0, std::time::Instant::now());
             return None;
         };
         let address = slot_address(slot) + offset;
@@ -595,6 +710,9 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 bind,
                 kind,
                 written: false,
+                sum: known.filter(|_| there),
+                asked,
+                again: false,
                 span,
                 #[cfg(feature = "diagnostics")]
                 bound: false,
@@ -604,7 +722,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             s.by_system.entry(part).or_default().push(address);
         }
         s.by_object.insert(object, address);
-        (address, id)
+        (address, id, there)
     };
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);
@@ -612,7 +730,11 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
-    go_up(address, id, system, len, 0);
+    if there {
+        crate::storagelean::spared(crate::storagelean::Spared::OnCard, len);
+    } else {
+        go_up(address, id, system, len, 0, summing);
+    }
     add(MADE_BYTES, len as u64);
     #[cfg(feature = "diagnostics")]
     add(MADE_US, began.elapsed().as_micros() as u64);
@@ -662,11 +784,11 @@ pub(crate) fn go_up_again(unsent: Unsent) {
     let Unsent { address, id, system, len, at } = unsent;
     let there = state().as_ref().is_some_and(|s| s.pieces.get(&address).is_some_and(|p| p.id == id));
     if there {
-        go_up(address, id, system, len, at);
+        go_up(address, id, system, len, at, false);
     }
 }
 
-fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
+fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, sums: bool) {
     if len == 0 {
         return;
     }
@@ -679,12 +801,18 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         crate::uploadretry::piece(Unsent { address, id, system, len, at });
         return;
     };
-    let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
-    if !fill_upload(into, |into| crate::host::read_title(system as *const u8, into)) {
-        add(UNREADABLE, 1);
+    let sum = if sums { summed(system, len, Some(data)) } else { None };
+    if sum.is_none() {
+        let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
+        if !fill_upload(into, |into| crate::host::read_title(system as *const u8, into)) {
+            add(UNREADABLE, 1);
+        }
     }
     let mut g = state();
     let s = g.get_or_insert_with(State::default);
+    if let Some(p) = s.pieces.get_mut(&address).filter(|p| p.id == id && !p.again) {
+        p.sum = sum;
+    }
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
         s.bytes = s.bytes.saturating_sub(len as u64);
@@ -756,6 +884,7 @@ pub(crate) fn filled(system: usize, len: usize) {
     let found: Vec<(u64, u64, usize, usize, u64)> = {
         let mut g = state();
         let Some(s) = g.as_mut() else { return };
+        s.fills += 1;
         let (a, b) = (system, system + len);
         let meeting = s.meeting(a, b);
         meeting
@@ -767,6 +896,7 @@ pub(crate) fn filled(system: usize, len: usize) {
                     add(FILLED_BOUND, 1);
                     p.bound = false;
                 }
+                (p.sum, p.again) = (None, true);
                 let from = a.max(p.system);
                 let to = b.min(p.system + p.used);
                 (to > from).then(|| (address, p.id, from, to - from, (from - p.system) as u64))
@@ -777,7 +907,7 @@ pub(crate) fn filled(system: usize, len: usize) {
         add(FILLS_NO_PIECE, 1);
     }
     for (address, id, from, n, at) in found {
-        go_up(address, id, from, n, at);
+        go_up(address, id, from, n, at, false);
         add(FILLS, 1);
         add(FILL_BYTES, n as u64);
     }
@@ -882,6 +1012,11 @@ pub(crate) fn gpu_written(address: u64, len: u64) {
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
     let Some(a) = s.at(address).map(|(a, _)| *a) else {
+        if let Some(i) = s.asleep.iter().position(|a| (a.address..a.address + a.len).contains(&address))
+            && let Some(a) = s.asleep.remove(i)
+        {
+            s.rest(a);
+        }
         add(WRITES_NO_PIECE, 1);
         return;
     };
@@ -945,12 +1080,15 @@ pub fn alias_source(object: usize, size: u64) -> Option<u64> {
     if RANGE[1].load(Relaxed) == 0 {
         return None;
     }
-    let g = state();
-    let s = g.as_ref()?;
+    let mut g = state();
+    let s = g.as_mut()?;
     let Some(&address) = s.by_object.get(&object) else {
         add(ALIAS_NO_PIECE, 1);
         return None;
     };
+    if let Some(p) = s.pieces.get_mut(&address) {
+        (p.sum, p.again) = (None, true);
+    }
     if s.at(address).is_some_and(|(a, p)| address - a + size > p.len) {
         add(ALIAS_PAST_END, 1);
     }
@@ -1339,6 +1477,46 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn asleep(first: u32, len: u64, sum: u8, since: std::time::Instant) -> Asleep {
+        let offset = u64::from(first) * UNIT;
+        Asleep { address: offset, slot: 0, offset, len, used: len as usize - 3, sum: [sum; 32], system: 0, asked: 0, span: None, since }
+    }
+
+    #[test]
+    fn a_kept_piece_wakes_for_its_own_bytes_only_and_the_oldest_go() {
+        let start = std::time::Instant::now();
+        let mut s = State::default();
+        for (i, sum) in [1, 2, 1].into_iter().enumerate() {
+            s.asleep.push_back(asleep(i as u32 * 4096, 1 << 20, sum, start));
+        }
+        let used = (1 << 20) - 3;
+        assert!(s.wake(used, &[3; 32]).is_none() && s.wake(used + 1, &[1; 32]).is_none());
+        assert_eq!(s.wake(used, &[1; 32]).map(|a| a.offset), Some(2 << 20), "the last released first");
+        s.asleep.push_back(asleep(9 * 4096, 1 << 20, 4, start + std::time::Duration::from_secs(3)));
+        s.let_sleep(2 << 20, start);
+        assert_eq!((s.asleep.len(), s.resting.len()), (2, 1));
+        let Rest::Units(slot, first, n, None) = &s.resting[0].1 else { panic!("a piece of a large buffer") };
+        assert_eq!((*slot, *first, *n), (0, 0, 4096));
+        s.let_sleep(ASLEEP_MOST, start + ASLEEP_TIME + std::time::Duration::from_millis(1));
+        assert_eq!((s.asleep.len(), s.resting.len()), (1, 2), "its time is over");
+        s.let_sleep(0, start);
+        assert_eq!((s.asleep.len(), s.resting.len()), (0, 3));
+    }
+
+    #[test]
+    fn the_hash_is_of_the_bytes_that_went_up() {
+        for len in [1usize, 4096, PART, PART + 1, 3 * PART + 77] {
+            let from: Vec<u8> = (0..len).map(|i| (i * 31 >> 3) as u8).collect();
+            let mut up = vec![0u8; len + 64];
+            let sum = summed(from.as_ptr() as usize, len, Some(up.as_mut_ptr()));
+            assert_eq!(sum, Some(*blake3::hash(&from).as_bytes()));
+            assert_eq!(up[..len], from[..]);
+            assert!(up[len..].iter().all(|&b| b == 0));
+            assert_eq!(summed(from.as_ptr() as usize, len, None), sum);
+        }
+        assert_eq!(summed(8, 4096, None), None, "no memory there");
+    }
 
     #[test]
     fn whole_buffer_size_switch_keeps_large_by_default_and_aligns_down() {

@@ -29,6 +29,7 @@ pub(super) enum Item {
     Start(usize),
     Export,
     Import,
+    Copy,
     Restart,
     Quit,
     KeyboardDriving,
@@ -98,19 +99,23 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("", &["+panel_shown", "+panel_view"]),
             ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
-            ("look.section.image", &["gamma", "exposure"]),
-            ("look.section.language", &["language"]),
-            ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*see", "*text", "*export", "*import", "*restart", "*quit"]),
+            ("look.section.image", &["gamma", "exposure", "turn_fix", "no_letterbox"]),
+            ("look.section.language", &["language", "game_language"]),
+            ("look.section.output", &["+stretch", "+single_bars", "+small_text", "+hdr", "+hdr_brightness", "+menu_edges"]),
+            ("look.section.game", &["+skip_intro", "+room_echo", "+photo_pictures", "+discord", "+long_loads"]),
+            ("look.section.menu", &["+mod_menu", "+shader_bar", "*see", "*text", "*export", "*import", "*restart", "*quit"]),
         ],
     ),
     (
         "look.tab.controls",
         &[
-            ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
+            ("look.section.mouse", &["+sensitivity", "+ads_sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
             ("look.section.vehicle", &["*keyboard_driving"]),
-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
+            ("look.section.pad", &[
+                "+keyboard_mouse", "+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain",
+                "+touchpad", "+ds_speaker", "+ds_speaker_volume", "+ds_speaker_radio", "+pad_lights",
+            ]),
         ],
     ),
     (
@@ -126,24 +131,27 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     ),
     (
         "look.tab.memory",
-        &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"])],
+        &[("look.section.memory", &["+stream_budget", "+card_budget", "+kept_textures", "+memory_back", "+memory_ease", "+whole_world", "+light_shapes", "+straight_to_card", "+graphics_card", "*heap", "nvapi_cvv"]), ("look.section.processor", &["+processor", "+cores_fit", "+effect_wait"]),
+            ("look.section.experiments", &["+card_uploads", "+upload_order", "+storage_held", "+lists_ahead", "+late_unmap", "+volume_alias", "+card_tables", "+async_compute", "+native_draws"]),
+            ("look.section.compare", &["+compare", "*copy"])],
     ),
     (
         "look.tab.upscaling",
         &[
             ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening", "fsr_ray_regeneration", "dlss_nr", "dlss_nr_intensity", "dlss_nr_structure", "dlss_nr_tone", "dlss_nr_skin", "dlss_nr_model", "dlss_nr_automask"]),
             ("look.section.rt", &[
-                "rt_quality", "ray_reconstruction", "rr_preset", "rr_hit_distance", "rr_title_reactive",
-                "rr_short_history", "rr_skip_spatial", "rt_sample_grid",
+                "rt_quality", "ray_reconstruction", "raw_reflections", "rr_preset", "rr_hit_distance",
+                "rr_title_reactive", "rr_short_history", "rr_skip_spatial", "rt_sample_grid",
             ]),
             ("look.section.foveation", &["foveation", "foveation_width", "foveation_transition", "foveation_edge"]),
             ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
+            ("look.section.dlss", &["+dlss_model", "+clear_particles"]),
         ],
     ),
     (
         "look.tab.frames",
         &[
-            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
+            ("look.section.generation", &["frame_generator", "frame_generation", "+fsr_multi", "+fg_even_steps", "+fg_own_queue", "+fg_backend", "+hudless"]),
             ("look.section.compat", &["+mfg_unlocker"]),
             ("look.section.latency", &["reflex", "antilag2", "frame_warp", "frame_warp_strength", "frame_warp_lead"]),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
@@ -152,6 +160,16 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
 ];
 
 const UNTESTED_TABS: [&str; 4] = ["look.tab.quality", "look.tab.shadows", "look.tab.textures", "look.tab.water"];
+
+const EXTRA_ROWS: [&[(&str, &[&str])]; 4] = [
+    &[
+        ("look.section.extras", &["steady_light", "glass", "window_fence", "depth_of_field"]),
+        ("look.section.weather", &["rain", "weather"]),
+    ],
+    &[("look.section.extras", &["leaf_shadows", "closed_shadows", "hair_shadows"])],
+    &[("look.section.extras", &["sharp_angles", "fast_textures"])],
+    &[],
+];
 
 fn untested_tab(key: &str) -> usize {
     if key.contains("shadow") || key.starts_with("rt_") {
@@ -171,6 +189,24 @@ fn untested_tab(key: &str) -> usize {
     } else {
         0
     }
+}
+
+fn blocked(opt: &super::Opt) -> Option<&'static str> {
+    super::why_not(opt.def).filter(|_| opt.wanted.is_none())
+}
+
+const KEPT_OFF: &[&str] = &["rt_quality", "ray_reconstruction", "raw_reflections", "frame_warp", "fsr_ray_regeneration", "foveation"];
+
+fn locked(key: &str, off: bool, launcher: bool, other: impl FnOnce() -> String) -> String {
+    match (launcher, off && KEPT_OFF.contains(&key)) {
+        (true, true) => t("look.start.kept_off").to_owned(),
+        (true, false) => t("look.start.launcher").to_owned(),
+        _ => other(),
+    }
+}
+
+pub(super) fn from_launcher() -> bool {
+    std::env::var("LEILA_LAUNCHER").is_ok_and(|v| v.trim() == "1")
 }
 
 fn tabs(s: &State) -> Vec<Tab> {
@@ -208,6 +244,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*export" {
                                 return Some(Item::Export);
                             }
+                            if k == "*copy" {
+                                return Some(Item::Copy);
+                            }
                             if k == "*import" {
                                 return Some(Item::Import);
                             }
@@ -215,15 +254,12 @@ fn tabs(s: &State) -> Vec<Tab> {
                                 return Some(Item::KeyboardDriving);
                             }
                             if let Some(key) = k.strip_prefix('+') {
-                                if key == "panel_view" && leila_gpu::overlay::perf::size() == leila_gpu::overlay::perf::Size::Off {
-                                    return None;
-                                }
                                 return super::extra::start(key).map(Item::Start);
                             }
                             if k == "*console" {
                                 return Some(Item::Console);
                             }
-                            let o = find(k).filter(|&o| s.opts[o].def.page == Page::Picture && super::shown(s.opts[o].def))?;
+                            let o = find(k).filter(|&o| s.opts[o].def.page == Page::Picture)?;
                             placed[o] = true;
                             Some(Item::Opt(o))
                         })
@@ -233,7 +269,7 @@ fn tabs(s: &State) -> Vec<Tab> {
         })
         .collect();
     let other: Vec<Item> = (0..s.opts.len())
-        .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Picture && super::shown(s.opts[o].def))
+        .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Picture)
         .map(Item::Opt)
         .collect();
     tabs[0].sections.push(Section { title: "look.section.other", items: other });
@@ -245,8 +281,16 @@ fn tabs(s: &State) -> Vec<Tab> {
             untested[untested_tab(opt.def.key)].push(Item::Opt(o));
         }
     }
-    for (name, items) in UNTESTED_TABS.iter().zip(untested) {
-        tabs.push(Tab { name, sections: vec![Section { title: name, items }] });
+    for ((name, items), extras) in UNTESTED_TABS.iter().zip(untested).zip(EXTRA_ROWS) {
+        let mut sections: Vec<Section> = extras
+            .iter()
+            .map(|(title, keys)| Section {
+                title,
+                items: keys.iter().filter_map(|key| super::extra::start(key)).map(Item::Start).collect(),
+            })
+            .collect();
+        sections.push(Section { title: name, items });
+        tabs.push(Tab { name, sections });
     }
     for t in &mut tabs {
         t.sections.retain(|s| !s.items.is_empty());
@@ -265,14 +309,14 @@ fn t(key: &str) -> &str {
 
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
-        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
+        Item::Opt(o) if s.opts[o].env.is_none() && blocked(&s.opts[o]).is_none() => Some((super::picks(&s.opts[o]).len(), menu::index(&s.opts[o]))),
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
         Item::Heap => {
             let now = super::extra::asked().or(super::extra::heap().flatten());
             Some((super::extra::HEAPS.len(), super::extra::HEAPS.iter().position(|&mb| Some(mb) == now).unwrap_or(0)))
         }
-        Item::Start(i) if !super::extra::fixed(i) => Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i))),
+        Item::Start(i) if !super::extra::fixed(i) && super::extra::blocked(s, i).is_none() => Some((super::extra::STARTS[i].all().len(), super::extra::current(s, i))),
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
         Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
@@ -284,8 +328,9 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
 fn set_to(s: &mut State, item: Item, to: usize) {
     match item {
         Item::Opt(o) => {
-            if menu::index(s.opts[o].wanted) != to {
-                menu::change(s, o, menu::pick(to));
+            let pick = menu::pick(&s.opts[o], to);
+            if s.opts[o].wanted != pick {
+                menu::change(s, o, pick);
             }
         }
         Item::Style => {
@@ -314,7 +359,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
         Item::KeysProfile => menu::set_keys_profile(s, to),
-        Item::Restart | Item::Quit | Item::Export | Item::Import | Item::Bind(_) | Item::KeysReset => {}
+        Item::Restart | Item::Quit | Item::Export | Item::Import | Item::Copy | Item::Bind(_) | Item::KeysReset => {}
     }
 }
 
@@ -328,7 +373,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
     let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
     let quit_armed = s.menu.note.as_deref() == Some(t("look.quit.again"));
-    s.menu.note = None;
+    let said = s.menu.note.take();
     if s.menu.look.ask_reset {
         if act & CONFIRM != 0 {
             if list.iter().any(|i| matches!(i, Item::Bind(_))) {
@@ -339,6 +384,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     && s.opts[o].env.is_none()
                 {
                     menu::change(s, o, None);
+                }
+                if let Item::Start(i) = *item
+                    && !matches!(super::extra::STARTS[i].key, "panel_shown" | "panel_view")
+                {
+                    super::extra::reset(s, i, from_launcher());
                 }
             }
             s.menu.look.ask_reset = false;
@@ -357,8 +407,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         } else if act & DOWN != 0 {
             s.menu.look.choosing = Some((k + 1) % n);
         } else if act & CONFIRM != 0 {
-            s.menu.look.choosing = None;
-            set_to(s, list[at], k);
+            if !refused(s, list[at], k, said.as_deref()) {
+                s.menu.look.choosing = None;
+                set_to(s, list[at], k);
+            }
         } else if act & BACK != 0 {
             s.menu.look.choosing = None;
         }
@@ -385,6 +437,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(Item::Export) => {
                 if act & CONFIRM != 0 {
                     s.menu.note = Some(super::share::export(s));
+                }
+            }
+            Some(Item::Copy) => {
+                if act & CONFIRM != 0 {
+                    s.menu.note = Some(t(super::compared::copy()).to_owned());
                 }
             }
             Some(Item::Import) => {
@@ -445,12 +502,16 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 }
             }
             Some(&Item::Start(i)) if super::extra::fixed(i) => {
-                s.menu.note = Some(t("look.start.fixed").to_owned());
+                s.menu.note = Some(locked("", false, from_launcher(), || t("look.start.fixed").to_owned()));
             }
+            Some(&Item::Start(i)) if super::extra::blocked(s, i).is_some() => {
+                s.menu.note = super::extra::blocked(s, i).map(|why| t(why).to_owned());
+            }
+            Some(&Item::Start(i)) if act & RESET != 0 => super::extra::reset(s, i, from_launcher()),
             Some(&Item::Start(i)) => {
-                let n = super::extra::STARTS[i].values.len();
+                let n = super::extra::STARTS[i].all().len();
                 let now = super::extra::current(s, i);
-                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                let to = if back { (now + n - 1) % n } else { (now + 1) % n };
                 super::extra::set(s, i, to);
             }
             Some(Item::See) => {
@@ -499,13 +560,27 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 }
             }
             Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
-                Some(var) => s.menu.note = Some(leila_core::i18n::format("menu.note.fixed_by_env", &[&var])),
+                Some(var) => {
+                    let off = value_of(&s.opts[o]) == Some(0.0);
+                    s.menu.note = Some(locked(s.opts[o].def.key, off, from_launcher(), || {
+                        leila_core::i18n::format("menu.note.fixed_by_env", &[&var])
+                    }));
+                }
                 None if act & RESET != 0 => menu::change(s, o, None),
+                None if blocked(&s.opts[o]).is_some() => {
+                    s.menu.note = blocked(&s.opts[o]).map(|why| t(why).to_owned());
+                }
                 None => {
-                    let count = s.opts[o].def.choices.len() + 1;
-                    let now = menu::index(s.opts[o].wanted);
-                    let next = if back { (now + count - 1) % count } else { (now + 1) % count };
-                    menu::change(s, o, menu::pick(next));
+                    let picks = super::picks(&s.opts[o]);
+                    let another = menu::own_pick(s.opts[o].def, from_launcher()).is_some();
+                    let mut next = menu::index(&s.opts[o]);
+                    for _ in 0..picks.len() {
+                        next = menu::step(next, picks.len(), back, another);
+                        if super::bar(&s.opts[o], picks[next]).is_none() {
+                            break;
+                        }
+                    }
+                    menu::change(s, o, picks[next]);
                 }
             },
             None => {}
@@ -514,6 +589,30 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         menu::close(s);
     }
 }
+
+fn refused(s: &mut State, item: Item, to: usize, said: Option<&str>) -> bool {
+    let Item::Opt(o) = item else { return false };
+    let pick = menu::pick(&s.opts[o], to);
+    let Some(why) = super::bar(&s.opts[o], pick) else { return false };
+    let kinds = s.opts.iter().position(|o| o.def.key == "frame_generator" && o.env.is_none());
+    let other = kinds.filter(|_| s.opts[o].def.key == "frame_generation" && leila_gpu::dlssfg::offers(OWN_FRAMES));
+    let Some(kind) = other else {
+        s.menu.note = Some(t(why).to_owned());
+        return true;
+    };
+    let offer = format!("{} {}", t(why), t("look.why.again"));
+    if said != Some(offer.as_str()) {
+        s.menu.note = Some(offer);
+        return true;
+    }
+    let own = s.opts[kind].def.choices.iter().position(|c| c.value == f64::from(OWN_FRAMES));
+    menu::change(s, kind, own);
+    menu::change(s, o, pick);
+    s.menu.look.choosing = None;
+    true
+}
+
+const OWN_FRAMES: u32 = 3;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Control {
@@ -540,6 +639,7 @@ struct View {
     help_title: String,
     help_text: String,
     options: Vec<(String, bool)>,
+    barred: Vec<usize>,
     pub(super) choosing: Option<usize>,
     notes: Vec<String>,
     foot_note: Option<String>,
@@ -628,6 +728,14 @@ fn view(s: &State) -> View {
                     values: vec![t("look.share.export.value").to_owned()],
                     control: Control::Choice,
                     dim: false,
+                    pending: false,
+                },
+                Item::Copy => Line::Row {
+                    label: t("look.compare.copy.label").to_owned(),
+                    value: t("look.compare.copy.value").to_owned(),
+                    values: vec![t("look.compare.copy.value").to_owned()],
+                    control: Control::Choice,
+                    dim: super::compared::last().is_none(),
                     pending: false,
                 },
                 Item::Import => Line::Row {
@@ -723,16 +831,16 @@ fn view(s: &State) -> View {
                 }
                 Item::Start(i) => {
                     let o = &super::extra::STARTS[i];
-                    let at = super::extra::current(s, i);
+                    let at = super::extra::seen(s, i);
                     let fixed = super::extra::fixed(i);
-                    let values: Vec<String> = o.values.iter().map(|v| super::extra::name(v.1).to_owned()).collect();
-                    let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
+                    let values: Vec<String> = o.all().iter().map(|v| super::extra::name(v.1).to_owned()).collect();
+                    let off_on = o.all().len() == 2 && o.all().iter().all(|v| v.1.starts_with("menu.choice.o"));
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
                         value: values[at].clone(),
-                        control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
+                        control: if off_on { Control::Switch(o.all()[at].0 == "1") } else { Control::Choice },
                         values,
-                        dim: fixed,
+                        dim: fixed || super::extra::why_not(s, i).is_some(),
                         pending: false,
                     }
                 }
@@ -782,9 +890,7 @@ fn view(s: &State) -> View {
                             }
                         }
                         None => {
-                            let values: Vec<String> = std::iter::once(opt.display_text(None))
-                                .chain((0..opt.def.choices.len()).map(|i| opt.display_text(Some(i))))
-                                .collect();
+                            let picks = super::picks(opt);
                             let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
                             let control = match opt.wanted {
                                 Some(i) if texts == ["off", "on"] => Control::Switch(i == 1),
@@ -792,15 +898,16 @@ fn view(s: &State) -> View {
                             };
                             let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
                             pending_any |= pending;
-                            let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
+                            let values: Vec<String> = picks.into_iter().map(|p| with_size(s, opt, p, opt.display_text(p))).collect();
                             let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
-                            Line::Row { label, value, values, control, dim: unused(s, opt), pending }
+                            Line::Row { label, value, values, control, dim: unused(s, opt) || super::why_not(opt.def).is_some(), pending }
                         }
                     }
                 }
             });
         }
     }
+    let mut barred = Vec::new();
     let (help_title, help_text, options, mut notes) = match list.get(at) {
         Some(Item::Style) => (
             t("look.menu_style.label").to_owned(),
@@ -813,6 +920,12 @@ fn view(s: &State) -> View {
             leila_core::i18n::format("look.share.export.about", &[&super::share::FILE_NAME]),
             Vec::new(),
             vec![t("look.share.effect").to_owned()],
+        ),
+        Some(Item::Copy) => (
+            t("look.compare.copy.label").to_owned(),
+            t("look.compare.copy.about").to_owned(),
+            Vec::new(),
+            super::compared::last().map(|line| format!("\t{line}")).into_iter().collect(),
         ),
         Some(Item::Import) => (
             t("look.share.import.label").to_owned(),
@@ -906,7 +1019,7 @@ fn view(s: &State) -> View {
         }
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
-            let at = super::extra::current(s, i);
+            let at = super::extra::seen(s, i);
             let mut notes = if matches!(
                 o.key,
                 "display_mode"
@@ -922,12 +1035,29 @@ fn view(s: &State) -> View {
                 vec![t("look.console.next").to_owned()]
             };
             if super::extra::fixed(i) {
-                notes.push(leila_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
+                notes.push(locked("", false, from_launcher(), || {
+                    leila_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")])
+                }));
+            }
+            if let Some(why) = super::extra::why_not(s, i) {
+                notes.insert(0, t(why).to_owned());
+            }
+            if o.key == "straight_to_card" {
+                notes.push(format!("\t{}", t(leila_gpu::heapfeed::card_way())));
+                notes.extend(leila_gpu::card_way_hint().map(|hint| t(hint).to_owned()));
+            }
+            if o.key == "compare"
+                && let Some(status) = leila_gpu::compare::status()
+            {
+                notes.extend(leila_gpu::compare::words(&status).into_iter().map(|w| format!("\t{w}")));
+            }
+            if super::extra::left_out(i) {
+                notes.push(t("look.start.safe").to_owned());
             }
             (
                 t(&format!("look.start.{}.label", o.key)).to_owned(),
                 t(&format!("look.start.{}.about", o.key)).to_owned(),
-                o.values.iter().enumerate().map(|(j, v)| (super::extra::name(v.1).to_owned(), j == at)).collect(),
+                o.all().iter().enumerate().map(|(j, v)| (super::extra::name(v.1).to_owned(), j == at)).collect(),
                 notes,
             )
         }
@@ -964,8 +1094,21 @@ fn view(s: &State) -> View {
                 _ => whose.to_owned(),
             };
             let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
-            options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
+            options.extend(super::picks(opt).into_iter().skip(1).map(|p| (with_size(s, opt, p, opt.display_text(p)), opt.wanted == p)));
             let mut notes = Vec::new();
+            if let Some(why) = super::why_not(opt.def) {
+                notes.push(t(why).to_owned());
+            } else if matches!(opt.def.key, "frame_generation" | "frame_generator") && unused(s, opt) {
+                notes.push(t("look.why.count_none").to_owned());
+            } else if opt.def.key == "ray_reconstruction" && unused(s, opt) {
+                notes.push(t("look.why.rr_dlss").to_owned());
+            } else {
+                let picks = super::picks(opt);
+                barred = (0..picks.len()).filter(|&k| super::bar(opt, picks[k]).is_some()).collect();
+                let on = s.menu.look.choosing.filter(|k| barred.contains(k)).or(barred.first().copied());
+                let why = on.and_then(|k| super::bar(opt, picks[k]));
+                notes.extend(why.map(|why| t(why).to_owned()));
+            }
             if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
                 let (w, h) = output_size(s);
                 notes.push(leila_core::i18n::format("look.res.output", &[&format!("{w} × {h}")]));
@@ -974,7 +1117,11 @@ fn view(s: &State) -> View {
                 }
             }
             match (&opt.env, opt.def.env) {
-                (Some((text, _)), Some(var)) => notes.push(leila_core::i18n::format("menu.effect.env", &[&var, text])),
+                (Some((text, at)), Some(var)) => {
+                    notes.push(locked(opt.def.key, *at == 0.0, from_launcher(), || {
+                        leila_core::i18n::format("menu.effect.env", &[&var, text])
+                    }));
+                }
                 _ => {
                     let when = opt.when(s.live);
                     let soon = matches!(when, When::Now | When::Reset);
@@ -1013,6 +1160,7 @@ fn view(s: &State) -> View {
         help_title: upper(&help_title, chinese),
         help_text,
         options,
+        barred,
         choosing: s.menu.look.choosing,
         notes,
         foot_note,
@@ -1063,7 +1211,8 @@ fn upscaler_on(s: &State) -> bool {
 fn unused(s: &State, opt: &super::Opt) -> bool {
     match opt.def.key {
         "scaling_mode" => upscaler_on(s),
-        "upscaler_mode" => !upscaler_on(s),
+        "upscaler_mode" | "frame_generation" | "frame_generator" => !upscaler_on(s),
+        "ray_reconstruction" => opt_of(s, "upscaler").and_then(value_of).is_some_and(|v| v != 1.0),
         _ => false,
     }
 }
@@ -2151,12 +2300,13 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                 panel(&mut c, (geo.x(hx0 - 10.0), geo.y(hy - 17.0), geo.x(hx1 + 10.0), geo.y(hy + 17.0)), geo.s(8.0), PICKED, 1.0);
             }
             let (cx, cy) = (geo.x(hx0 + 9.0), geo.y(hy));
+            let out = v.barred.contains(&n);
             c.ring(cx, cy, geo.s(7.0), geo.s(1.8), if *current { TEAL } else { DIM });
             if *current {
                 c.disc(cx, cy, geo.s(3.6), TEAL);
             }
             let o = c.fitted(o, help_font, room - geo.s(30.0));
-            c.text(geo.x(hx0 + 28.0), cy, &o, if *current { help_strong } else { help_font }, if *current { TEXT } else { SOFT });
+            c.text(geo.x(hx0 + 28.0), cy, &o, if *current { help_strong } else { help_font }, if *current { TEXT } else if out { DIM } else { SOFT });
             hy += 36.0;
         }
     }
@@ -2235,6 +2385,54 @@ mod tests {
     }
 
     #[test]
+    fn a_locked_row_says_where_it_was_chosen() {
+        let other = || "other".to_owned();
+        assert_eq!(locked("upscaler", true, true, other), t("look.start.launcher"));
+        assert_eq!(locked("ray_reconstruction", true, true, other), t("look.start.kept_off"));
+        assert_eq!(locked("ray_reconstruction", false, true, other), t("look.start.launcher"));
+        assert_eq!(locked("ray_reconstruction", true, false, other), "other");
+    }
+
+    #[test]
+    fn every_picture_start_option_has_one_row() {
+        let layout = LAYOUT.iter().flat_map(|(_, sections)| sections.iter()).flat_map(|(_, keys)| keys.iter());
+        let extras = EXTRA_ROWS.iter().flat_map(|sections| sections.iter()).flat_map(|(_, keys)| keys.iter());
+        let rows: Vec<&str> = layout.filter_map(|k| k.strip_prefix('+')).chain(extras.copied()).collect();
+        for key in super::super::extra::PICTURE {
+            assert_eq!(rows.iter().filter(|r| *r == key).count(), 1, "{key}");
+        }
+    }
+
+    #[test]
+    fn every_option_has_a_row_and_is_in_the_shared_list() {
+        use leila_game::settings::SETTINGS;
+        let opt = |def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None, host: None };
+        let s = State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(""),
+            opts: SETTINGS.iter().map(opt).collect(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let items: Vec<Item> = tabs(&s).iter().flat_map(rows).collect();
+        let count = |wanted: Item| items.iter().filter(|i| **i == wanted).count();
+        let mut list = Vec::new();
+        for (o, def) in SETTINGS.iter().enumerate() {
+            assert_eq!(count(Item::Opt(o)), 1, "{} has no row", def.key);
+            list.push(format!("setting {}", def.key));
+        }
+        for (i, start) in super::super::extra::STARTS.iter().enumerate() {
+            assert_eq!(count(Item::Start(i)), 1, "{} has no row", start.key);
+            list.push(format!("start {}", start.key));
+        }
+        list.sort();
+        let shared: Vec<&str> = include_str!("../../../testdata/menu-options.txt").lines().collect();
+        assert_eq!(list, shared);
+    }
+
+    #[test]
     fn the_upscaler_mode_size_is_the_one_the_upscaler_gets() {
         assert_eq!(upscaler_size((1920, 1080), 1.0), (1920, 1072));
         assert_eq!(upscaler_size((1920, 1080), 0.5), (960, 544));
@@ -2278,7 +2476,7 @@ mod tests {
         assert_eq!(rows(display)[0], item);
         assert_eq!(layout.iter().flat_map(rows).filter(|i| *i == item).count(), 1);
         let mode = Item::Start(super::super::extra::start("panel_view").unwrap());
-        assert_eq!(rows(display).get(1) == Some(&mode), leila_gpu::overlay::perf::size() != leila_gpu::overlay::perf::Size::Off);
+        assert_eq!(rows(display).get(1), Some(&mode));
     }
 
     #[test]
@@ -2334,6 +2532,7 @@ mod tests {
             help_title: "T".into(),
             help_text: "some help text that wraps".into(),
             options: vec![("a".into(), true), ("b".into(), false)],
+            barred: vec![1],
             choosing: None,
             notes: vec!["note\tplain".into()],
             foot_note: Some("pending".into()),

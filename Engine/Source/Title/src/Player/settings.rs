@@ -31,6 +31,7 @@ pub enum Target {
     FrameGeneration,
     FrameGenerator,
     RayReconstruction,
+    RawReflections,
     RtOption,
     RrPreset,
     TextureDetail,
@@ -41,6 +42,7 @@ pub enum Target {
     CrowdDensity,
     TrafficDensity,
     Language,
+    AtStart(&'static str),
     OutputSize { width_at: usize, height_at: usize },
 }
 
@@ -71,13 +73,14 @@ impl Target {
             Target::FrameWarpLead => Some("1.0 mouse, 0.5 controller"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
-            Target::RayReconstruction | Target::RtOption => Some("off"),
+            Target::RayReconstruction | Target::RawReflections | Target::RtOption => Some("off"),
             Target::RrPreset => Some("F"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::AtStart(default) => Some(default),
             Target::FsrRayRegeneration => Some("off"),
         }
     }
@@ -105,6 +108,7 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::RayReconstruction
+            | Target::RawReflections
             | Target::RtOption
             | Target::RrPreset
             | Target::TextureDetail
@@ -113,6 +117,7 @@ impl Target {
             | Target::FsrRayRegeneration
             | Target::CrowdDensity
             | Target::TrafficDensity
+            | Target::AtStart(_)
             | Target::Language => false,
         }
     }
@@ -235,6 +240,8 @@ pub fn renamed_key(key: &str) -> Option<&'static str> {
     RENAMED_KEYS.iter().find(|(old, _)| *old == key).map(|&(_, new)| new)
 }
 
+pub const ONCE: &str = "it is read once, when the game starts";
+
 pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "language",
@@ -254,9 +261,34 @@ pub const SETTINGS: &[Setting] = &[
             c("pt-BR", 8.0),
             c("ru", 9.0),
             c("it", 10.0),
+            c("pt-PT", 11.0),
         ],
         when: When::Now,
         env: Some("LEILA_LANGUAGE"),
+    },
+    Setting {
+        key: "game_language",
+        page: Page::Picture,
+        label: "Game language",
+        about: "The language the title is told when it asks Windows for the user's; default is Windows' own.",
+        target: Target::AtStart("auto"),
+        choices: &[
+            c("en-US", 0.0),
+            c("de-DE", 1.0),
+            c("fr-FR", 2.0),
+            c("es-ES", 3.0),
+            c("es-MX", 4.0),
+            c("it-IT", 5.0),
+            c("pt-BR", 6.0),
+            c("pl-PL", 7.0),
+            c("ru-RU", 8.0),
+            c("ja-JP", 9.0),
+            c("ko-KR", 10.0),
+            c("zh-CN", 11.0),
+            c("zh-TW", 12.0),
+        ],
+        when: When::Start(ONCE),
+        env: Some("LEILA_GAME_LANGUAGE"),
     },
     Setting {
         key: "resolution",
@@ -268,9 +300,13 @@ pub const SETTINGS: &[Setting] = &[
             c("3840x2160", size(3840, 2160)),
             c("5120x1440", size(5120, 1440)),
             c("3440x1440", size(3440, 1440)),
+            c("3840x1600", size(3840, 1600)),
             c("3840x1200", size(3840, 1200)),
+            c("3840x1080", size(3840, 1080)),
             c("2560x1440", size(2560, 1440)),
+            c("2560x1080", size(2560, 1080)),
             c("1920x1080", size(1920, 1080)),
+            c("1920x800", size(1920, 800)),
             c("1664x936", size(1664, 936)),
             c("1280x720", size(1280, 720)),
         ],
@@ -280,12 +316,14 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "frame_rate",
         page: Page::Picture,
-        label: "Frame-rate cap",
+        label: "Frame rate limit",
         about: "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock. The console's are 30, 40 and 60; above 60 the title is asked for a shorter interval (the log's \"frame interval: asked by the title\" shows what it took), and the layer's frame cap still holds the shown frames under the refresh.",
         target: field(0x660, Kind::U32),
         choices: &[
+            c("20", 20.0),
             c("30", 30.0),
             c("40", 40.0),
+            c("45", 45.0),
             c("60", 60.0),
             c("72", 72.0),
             c("90", 90.0),
@@ -296,6 +334,7 @@ pub const SETTINGS: &[Setting] = &[
             c("180", 180.0),
             c("240", 240.0),
             c("300", 300.0),
+            c("no limit", 1000.0),
         ],
         when: When::Now,
         env: Some("LEILA_FRAME_RATE"),
@@ -314,11 +353,12 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS, FSR, DittoSR or XeSS upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        about: "Render size while DLSS, FSR, DittoSR or XeSS upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, console 0.72, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
             c("ultra quality", 0.77),
+            c("console", 0.72),
             c("quality", 2.0 / 3.0),
             c("balanced", 0.58),
             c("performance", 0.5),
@@ -352,7 +392,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "dlss_nr",
         page: Page::Picture,
-        label: "DLSS 5 neural rendering",
+        label: "DLSS 5 (neural rendering)",
         about: "NVIDIA DLSS 5's 3D-Guided Neural Rendering (DLSS-NR) after DLSS or DLAA: the model re-lights and re-shades the upscaled picture from its colour, motion vectors and depth (changes the picture by design; the selectable high-end alternative mode). Needs DLSS or DLAA as the upscaler and NVIDIA's model nvngx_dlssnr.dll (RTX Remix 1.6, or the FP16 build for older RTX cards) in the DLSS model folder; GeForce RTX 50 by NVIDIA's word. Off by default.",
         target: Target::DlssNr,
         choices: SWITCH,
@@ -422,7 +462,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "fsr_ray_regeneration",
         page: Page::Picture,
-        label: "FSR Ray Regeneration",
+        label: "AMD FSR Ray Regeneration",
         about: "AMD's machine-learning denoiser on the title's ray-traced reflections, in place of the noise its own filter leaves (not on glass and car paint). AMD Radeon RX 9000 (RDNA 4) only, with amd_fidelityfx_denoiser_dx12.dll beside the FidelityFX loader. Off by default.",
         target: Target::FsrRayRegeneration,
         choices: SWITCH,
@@ -517,7 +557,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR, DittoSR or XeSS upscaling.",
+        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one, XeSS one on cards that are not Intel's). Needs DLSS, FSR, DittoSR or XeSS upscaling.",
         target: Target::FrameGeneration,
         choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
         when: When::Now,
@@ -526,16 +566,16 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "frame_generator",
         page: Page::Picture,
-        label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
+        label: "Frame generation by",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), DittoSR's (its ini's frame_gen=1) or Intel XeSS's. Each works with each upscaler.",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0), c("xess", 5.0)],
         when: When::Now,
         env: Some("LEILA_FRAME_GENERATOR"),
     },
     Setting {
         choices: &[c("off", 0.0), c("Path-traced-like", 1.0)],
-        ..rt_option("rt_quality", "RT quality",
+        ..rt_option("rt_quality", "Higher ray tracing quality",
             "Experimental DLSS RR preset (RR model, reflection guides, 75% RT sampling). Sun shadows ultra; local and distant-light shadows stay the title's. Explicit choices override preset defaults. Requires DLSS and a restart.",
             "LEILA_RT_QUALITY")
     },
@@ -570,12 +610,22 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "ray_reconstruction",
         page: Page::Picture,
-        label: "Ray Reconstruction",
+        label: "DLSS Ray Reconstruction",
         about: "Use DLSS Ray Reconstruction on the title's HDR lighting. Requires nvngx_dlssd.dll.",
         target: Target::RayReconstruction,
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("LEILA_RAY_RECONSTRUCTION"),
+    },
+    Setting {
+        key: "raw_reflections",
+        page: Page::Picture,
+        label: "Full-detail reflections (max ray tracing)",
+        about: "Sharper reflections, but the game runs clearly slower and uses more graphics memory. Best on cards with 10 GB or more. Needs DLSS, and turns on Ray Reconstruction too.",
+        target: Target::RawReflections,
+        choices: SWITCH,
+        when: When::Start("the title's reflections are set up once, at the start"),
+        env: Some("LEILA_RR_RAW"),
     },
     Setting {
         key: "reflex",
@@ -600,8 +650,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "frame_warp",
         page: Page::Picture,
-        label: "Frame warp (experimental)",
-        about: "Shift the view toward fresh input just before presenting. On uses the signed NVIDIA runtime and needs a restart. Native opts into Leila's rotation shader. Use Leila's presenter for either mode.",
+        label: "NVIDIA Reflex 2 (Frame Warp), experimental",
+        about: "Moves the camera just before the picture shows, so turning feels quicker. Edges can bend a little. On uses a file from NVIDIA and needs a restart. Native is Leila's own way and works on every card.",
         target: Target::FrameWarp,
         choices: &[c("off", 0.0), c("on", 1.0), c("native", 2.0)],
         when: When::Now,
@@ -631,9 +681,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "texture_detail",
         page: Page::Picture,
         label: "Texture detail",
-        about: "Streamed textures one or two levels coarser than the title asks for, at every distance: each level down takes about three quarters off the nearest textures' memory on the card. For a card whose memory fills (the VRAM row of the panel).",
+        about: "Streamed textures one or two levels coarser than the title asks for, at every distance: each level down takes about three quarters off the nearest textures' memory on the card. For a card whose memory fills (the VRAM row of the panel). Auto starts with full detail, goes one or two levels lower when the card's memory is almost full, and goes back up when there is enough room again. Full up close leaves the nearest textures whole and asks for the rest one level coarser.",
         target: Target::TextureDetail,
-        choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
+        choices: &[c("full", 0.0), c("full up close", 4.0), c("1 level down", 1.0), c("2 levels down", 2.0), c("auto", 3.0)],
         when: When::Now,
         env: Some("LEILA_TEXTURE_DETAIL"),
     },
@@ -656,6 +706,26 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LEILA_FIRST_PERSON"),
+    },
+    Setting {
+        key: "turn_fix",
+        page: Page::Picture,
+        label: "Cleaner fast camera turns",
+        about: "Takes out the title's limit on the camera's turn between two frames, so the motion vectors of fast turns are right, which can reduce smearing. Game build 1.0.2.1 only.",
+        target: Target::AtStart("off"),
+        choices: SWITCH,
+        when: When::Start(ONCE),
+        env: Some("LEILA_TURN_FIX"),
+    },
+    Setting {
+        key: "no_letterbox",
+        page: Page::Picture,
+        label: "No black bars in cutscenes",
+        about: "Takes out the title's black bars in cutscenes; things outside the usual picture may show at the edges. The opening movie keeps them. Game build 1.0.2.1 only.",
+        target: Target::AtStart("off"),
+        choices: SWITCH,
+        when: When::Start(ONCE),
+        env: Some("LEILA_NO_LETTERBOX"),
     },
     Setting {
         key: "scaling_mode",
@@ -789,7 +859,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("texture_quality", "Texture quality", "Texture quality; no reader of it was found.", 0x4d4, Kind::I32, QUALITY, When::Now),
     untested("volumetrics_quality", "Volumetrics quality", "Quality of volumetric effects (fog, light shafts).", 0x4d8, Kind::I32, QUALITY, When::Now),
     untested("water_quality", "Water quality", "Quality of water.", 0x4dc, Kind::I32, QUALITY, When::Now),
-    untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
+    untested("async_compute_enabled", "Game's async compute switch", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
     untested("alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now),
     untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, QUALITY, When::Now),
     untested("damage_models_enabled", "Damage models", "Damage models of vehicles and objects.", 0x4fc, Kind::Bool, SWITCH, When::Now),
@@ -823,7 +893,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("people_props_texture_limit", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
     Setting { env: Some("LEILA_RT_DIRECTIONAL_SHADOWS"), ..untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now) },
-    Setting { env: Some("LEILA_RT_LOCAL_SHADOWS"), ..untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now) },
+    Setting { env: Some("LEILA_RT_LOCAL_SHADOWS"), ..untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Start(ONCE)) },
     Setting { env: Some("LEILA_RT_LOD_LIGHT_SHADOWS"), ..untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now) },
     Setting { env: Some("LEILA_RT_DYNAMIC_SHADOWS"), ..untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now) },
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
@@ -870,6 +940,12 @@ mod renamed_tests {
             assert_eq!(renamed_key(old), Some(new));
         }
         assert_eq!(renamed_key("texture_distance_all"), None);
+    }
+
+    #[test]
+    fn ray_traced_lamp_shadows_wait_for_the_next_start() {
+        let setting = SETTINGS.iter().find(|s| s.key == "rt_local_shadows").unwrap();
+        assert!(matches!(setting.when, super::When::Start(_)));
     }
 
     #[test]

@@ -1,9 +1,7 @@
-import { Check, Info, Monitor, RotateCcw, Search, Wrench } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { Check, Info, Monitor, RotateCcw, Wrench } from "lucide-react";
 import type { Fix, Options, Report, View } from "../lib/api";
 import { FIX_GROUPS } from "../lib/fixes";
 import { fixOn } from "../lib/issues";
-import { reveal } from "../lib/reveal";
 
 function toggle(o: Options, key: string, on: boolean): Options {
   switch (key) {
@@ -13,27 +11,21 @@ function toggle(o: Options, key: string, on: boolean): Options {
   }
 }
 
-export function Fixes({ view, report, locked, spot, onChange, onReset }: {
+export function Fixes({ view, report, locked, onChange, onReset }: {
   view: View;
   report: Report | null;
   locked: boolean;
-  spot: string;
   onChange: (o: Options) => void;
   onReset: () => void;
 }) {
-  const [query, setQuery] = useState("");
-  const spotted = useRef<HTMLElement>(null);
-  useEffect(() => reveal(spotted.current), [spot]);
   const o = view.config.options;
   const gpu = report?.specs.gpu;
   const wrongCard = (f: Fix) => (!!f.vendor && gpu?.vendor !== f.vendor) || (!!f.notVendor && gpu?.vendor === f.notVendor);
-  const search = query.trim().toLowerCase();
   const groups = FIX_GROUPS.map(group => ({
     ...group,
     rows: Object.entries(group.fixes).flatMap(([key, text]) => {
       const fix = view.fixes.find(f => f.switch === key);
-      const words = [group.name, text.title, text.text, text.cost, fix?.title].join(" ").toLowerCase();
-      return fix && words.includes(search) ? [{ fix, ...text }] : [];
+      return fix ? [{ fix, ...text }] : [];
     }),
   })).filter(group => group.rows.length);
   return (
@@ -46,14 +38,9 @@ export function Fixes({ view, report, locked, spot, onChange, onReset }: {
         <button className="secondary-button" disabled={locked} onClick={onReset}>
           <RotateCcw size={15} /> Reset all fixes to recommended
         </button>
-        <label className="fix-search">
-          <Search size={16} />
-          <input type="search" aria-label="Search fixes" placeholder="Search problems like water, glass or NVIDIA…" value={query} onChange={e => setQuery(e.target.value)} />
-        </label>
         <span className="fix-gpu"><Monitor size={15} />{gpu ? `${gpu.name} · ${Math.round(gpu.vramMb / 1024)} GB video memory` : report ? "Graphics card not found" : "Checking your graphics card…"}</span>
       </header>
       {locked && <p className="inline-notice">Close the game before changing fixes.</p>}
-      {!groups.length && <p className="panel fix-empty muted">No matching fixes. Try “water”, “glass” or “NVIDIA”.</p>}
       {groups.map(({ id, name, hint, rows }) => {
         const count = rows.filter(({ fix }) => fixOn(o, fix) && !wrongCard(fix)).length;
         return (
@@ -69,10 +56,9 @@ export function Fixes({ view, report, locked, spot, onChange, onReset }: {
                 const enabled = fixOn(o, f) && !unavailable;
                 const descriptionId = `description-${f.switch}`;
                 const recommended = f.default && !f.manualOnly;
-                const here = f.switch === spot;
                 return (
-                  <article key={f.switch} ref={here ? spotted : undefined} tabIndex={here ? -1 : undefined}
-                    aria-label={title} className={`fix-row ${enabled ? "is-on" : ""} ${here ? "spot" : ""}`}>
+                  <article key={f.switch} data-row={f.switch} tabIndex={-1}
+                    aria-label={title} className={`fix-row ${enabled ? "is-on" : ""}`}>
                     <div>
                       <h3>{title}
                         {f.experimental && <span className="fix-badge">Experimental</span>}

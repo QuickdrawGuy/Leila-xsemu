@@ -532,6 +532,7 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     xma.array = arrays[4] as usize;
     xma.slots = (0..counts[4]).map(|_| Slot::default()).collect();
+    xma.states = (0..counts[4]).map(|_| AtomicU8::new(SLOT_INACTIVE)).collect();
     drop(xma);
     if super::apu::audio_pool_on() {
         let voices = counts[4] as usize;
@@ -617,7 +618,7 @@ fn save_carry(context: ContextWords, decoder: &xma::Decoder) -> bool {
     true
 }
 
-fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<xma::Decoder> {
+fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<Box<xma::Decoder>> {
     let address = context.get(8);
     if address == 0 {
         return None;
@@ -628,12 +629,12 @@ fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<xma
     let key = carry_mark(&buf, channels)?;
     bytes.write_at(0, &[0u8; 4]);
     let carry = lock(&CARRIES).kept.remove(&key)?;
-    let mut decoder = xma::Decoder::new(channels, rate);
+    let mut decoder = take_decoder(channels, rate);
     decoder.resume(&carry).then_some(decoder)
 }
 
 struct Voice {
-    decoder: Option<xma::Decoder>,
+    decoder: Option<Box<xma::Decoder>>,
     pcm: VecDeque<i16>,
     scratch: Vec<i16>,
     frame_buf: Vec<u8>,
@@ -667,18 +668,19 @@ struct Taken {
 struct Slot {
     voice: Mutex<Option<Voice>>,
     ring: Mutex<Taken>,
-    state: AtomicU8,
 }
 
 struct Xma {
     array: usize,
     slots: Vec<Slot>,
+    states: Vec<AtomicU8>,
 }
 
 impl Xma {
     const EMPTY: Xma = Xma {
         array: 0,
         slots: Vec::new(),
+        states: Vec::new(),
     };
 }
 
@@ -693,9 +695,10 @@ type VoiceBuffers = (VecDeque<i16>, Vec<i16>, Vec<u8>);
 struct VoicePool {
     room: usize,
     spare: Vec<VoiceBuffers>,
+    decoders: Vec<Box<xma::Decoder>>,
 }
 
-static BUFFERS: Mutex<VoicePool> = Mutex::new(VoicePool { room: 0, spare: Vec::new() });
+static BUFFERS: Mutex<VoicePool> = Mutex::new(VoicePool { room: 0, spare: Vec::new(), decoders: Vec::new() });
 
 fn empty_voice_buffers() -> VoiceBuffers {
     (
@@ -716,6 +719,27 @@ fn take_voice_buffers() -> VoiceBuffers {
         }
     }
     empty_voice_buffers()
+}
+
+fn take_decoder(channels: usize, rate: u32) -> Box<xma::Decoder> {
+    let kept = if super::apu::audio_pool_on() { lock(&BUFFERS).decoders.pop() } else { None };
+    match kept {
+        Some(mut decoder) => {
+            *decoder = xma::Decoder::new(channels, rate);
+            decoder
+        }
+        None => Box::new(xma::Decoder::new(channels, rate)),
+    }
+}
+
+fn give_decoder(decoder: Box<xma::Decoder>) {
+    if !super::apu::audio_pool_on() {
+        return;
+    }
+    let mut pool = lock(&BUFFERS);
+    if pool.decoders.len() < pool.room {
+        pool.decoders.push(decoder);
+    }
 }
 
 fn give_voice_buffers(mut pcm: VecDeque<i16>, mut scratch: Vec<i16>, mut frame: Vec<u8>) {
@@ -850,7 +874,12 @@ impl Xma {
             tracing::debug!(index, "XMA voice goes on from its overlap buffer");
         }
         let (mut pcm, mut scratch, mut frame_buf) = match voice.take() {
-            Some(old) => (old.pcm, old.scratch, old.frame_buf),
+            Some(old) => {
+                if let Some(decoder) = old.decoder {
+                    give_decoder(decoder);
+                }
+                (old.pcm, old.scratch, old.frame_buf)
+            }
             None => take_voice_buffers(),
         };
         pcm.clear();
@@ -873,7 +902,7 @@ impl Xma {
                 ended_ms: None,
             },
         });
-        slot.state.store(SLOT_ACTIVE, Ordering::Release);
+        self.states[index as usize].store(SLOT_ACTIVE, Ordering::Release);
         drop(voice);
         wake_decoder_slot(index);
     }
@@ -886,7 +915,7 @@ impl Xma {
         let (voice, taken, words) = {
             let mut voice = lock(&slot.voice);
             let ring = lock(&slot.ring);
-            slot.state.store(SLOT_INACTIVE, Ordering::Release);
+            self.states[index as usize].store(SLOT_INACTIVE, Ordering::Release);
             (voice.take(), *ring, context.snapshot(&ring))
         };
         let Some(voice) = voice else {
@@ -909,6 +938,9 @@ impl Xma {
             "XMA voice disabled"
         );
         give_voice_buffers(voice.pcm, voice.scratch, voice.frame_buf);
+        if let Some(decoder) = voice.decoder {
+            give_decoder(decoder);
+        }
     }
 
     fn advance_read_no_wake(&self, index: u32, blocks: u32) -> bool {
@@ -946,7 +978,7 @@ impl Xma {
         let start = Instant::now();
         busy.clear();
         busy.extend((worker_id..self.slots.len()).step_by(workers).filter_map(|i| {
-            (self.slots[i].state.load(Ordering::Acquire) != SLOT_INACTIVE).then_some(i as u32)
+            (self.states[i].load(Ordering::Acquire) != SLOT_INACTIVE).then_some(i as u32)
         }));
         let mut active = 0;
         let mut first = true;
@@ -956,7 +988,7 @@ impl Xma {
                     return false;
                 };
                 let slot = &self.slots[index as usize];
-                let state = slot.state.load(Ordering::Acquire);
+                let state = self.states[index as usize].load(Ordering::Acquire);
                 if state == SLOT_INACTIVE {
                     return false;
                 }
@@ -978,7 +1010,7 @@ impl Xma {
                 } else {
                     SLOT_ACTIVE
                 };
-                slot.state.store(next_state, Ordering::Release);
+                self.states[index as usize].store(next_state, Ordering::Release);
                 more
             });
             first = false;
@@ -1102,7 +1134,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
-    let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, context.rate()));
+    let decoder = voice.decoder.get_or_insert_with(|| take_decoder(channels, context.rate()));
     voice.scratch.clear();
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&voice.frame_buf, frame.bits, &mut voice.scratch) {
@@ -1194,7 +1226,7 @@ fn voice_log(xma: &Xma) {
     *last = Some(Instant::now());
     drop(last);
     for (index, slot) in xma.slots.iter().enumerate() {
-        if slot.state.load(Ordering::Acquire) == SLOT_INACTIVE {
+        if xma.states[index].load(Ordering::Acquire) == SLOT_INACTIVE {
             continue;
         }
         let Some(context) = xma.context(index as u32) else {
@@ -2046,8 +2078,8 @@ mod tests {
             slots: vec![Slot {
                 voice: Mutex::new(Some(voice)),
                 ring: Mutex::new(Taken::default()),
-                state: AtomicU8::new(SLOT_ACTIVE),
             }],
+            states: vec![AtomicU8::new(SLOT_ACTIVE)],
         });
         let context = state.context(0).unwrap();
         context.set(0, 2 | 20 << 12 | 1 << 20 | 4 << 22);
@@ -2083,6 +2115,32 @@ mod tests {
     }
 
     #[test]
+    fn a_used_decoder_starts_as_a_new_one() {
+        let mut used = Box::new(xma::Decoder::new(2, 32_000));
+        assert!(used.resume(&xma::Carry { block_len: [128, 256], samples: vec![0.25; xma::FRAME_SAMPLES] }));
+        assert_ne!(used.carry(), xma::Decoder::new(2, 32_000).carry());
+        {
+            let mut pool = lock(&BUFFERS);
+            pool.room = pool.room.max(4);
+        }
+        give_decoder(used);
+        for (channels, rate) in [(1, 48_000), (2, 24_000), (2, 48_000)] {
+            let mut got = take_decoder(channels, rate);
+            let mut new = xma::Decoder::new(channels, rate);
+            assert_eq!((got.channels(), got.carry()), (new.channels(), new.carry()));
+            for seed in 0..40u32 {
+                let data: Vec<u8> = (0..300u32).map(|i| (i.wrapping_mul(seed * 2 + 77) >> 3) as u8).collect();
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                let (x, y) = (got.decode(&data, 2400, &mut a), new.decode(&data, 2400, &mut b));
+                assert_eq!((x.is_ok(), &a), (y.is_ok(), &b));
+            }
+            assert_eq!(got.carry(), new.carry());
+            give_decoder(got);
+        }
+        println!("a voice is {} bytes, a slot {}, a decoder {}", size_of::<Voice>(), size_of::<Slot>(), size_of::<xma::Decoder>());
+    }
+
+    #[test]
     fn disabled_voice_buffers_return_cleared_and_are_reused() {
         let _serial = lock(&CONTEXT_TESTS);
         {
@@ -2110,7 +2168,7 @@ mod tests {
     fn xma_snapshot_keeps_format_and_merges_only_changed_fields() {
         let _serial = lock(&CONTEXT_TESTS);
         let mut words = [0u32; 16];
-        let state = Xma { array: words.as_mut_ptr() as usize, slots: vec![Slot::default()] };
+        let state = Xma { array: words.as_mut_ptr() as usize, slots: vec![Slot::default()], states: vec![AtomicU8::new(SLOT_INACTIVE)] };
         let context = state.context(0).unwrap();
         context.set(0, 2 | 1 << 20 | 4 << 22 | 3 << 27);
         context.set(1, 3 | 2 << 12 | 5 << 17 | 2 << 24 | 3 << 27 | 1 << 29);
@@ -2141,7 +2199,7 @@ mod tests {
     fn xma_publication_uses_the_live_read_position() {
         let _serial = lock(&CONTEXT_TESTS);
         let mut words = [0u32; 16];
-        let state = Xma { array: words.as_mut_ptr() as usize, slots: vec![Slot::default()] };
+        let state = Xma { array: words.as_mut_ptr() as usize, slots: vec![Slot::default()], states: vec![AtomicU8::new(SLOT_INACTIVE)] };
         let context = state.context(0).unwrap();
         context.set(0, 4 << 22 | 3 << 27);
         context.set(1, 1 << 31);
@@ -2166,6 +2224,7 @@ mod tests {
         let state = std::sync::Arc::new(Xma {
             array: words.as_mut_ptr() as usize,
             slots: vec![Slot::default()],
+            states: vec![AtomicU8::new(SLOT_INACTIVE)],
         });
         let context = state.context(0).unwrap();
         context.set(0, 4 << 22);
@@ -2214,8 +2273,8 @@ mod tests {
             slots: (0..2).map(|_| Slot {
                 voice: Mutex::new(Some(queued_voice(4))),
                 ring: Mutex::new(Taken::default()),
-                state: AtomicU8::new(SLOT_ACTIVE),
             }).collect(),
+            states: (0..2).map(|_| AtomicU8::new(SLOT_ACTIVE)).collect(),
         });
         let mut outputs = Vec::new();
         for i in 0..2 {
@@ -2775,7 +2834,6 @@ mod tests {
                 slots.push(Slot {
                     voice: Mutex::new(Some(voice)),
                     ring: Mutex::new(Taken::default()),
-                    state: AtomicU8::new(SLOT_ACTIVE),
                 });
                 bufs.push((input, output, output_apu));
                 let ctx = Context(unsafe { words.as_mut_ptr().add(i * 16) });
@@ -2789,6 +2847,7 @@ mod tests {
             }
             let xma = Xma {
                 array: words.as_mut_ptr() as usize,
+                states: slots.iter().map(|_| AtomicU8::new(SLOT_ACTIVE)).collect(),
                 slots,
             };
             (xma, words, bufs)

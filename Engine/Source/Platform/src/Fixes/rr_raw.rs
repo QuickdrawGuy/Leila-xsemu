@@ -146,6 +146,10 @@ pub fn install(hash: &str, base: usize) {
     if !leila_gpu::rr::raw_reflections() {
         return;
     }
+    if crate::rr_boot::armed() {
+        tracing::info!("rr raw reflections: LEILA_RR_RAW has the title's reflections already; LEILA_RR_RAW_DENOISERS leaves them alone");
+        return;
+    }
     if !accepts_build(hash) {
         tracing::warn!("rr raw reflections: the Series master build (1.0.2.1) only; left off");
         return;

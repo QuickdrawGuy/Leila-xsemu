@@ -195,11 +195,16 @@ pub(crate) struct Translated {
     depth_first: bool,
     pub(crate) replaced: bool,
     plan: OnceLock<Arc<host::Plan>>,
+    plan_together: OnceLock<Arc<host::Plan>>,
 }
 
 impl Translated {
     pub(crate) fn plan(&self) -> Arc<host::Plan> {
         Arc::clone(self.plan.get_or_init(|| Arc::new(host::Plan::of(self))))
+    }
+
+    pub(crate) fn plan_together(&self) -> Arc<host::Plan> {
+        Arc::clone(self.plan_together.get_or_init(|| Arc::new(host::Plan::together(self))))
     }
 }
 
@@ -272,13 +277,17 @@ impl Shader {
             .unwrap_or_default()
     }
 
+    fn near(&self) {
+        crate::listahead::fetch(&raw const self.translated, size_of_val(&self.translated));
+    }
+
     pub(crate) fn translated(&self) -> Option<&Translated> {
         timed(
             &self.translated,
             || {
                 let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
                 let zone = leila_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let direct = (crate::root_srv::enabled() || leila_shader::emit::promote::enabled()) && !crate::shader_replace::has_entry(&self.hash, self.stage);
+                let direct = self.direct();
                 let mut done = translate(&self.container, false, direct, spill_cell);
                 drop(zone);
                 let mut without = false;
@@ -462,6 +471,27 @@ impl Shader {
         }).as_deref()
     }
 
+    fn lean_translation(
+        &self,
+        lists: bool,
+        form: leila_shader::emit::lean::Form<'_>,
+    ) -> Option<leila_shader::emit::HostShader> {
+        let direct = !lists && self.direct();
+        match crate::shader_cache::host_shader_lean(&self.container, direct, form) {
+            Ok((host, _)) => Some(host),
+            Err(error) => {
+                tracing::debug!(stage = self.stage, hash = %self.hash, %error, "lean translation: none");
+                None
+            }
+        }
+    }
+
+    fn direct(&self) -> bool {
+        (crate::root_srv::enabled() || leila_shader::emit::promote::enabled())
+            && !crate::shader_replace::has_entry(&self.hash, self.stage)
+            && !rr_raw::takes(&self.hash)
+    }
+
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
         timed_variant(
             &self.quad,
@@ -572,6 +602,7 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
         depth_first: false,
         replaced: false,
         plan: OnceLock::new(),
+        plan_together: OnceLock::new(),
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
@@ -717,6 +748,7 @@ fn translated_from_meta(host: leila_shader::emit::HostShader, meta: crate::shade
         depth_first: meta.depth_first,
         replaced: false,
         plan: OnceLock::new(),
+        plan_together: OnceLock::new(),
     }
 }
 
@@ -788,6 +820,22 @@ const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geomet
 
 fn pipeline<'a>(this: This) -> &'a Pipeline {
     unsafe { &*this.cast::<Pipeline>() }
+}
+
+pub(crate) fn near(this: This, n: u8) -> bool {
+    use crate::listahead::fetch;
+    if this.is_null() {
+        return false;
+    }
+    if n == 0 {
+        fetch(this.cast::<Pipeline>(), size_of::<Pipeline>());
+        return true;
+    }
+    let p = pipeline(this);
+    if n == 1 {
+        fetch(p.shaders.as_ptr(), size_of_val(&p.shaders[..]));
+    }
+    make::near(&p.host, n)
 }
 
 pub(crate) fn bound(this: This) {
@@ -1219,7 +1267,7 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
-mod blobs;
+pub(crate) mod blobs;
 mod catalog;
 mod compiler_guard;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
@@ -1227,9 +1275,10 @@ mod created;
 pub(crate) mod host;
 mod known;
 mod make;
-pub(crate) use make::set_glass_safe;
+pub(crate) use make::{none_being_made, phases_done, set_glass_safe, total_ram_gib, worker_stack};
 mod manifest;
 pub(crate) mod readpack;
+pub(crate) mod rr_raw;
 pub(crate) mod samplers;
 mod water_direct;
 

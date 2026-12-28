@@ -741,6 +741,13 @@ fn entry_made(i: u32) -> Option<&'static Entry> {
     TABLE.made(i)
 }
 
+#[inline]
+pub(crate) fn near(i: u32) {
+    if let Some(entry) = entry_made(i) {
+        crate::listahead::fetch(entry, size_of::<Entry>());
+    }
+}
+
 fn answers(key: u64, generation: u32) -> bool {
     key != 0 && (key >> 32) as u32 & !TEXTURE == generation
 }

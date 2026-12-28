@@ -40,7 +40,15 @@ pub fn ask(on: Option<bool>) {
 }
 
 pub fn asked() -> bool {
-    ASKED_OVERRIDE.load(Relaxed) == 2
+    ASKED_OVERRIDE.load(Relaxed) == 2 || crate::rrraw::state::boot_mode()
+}
+
+pub(crate) fn hit_target(render: [u32; 2]) -> Option<ID3D12Resource> {
+    convert::hit_target(render)
+}
+
+pub(crate) fn given_up() -> bool {
+    GIVEN_UP.load(Relaxed)
 }
 
 pub fn ready() -> bool {
@@ -540,6 +548,22 @@ pub(crate) fn note_view(words: &[u32]) {
     }
 }
 
+pub(crate) fn note_raw_view(camera: &crate::rrraw::hit::Camera) {
+    let mut world_to_view = camera.world_to_view;
+    for j in 0..3 {
+        world_to_view[3][j] =
+            -(0..3).map(|i| f64::from(camera.position[i]) * f64::from(world_to_view[i][j])).sum::<f64>() as f32;
+    }
+    let view = View {
+        world_to_view,
+        view_to_world: camera.view_to_world,
+        position: camera.position,
+        scale: [camera.projection[0][0], camera.projection[1][1]],
+        projection: None,
+    };
+    *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some(view);
+}
+
 pub(crate) fn note_hit_distance(resource: usize) {
     *HIT.lock().unwrap_or_else(|e| e.into_inner()) =
         Some((resource, crate::queue::presented() + 1));
@@ -615,6 +639,7 @@ pub(crate) struct Guides {
     pub reactive: Option<ID3D12Resource>,
     pub specular_mv: Option<ID3D12Resource>,
     pub packed: bool,
+    pub converted: bool,
     pub view: Option<View>,
     _held: Vec<crate::resource::Held>,
 }
@@ -714,14 +739,15 @@ pub(crate) fn gather(
         ));
     }
     let mut held = Vec::new();
-    let improved = quality().hit_distance && !raw_reflections();
+    let raw = crate::rrraw::state::boot_mode();
+    let improved = quality().hit_distance && !raw_reflections() && !raw;
     let (mut hit_tex, taken) = if improved {
         reflections::take(list, now, render)
     } else {
         (None, None)
     };
     let view = guide_view(taken, view());
-    let noted = if improved { None } else { *HIT.lock().unwrap_or_else(|e| e.into_inner()) };
+    let noted = if improved || raw { None } else { *HIT.lock().unwrap_or_else(|e| e.into_inner()) };
     if let Some((res, frame)) = noted
         && now.saturating_sub(frame) <= FRESH_FRAMES
         && let Ok(tex) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
@@ -806,6 +832,7 @@ pub(crate) fn gather(
                 inverted: depth_inverted,
             }),
             hit_fill(),
+            raw,
         ) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
@@ -821,6 +848,7 @@ pub(crate) fn gather(
             reactive: color.map(|_| reactive_out),
             specular_mv,
             packed: true,
+            converted: true,
             view,
             _held: held,
         });
@@ -860,9 +888,20 @@ pub(crate) fn gather(
         reactive: None,
         specular_mv,
         packed: map.roughness == Roughness::Packed,
+        converted: false,
         view,
         _held: held,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn test_convert(
+    list: &HostList, size: [u32; 2], surface: &ID3D12Resource, color: &ID3D12Resource, raw: bool,
+) -> Result<ID3D12Resource, String> {
+    let kinds = convert::Kinds::of(&Map::parse(BUILT_IN)?);
+    let inputs = std::array::from_fn(|_| convert::Input { texture: surface, view_format: 28 });
+    let [_, _, _, _, mask] = convert::record(list, size, kinds, &inputs, None, Some(color), None, None, false, raw)?;
+    Ok(mask)
 }
 
 #[cfg(test)]

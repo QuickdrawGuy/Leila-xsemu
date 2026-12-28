@@ -74,10 +74,15 @@ fn parse_env_bool(value: &str) -> Option<bool> {
 
 pub(crate) fn small_bar_most() -> u64 {
     static MOST: OnceLock<u64> = OnceLock::new();
-    *MOST.get_or_init(|| small_bar_bytes(std::env::var("LEILA_CVV_SMALL").ok().as_deref()))
+    *MOST.get_or_init(|| match std::env::var("LEILA_CVV_SMALL").ok() {
+        None => crate::cardwindow::small_share(),
+        text => small_bar_bytes(text.as_deref()),
+    })
 }
 
-const SMALL_BAR_BYTES: u64 = 176 << 20;
+const SMALL_BAR_BYTES: u64 = 64 << 20;
+
+const SMALL_BAR_TRY: u64 = 4 << 20;
 
 fn small_bar_bytes(value: Option<&str>) -> u64 {
     let Some(value) = value else { return 0 };
@@ -96,7 +101,7 @@ pub(crate) fn small_bar_full() {
     if !SMALL_FULL.swap(true, Ordering::Relaxed) {
         tracing::info!(
             taken_mib = SMALL_TAKEN.load(Ordering::Relaxed) >> 20,
-            "small BAR (LEILA_CVV_SMALL): refused by the driver; what comes next stays in the PC's memory"
+            "small BAR (LEILA_CVV_SMALL): full; no more is asked for, what comes next stays in the PC's memory"
         );
     }
 }
@@ -178,6 +183,16 @@ pub(crate) fn has_expanded_bar(total: u64) -> bool {
     total > MIN_EXPANDED_BAR_BYTES
 }
 
+pub(crate) fn whole_card_seen(device: &ID3D12Device) -> bool {
+    static SEEN: OnceLock<bool> = OnceLock::new();
+    *SEEN.get_or_init(|| {
+        let Some(api) = api() else { return false };
+        let (mut total, mut free) = (0u64, 0u64);
+        let status = unsafe { (api.query_cvv)(device.as_raw(), &raw mut total, &raw mut free) };
+        status == 0 && has_expanded_bar(total)
+    })
+}
+
 pub(crate) fn cpu_visible_vidmem(device: &ID3D12Device) -> Option<u64> {
     static TOTAL: OnceLock<Option<u64>> = OnceLock::new();
     *TOTAL.get_or_init(|| {
@@ -189,8 +204,9 @@ pub(crate) fn cpu_visible_vidmem(device: &ID3D12Device) -> Option<u64> {
         let mut free = 0u64;
         let status = unsafe { (api.query_cvv)(device.as_raw(), &raw mut total, &raw mut free) };
         if status != 0 || total == 0 {
-            tracing::warn!(status, total, "NvAPI_D3D12_QueryCpuVisibleVidmem unavailable");
-            return None;
+            let made = small_bar_most() > 0 && create_cpu_visible_heap(device, SMALL_BAR_TRY).is_ok();
+            tracing::warn!(status, total, made, "NvAPI_D3D12_QueryCpuVisibleVidmem unavailable");
+            return made.then(small_bar_most);
         }
         tracing::info!(
             total_mib = total >> 20,
@@ -255,6 +271,7 @@ mod tests {
         assert_eq!(small_bar_bytes(Some("1")), SMALL_BAR_BYTES);
         assert_eq!(small_bar_bytes(Some("64")), 64 << 20);
         assert_eq!(small_bar_bytes(Some("900")), 0);
+        assert!((0..=1024u64).all(|n| !has_expanded_bar(small_bar_bytes(Some(&n.to_string())))));
         let taken = AtomicU64::new(0);
         assert!(take_within(&taken, 1, 128 << 10));
         assert_eq!(taken.load(Ordering::Relaxed), 64 << 10);

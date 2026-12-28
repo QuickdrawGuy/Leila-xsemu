@@ -25,6 +25,14 @@ Files:
   Engine/Source/Graphics/src/Upscaling/sharpen.rs
 
 ------------------------------------------------------------------------------
+Intel XeSS SDK 3.0.2
+Licence: Intel Simplified Software License (Version October 2022)
+Copyright: Copyright (C) 2025 Intel Corporation
+Full text: Launcher/src/licenses/xess.txt. Third-party programs in it: Launcher/src/licenses/xess-third-party.txt.
+Files:
+  libxess.dll, libxess_fg.dll and libxell.dll in the released leila.exe, unchanged
+
+------------------------------------------------------------------------------
 AMD address library (addrlib), as shipped in Mesa
 Licence: MIT
 Copyright: Copyright (C) 2007-2026 Advanced Micro Devices, Inc. All rights reserved.
@@ -244,7 +252,7 @@ Files:
   Engine/Source/Platform/src/SystemApi/modules/AudioVideo/audio.rs
   Engine/Source/Platform/src/SystemApi/modules/Data/files/opens.rs
   Engine/Source/Platform/src/SystemApi/modules/Devices/gameinput/mouse.rs
-  Engine/Source/Platform/src/SystemApi/modules/Platform/xmem.rs
+  Engine/Source/Platform/src/SystemApi/modules/Platform/xmem/xmem.rs
   Engine/Source/Shader/src/emit/buffer_tests.rs
   Engine/Source/Shader/src/emit/by_hash.rs
   Engine/Source/Shader/src/emit/by_hash/stripped_gone.rs
@@ -305,13 +313,32 @@ Files:
 ------------------------------------------------------------------------------
 larp-more-better
 Licence: GPL-3.0-or-later
-By way of Tequila, larp-frontier or the work by skuza-oss and contributors.
+By way of Tequila, larp-frontier or the work by skuza-oss and contributors, and
+directly from v0.8.1.
 Files:
   Engine/Source/Graphics/src/Descriptors/sampler.rs
+  Engine/Source/Graphics/src/Pipelines/pipeline/rr_raw.rs
+  Engine/Source/Graphics/src/RayTracing/rr/convert.rs
+  Engine/Source/Graphics/src/RayTracing/rrraw/distance.rs
+  Engine/Source/Graphics/src/RayTracing/rrraw/energy.rs
+  Engine/Source/Graphics/src/RayTracing/rrraw/guides/glass.rs
+  Engine/Source/Graphics/src/RayTracing/rrraw/guides/mod.rs
+  Engine/Source/Graphics/src/RayTracing/rrraw/guides/specular_motion.rs
+  Engine/Source/Graphics/src/RayTracing/rrraw/guides/surfaces.rs
+  Engine/Source/Graphics/src/RayTracing/rrraw/guides/water.rs
+  Engine/Source/Graphics/src/RayTracing/rrraw/hit.rs
+  Engine/Source/Graphics/src/RayTracing/rrraw/indirect.rs
+  Engine/Source/Graphics/src/RayTracing/rrraw/layers.rs
+  Engine/Source/Graphics/src/RayTracing/rrraw/rrraw.rs
+  Engine/Source/Graphics/src/RayTracing/rrraw/state.rs
   Engine/Source/Graphics/src/RayTracing/rt/rt.rs
+  Engine/Source/Graphics/src/Submission/list/thin.rs
   Engine/Source/Graphics/src/Upscaling/dlss/dlss.rs
   Engine/Source/Graphics/src/Upscaling/dlss/mask_combine.rs
+  Engine/Source/Platform/src/Fixes/rr_boot.rs
   Engine/Source/Shader/src/emit/cube_array.rs
+  Engine/Source/Shader/src/emit/lower/rr_raw.rs
+  Engine/Source/Shader/src/emit/raw_sites.rs
 
 ------------------------------------------------------------------------------
 larp-amd (iceboerg00/larp-amd)

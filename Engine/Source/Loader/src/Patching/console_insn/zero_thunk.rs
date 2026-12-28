@@ -59,6 +59,11 @@ fn thunk(limit: usize) -> Option<Vec<u8>> {
     (code.len() <= SLOT).then_some(code)
 }
 
+fn first_bytes(limit: usize) -> Option<[[u8; 2]; 2]> {
+    let code = thunk(limit)?;
+    Some([[code[0], code[1]], [0xEB, code[3] + 2]])
+}
+
 fn page_bytes() -> Vec<u8> {
     let mut bytes = vec![0xCC; SLOT * REGISTERS];
     for (limit, slot) in bytes.chunks_exact_mut(SLOT).enumerate() {
@@ -98,12 +103,12 @@ fn entered(code: &[u8], start: u64, at: u64) -> bool {
 }
 
 #[cfg(windows)]
-pub(super) use host::{configure, patch, resumes};
+pub(super) use host::{configure, fault_again, patch, resumes};
 
 #[cfg(windows)]
 mod host {
     use super::super::{REPLACING, Sites, exchange, span};
-    use super::{AROUND, LOOP, SLOT, SWITCH, entered, loop_bytes, page_bytes, site_bytes};
+    use super::{AROUND, LOOP, REGISTERS, SLOT, SWITCH, entered, first_bytes, loop_bytes, page_bytes, site_bytes};
     use std::sync::atomic::{
         AtomicBool, AtomicU64,
         Ordering::{Acquire, Relaxed, Release},
@@ -132,6 +137,23 @@ mod host {
     pub(in super::super) fn resumes(at: u64) -> bool {
         fence(Acquire);
         ON.load(Relaxed) && TRIED.find(at) == Some(true)
+    }
+
+    pub(in super::super) fn fault_again(on: bool) -> bool {
+        let page = PAGE.load(Acquire);
+        if page == 0 || REPLACING.swap(true, Acquire) {
+            return false;
+        }
+        let done = unsafe { turn(page, on) };
+        REPLACING.store(false, Release);
+        done
+    }
+
+    pub(super) unsafe fn turn(page: u64, on: bool) -> bool {
+        (0..REGISTERS).filter_map(|limit| Some((limit, first_bytes(limit)?))).all(|(limit, [native, faults])| {
+            let (old, new) = if on { (native, faults) } else { (faults, native) };
+            span(page + (limit * SLOT) as u64, 2).is_some_and(|span| unsafe { exchange(span, &old, &new) }.is_ok())
+        })
     }
 
     pub(in super::super) unsafe fn patch(at: u64, next: u64, limit: usize) {
@@ -485,6 +507,29 @@ mod tests {
                     check(code, limit, 24, bytes);
                 }
             }
+            unsafe { RemoveVectoredExceptionHandler(veh) };
+        }
+
+        #[test]
+        fn a_turned_thunk_faults_and_does_the_same() {
+            use std::sync::atomic::Ordering::Relaxed;
+            let page = Page::new(&page_bytes());
+            let faults = || super::super::super::BY_KIND[0].load(Relaxed);
+            let veh = unsafe { AddVectoredExceptionHandler(1, Some(emulating)) };
+            assert!(!veh.is_null());
+            let lacks = std::arch::x86_64::__cpuid(0x8000_0008).ebx & 1 == 0;
+            for on in [true, false] {
+                assert!(unsafe { super::super::host::turn(page.0 as u64, on) }, "{on}");
+                for limit in CALLED {
+                    let before = faults();
+                    check(page.0 as u64 + (limit * SLOT) as u64, limit, 0, 0x3980);
+                    if on && lacks {
+                        assert!(faults() > before, "limit {limit}: no exception");
+                    }
+                }
+            }
+            let now = unsafe { std::slice::from_raw_parts(page.0, SLOT * REGISTERS) };
+            assert_eq!(now, page_bytes(), "as it was");
             unsafe { RemoveVectoredExceptionHandler(veh) };
         }
 

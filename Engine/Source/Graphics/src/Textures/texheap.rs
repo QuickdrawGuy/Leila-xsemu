@@ -32,6 +32,10 @@ unsafe extern "C" {
     fn leila_d3d12ma_tight_alignment(heaps: *mut c_void) -> i32;
     fn leila_d3d12ma_spares(heaps: *mut c_void, count: u64);
     fn leila_d3d12ma_release_aged(heaps: *mut c_void, min_age_ms: u64);
+    fn leila_d3d12ma_heap_of(texture: *mut c_void) -> *mut c_void;
+    fn leila_d3d12ma_emptiest(heaps: *mut c_void, floor: u64, used: *mut u64, size: *mut u64, elsewhere: *mut u64) -> *mut c_void;
+    fn leila_d3d12ma_drain(heaps: *mut c_void, heap: *mut c_void) -> i32;
+    fn leila_d3d12ma_used(heaps: *mut c_void, heap: *mut c_void) -> u64;
     #[cfg(test)]
     fn leila_d3d12ma_destroy(heaps: *mut c_void);
 }
@@ -272,20 +276,24 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(block_size());
+    let never = NO_HEAP.get();
+    let grow = if never { -1 } else { i32::from(crate::cardmem::may_grow(block_size())) };
     let made = unsafe {
         leila_d3d12ma_texture(
             allocator.raw,
             host.device.as_raw(),
             desc,
             state.0,
-            grow.into(),
+            grow,
             &mut texture,
             &mut bytes,
             &mut how,
             &mut saved,
         )
     };
+    if never && (made.is_err() || texture.is_null()) {
+        return None;
+    }
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -345,6 +353,47 @@ pub(crate) fn release_aged_spares() {
     }
     let Some(allocator) = ALLOCATOR.get() else { return };
     unsafe { leila_d3d12ma_release_aged(allocator.raw, SPARE_GRACE_MS) };
+}
+
+thread_local! {
+    static NO_HEAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn with_no_new_heap<R>(make: impl FnOnce() -> R) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            NO_HEAP.set(false);
+        }
+    }
+    NO_HEAP.set(true);
+    let _reset = Reset;
+    make()
+}
+
+pub(crate) fn heap_of(texture: &ID3D12Resource) -> usize {
+    unsafe { leila_d3d12ma_heap_of(texture.as_raw()) as usize }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Emptiest {
+    pub(crate) heap: usize,
+    pub(crate) size: u64,
+}
+
+pub(crate) fn emptiest(floor: u64) -> Option<Emptiest> {
+    let allocator = ALLOCATOR.get()?;
+    let (mut used, mut size, mut elsewhere) = (0, 0, 0);
+    let heap = unsafe { leila_d3d12ma_emptiest(allocator.raw, floor, &mut used, &mut size, &mut elsewhere) } as usize;
+    (heap != 0).then_some(Emptiest { heap, size })
+}
+
+pub(crate) fn drain(heap: usize) -> bool {
+    ALLOCATOR.get().is_some_and(|a| unsafe { leila_d3d12ma_drain(a.raw, heap as *mut c_void) } != 0)
+}
+
+pub(crate) fn used_in(heap: usize) -> u64 {
+    ALLOCATOR.get().map_or(0, |a| unsafe { leila_d3d12ma_used(a.raw, heap as *mut c_void) })
 }
 
 #[cfg(test)]

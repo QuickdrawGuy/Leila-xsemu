@@ -75,6 +75,9 @@ pub(crate) fn gone(object: usize, address: usize) {
 }
 
 pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64, bool)> {
+    if own_memory(desc) {
+        return None;
+    }
     let found = place(address, desc);
     if found.is_some() {
         COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
@@ -125,6 +128,10 @@ pub(crate) fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
 fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
     (a.Dimension, a.Width, a.Height, a.DepthOrArraySize, a.MipLevels, a.Format, a.SampleDesc.Count, a.SampleDesc.Quality, a.Flags)
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
+}
+
+fn own_memory(desc: &D3D12_RESOURCE_DESC) -> bool {
+    matches!(desc.Format.0, 26 | 33 | 34 | 39 | 42) && crate::rrraw::state::preparing()
 }
 
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64, bool)> {
@@ -216,6 +223,9 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     for (&address, m) in members.range(range.0..range.1) {
+        if own_memory(&m.desc) {
+            continue;
+        }
         let mut page_count = 0u32;
         for page in under(address, m.end) {
             by_page.entry(page).or_default().push(ones.len());
@@ -388,6 +398,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         }
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
+        crate::cardroom::stays(&host.device, &heap);
         held += desc.SizeInBytes;
         heaps.push(heap);
     }

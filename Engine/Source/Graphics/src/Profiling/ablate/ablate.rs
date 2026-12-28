@@ -28,7 +28,7 @@ const DISPATCHES: [(u64, u16); 6] = [
 const ANY_DISPATCH: u64 = NO_RAY_HITS | HALF_RAY_HITS | NO_SHADOW_RAYS | NO_PROBES | NO_VOLUMETRICS | NO_SIMS;
 pub(crate) const ANY_DRAW: u64 = NO_PIXELS | NO_SHADOW_DRAWS | NO_MAIN_DRAWS | NO_SCREEN_DRAWS;
 
-const NAMES: [(u64, &str); 16] = [
+const NAMES: [(u64, &str); 18] = [
     (DROP_UAV_WAITS, "waits"),
     (NO_PIXELS, "draws without pixels"),
     (NO_SHADOW_DRAWS, "shadow draws"),
@@ -45,9 +45,11 @@ const NAMES: [(u64, &str); 16] = [
     (NO_UPSCALE, "upscales"),
     (NO_FRAMEGEN, "generated frames"),
     (STATE_TWICE, "state commands repeated"),
+    (WINDOW_FENCE, "waits ahead of distant windows"),
+    (COPIES_BEFORE_TILES, "batches sent ahead of tile mappings"),
 ];
 
-static DONE: [[AtomicU64; 2]; 16] = [const { [const { AtomicU64::new(0) }; 2] }; 16];
+static DONE: [[AtomicU64; 2]; 18] = [const { [const { AtomicU64::new(0) }; 2] }; 18];
 static KEPT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn did(bit: u64, n: u64) {
@@ -216,6 +218,18 @@ pub(crate) fn may_go(p: &HostPipeline) -> bool {
     })
 }
 
+pub(crate) fn out_unbound(p: &HostPipeline, depth: bool) -> bool {
+    if p.compute || !may_go(p) {
+        return false;
+    }
+    let all = p.stages.iter().fold(0, |all, s| all | groups(&s.shader.hash));
+    let (how, bit) = draw_of(all, depth, flip::on);
+    if how == Draw::Out {
+        did(bit, 1);
+    }
+    how == Draw::Out
+}
+
 pub(crate) fn draw(p: &HostPipeline, depth: bool) -> Draw {
     if !flip::on(ANY_DRAW) {
         return Draw::Whole;
@@ -258,6 +272,10 @@ static CARD: Mutex<Option<[f64; 2]>> = Mutex::new(None);
 
 pub(crate) fn card(idle: f64, copies: f64) {
     *CARD.lock().unwrap_or_else(|e| e.into_inner()) = Some([idle, copies]);
+}
+
+pub(crate) fn card_idle() -> Option<f64> {
+    CARD.lock().unwrap_or_else(|e| e.into_inner()).map(|c| c[0])
 }
 
 pub(crate) fn card_said(ms: f64, draws: f64) -> String {

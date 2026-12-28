@@ -258,8 +258,12 @@ fn look() -> (Option<Figures>, u64) {
         add(LOOKS_OVER, 1);
     }
     let (figures, heaps) = (l.figures, l.heaps);
-    let gov_change = if dynamic_vram_enabled() && TEXTURE_DROP_PLACED.load(Relaxed) {
+    let dynamic = TEXTURE_AUTO.load(Relaxed) || dynamic_vram_enabled();
+    let gov_change = if dynamic && TEXTURE_DROP_PLACED.load(Relaxed) {
         l.governor.step(figures, now)
+    } else if !dynamic && l.governor.level > 0 {
+        let old = std::mem::replace(&mut l.governor, DynamicGovernor::new()).level;
+        Some((old, 0, "the player chose a fixed texture detail"))
     } else {
         None
     };
@@ -348,6 +352,7 @@ static AUTO_TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
 static TEXTURE_DROP_PLACED: AtomicBool = AtomicBool::new(false);
 
 static DYNAMIC_VRAM_ON: OnceLock<bool> = OnceLock::new();
+static TEXTURE_AUTO: AtomicBool = AtomicBool::new(false);
 
 const HARD_OVER_BUDGET_HOLD: Duration = Duration::from_secs(2);
 const HARD_OVER_BUDGET_COOLDOWN: Duration = Duration::from_secs(4);
@@ -467,11 +472,31 @@ fn dynamic_vram_enabled() -> bool {
     })
 }
 
+pub fn ask_texture_auto(on: bool) {
+    if TEXTURE_AUTO.swap(on, Relaxed) != on {
+        tracing::info!(on, "card memory: texture detail follows the card's memory");
+    }
+}
+
 pub fn ask_texture_drop(levels: u32) {
     let levels = levels.min(MOST_TEXTURE_DROP);
     if USER_TEXTURE_DROP.swap(u64::from(levels), Relaxed) != u64::from(levels) {
         tracing::info!("card memory: streamed textures {levels} levels below the title's choice");
     }
+}
+
+static NEAR_TEXTURES_WHOLE: AtomicBool = AtomicBool::new(false);
+
+pub fn ask_texture_near(whole: bool) {
+    if NEAR_TEXTURES_WHOLE.swap(whole, Relaxed) != whole {
+        tracing::info!(on = whole, "card memory: the nearest streamed textures keep the title's choice");
+    }
+}
+
+const NEAREST_BAND: u32 = 3;
+
+fn user_drop(levels: u64, near_whole: bool, band: u32) -> u64 {
+    if near_whole && band >= NEAREST_BAND { 0 } else { levels }
 }
 
 const MOST_TEXTURE_DROP: u32 = 2;
@@ -480,8 +505,9 @@ fn combine_texture_drop(user: u64, auto: u64) -> u32 {
     user.max(auto).min(u64::from(MOST_TEXTURE_DROP)) as u32
 }
 
-pub fn texture_drop() -> u32 {
-    combine_texture_drop(USER_TEXTURE_DROP.load(Relaxed), AUTO_TEXTURE_DROP.load(Relaxed))
+pub fn texture_drop(band: u32) -> u32 {
+    let user = user_drop(USER_TEXTURE_DROP.load(Relaxed), NEAR_TEXTURES_WHOLE.load(Relaxed), band);
+    combine_texture_drop(user, AUTO_TEXTURE_DROP.load(Relaxed))
 }
 
 fn stream_pressure_on() -> bool {
@@ -500,10 +526,10 @@ fn stream_pressure_on() -> bool {
 
 pub fn band_drop(band: u32) -> u32 {
     if !stream_pressure_on() {
-        return texture_drop();
+        return texture_drop(band);
     }
     BAND_CALLS.fetch_add(1, Relaxed);
-    texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
+    texture_drop(band).max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
 }
 
 static BAND_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -840,7 +866,7 @@ mod tests {
     use super::{
         CARD_OVER_MOST, DynamicGovernor, Figures, HARD_OVER_BUDGET_HOLD, LOWER_FRAMES, MOST_BOUNCES, MOST_PRESSURE,
         NO_FIGURES, Pressure, RAISE_FRAMES, RECOVERY_HOLD, ROOM_UNIT, SPARES_MOST, SPARES_ROOM, SPARES_TIGHT, Sample,
-        SparesMode, adaptive_drop, alias_share_asked, ask_cap, ask_texture_drop, band_drop, combine_texture_drop,
+        SparesMode, adaptive_drop, alias_share_asked, ask_cap, ask_texture_drop, ask_texture_near, user_drop, band_drop, combine_texture_drop,
         dynamic_vram_enabled, packs_on, parse_percent, parse_spares, parse_trim_cap, place_allowed, publish_room,
         read_room, reserve_for, share_decision, shares_at, small_card, spare_blocks_for, target_for, SHARE_UNDER,
         parse_alias_share_12gb,
@@ -1003,7 +1029,17 @@ mod tests {
         for band in 0..=3 {
             assert_eq!(band_drop(band), 1, "band {band}");
         }
+        ask_texture_near(true);
+        assert_eq!([0, 1, 2, 3].map(band_drop), [1, 1, 1, 0]);
+        ask_texture_near(false);
         ask_texture_drop(0);
+    }
+
+    #[test]
+    fn the_nearest_band_is_left_alone_only_when_asked() {
+        assert_eq!([0, 2, 3].map(|band| user_drop(1, true, band)), [1, 1, 0]);
+        assert_eq!([0, 2, 3].map(|band| user_drop(2, false, band)), [2; 3]);
+        assert_eq!(combine_texture_drop(user_drop(1, true, 3), 2), 2);
     }
 
     #[test]

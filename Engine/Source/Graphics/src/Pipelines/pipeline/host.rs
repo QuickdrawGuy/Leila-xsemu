@@ -11,6 +11,7 @@ use windows::core::{Interface, PCSTR};
 
 use super::{Shader, Translated};
 use crate::host::host;
+use crate::listbinds::{Few, Room};
 
 #[cfg(test)]
 #[path = "host/tests.rs"]
@@ -114,15 +115,24 @@ fn shadow_coverage(device: &ID3D12Device) -> bool {
         if !leila_core::switch::on("LEILA_SHADOW_COVERAGE") {
             return false;
         }
-        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
-        let asked = unsafe {
-            device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut options).cast(), size_of_val(&options) as u32)
-        };
-        let tier = if asked.is_ok() { options.ConservativeRasterizationTier } else { Default::default() };
+        let tier = coverage_tier(device);
         let on = covers_exactly(tier);
         tracing::info!(on, tier = tier.0, "sun shadows: opaque casters cover every texel they touch (LEILA_SHADOW_COVERAGE)");
         on
     })
+}
+
+fn coverage_tier(device: &ID3D12Device) -> D3D12_CONSERVATIVE_RASTERIZATION_TIER {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    let asked = unsafe {
+        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut options).cast(), size_of_val(&options) as u32)
+    };
+    if asked.is_ok() { options.ConservativeRasterizationTier } else { Default::default() }
+}
+
+pub fn shadow_coverage_offered() -> bool {
+    static CAN: OnceLock<bool> = OnceLock::new();
+    crate::host::host_if_initialized().is_some_and(|h| *CAN.get_or_init(|| covers_exactly(coverage_tier(&h.device))))
 }
 
 fn covers_exactly(tier: D3D12_CONSERVATIVE_RASTERIZATION_TIER) -> bool {
@@ -566,39 +576,75 @@ pub(crate) struct Stage {
     pub(crate) walks_listed: bool,
     pub(crate) heap_structures: bool,
     pub(crate) quad: bool,
-    fallback: bool,
+    pub(super) fallback: bool,
     lists: bool,
     pub(crate) plan: Arc<Plan>,
+    pub(crate) plan_together: Option<Arc<Plan>>,
+}
+
+impl Stage {
+    #[inline]
+    pub(crate) fn plan_now(&self, together: bool) -> &Plan {
+        match &self.plan_together {
+            Some(plan) if together => plan,
+            _ => &self.plan,
+        }
+    }
 }
 
 pub(crate) struct Plan {
-    pub(crate) direct: Vec<crate::root_srv::Read>,
+    room: Room,
+    pub(crate) users: Option<Few<leila_shader::emit::UserData>>,
+    pub(crate) direct: Few<crate::root_srv::Read>,
     pub(crate) cbvs: bool,
     pub(crate) lists: bool,
     pub(crate) memory: bool,
     pub(crate) structures: bool,
     pub(crate) biased: [u64; 4],
     pub(crate) structure_user: [Option<(u8, u32)>; leila_shader::emit::sites::RTAS_VIEWS as usize],
-    pub(crate) table_used: Vec<leila_shader::UsedResource>,
-    pub(crate) tables: Vec<TablePlan>,
+    pub(crate) table_used: Few<leila_shader::UsedResource>,
+    pub(crate) tables: Few<TablePlan>,
 }
 
+struct TableLists {
+    slot: u8,
+    every_slot: bool,
+    used: Vec<leila_shader::UsedResource>,
+    named: Vec<Option<leila_shader::ResourceType>>,
+    named_bits: Vec<u64>,
+    indexed: Vec<leila_shader::resource::RootIndexedView>,
+    halves: Vec<u32>,
+    half_dwords: Vec<u32>,
+    slot_bits: Vec<u64>,
+    #[cfg(feature = "diagnostics")]
+    constant_reads: Vec<(u32, u32, u32)>,
+}
+
+#[derive(Clone, Copy, Default)]
 pub(crate) struct TablePlan {
     pub(crate) slot: u8,
-    pub(crate) used: Vec<leila_shader::UsedResource>,
-    pub(crate) named: Vec<Option<leila_shader::ResourceType>>,
-    pub(crate) named_bits: Vec<u64>,
-    pub(crate) indexed: Vec<leila_shader::resource::RootIndexedView>,
-    pub(crate) halves: Vec<u32>,
-    pub(crate) half_dwords: Vec<u32>,
-    pub(crate) slot_bits: Vec<u64>,
+    pub(crate) used: Few<leila_shader::UsedResource>,
+    pub(crate) named: Few<Option<leila_shader::ResourceType>>,
+    pub(crate) named_bits: Few<u64>,
+    pub(crate) indexed: Few<leila_shader::resource::RootIndexedView>,
+    pub(crate) halves: Few<u32>,
+    pub(crate) half_dwords: Few<u32>,
+    pub(crate) slot_bits: Few<u64>,
     pub(crate) every_slot: bool,
     #[cfg(feature = "diagnostics")]
-    pub(crate) constant_reads: Vec<(u32, u32, u32)>,
+    pub(crate) constant_reads: Few<(u32, u32, u32)>,
 }
 
 impl Plan {
     pub(super) fn of(t: &Translated) -> Plan {
+        Self::laid(t, false)
+    }
+
+    pub(super) fn together(t: &Translated) -> Plan {
+        Self::laid(t, true)
+    }
+
+    fn laid(t: &Translated, together: bool) -> Plan {
         use leila_shader::RootType;
         use leila_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
         let host = &t.host;
@@ -624,7 +670,7 @@ impl Plan {
             .collect();
         slots.sort_unstable();
         slots.dedup();
-        let tables = slots
+        let tables: Vec<TableLists> = slots
             .into_iter()
             .map(|slot| {
                 let used: Vec<_> = table_used.iter().filter(|u| u.slot == slot).copied().collect();
@@ -644,7 +690,7 @@ impl Plan {
                 let mut halves: Vec<u32> = half_dwords.iter().map(|d| d / 8).collect();
                 halves.sort_unstable();
                 halves.dedup();
-                TablePlan {
+                TableLists {
                     slot,
                     used,
                     named,
@@ -674,8 +720,62 @@ impl Plan {
                 }
             })
             .collect();
+        let direct = crate::root_srv::reads(host);
+        let mut room = if together {
+            let mut end = Room::needs::<TablePlan>(0, tables.len());
+            for t in &tables {
+                end = Room::needs::<u64>(end, t.named_bits.len());
+                end = Room::needs::<u64>(end, t.slot_bits.len());
+                end = Room::needs::<u32>(end, t.halves.len());
+                end = Room::needs::<u32>(end, t.half_dwords.len());
+                end = Room::needs::<leila_shader::resource::RootIndexedView>(end, t.indexed.len());
+            }
+            end = Room::needs::<leila_shader::emit::UserData>(end, host.user_data.len());
+            end = Room::needs::<crate::root_srv::Read>(end, direct.len());
+            for t in &tables {
+                end = Room::needs::<Option<leila_shader::ResourceType>>(end, t.named.len());
+            }
+            for t in &tables {
+                end = Room::needs::<leila_shader::UsedResource>(end, t.used.len());
+                #[cfg(feature = "diagnostics")]
+                {
+                    end = Room::needs::<(u32, u32, u32)>(end, t.constant_reads.len());
+                }
+            }
+            Room::together(Room::needs::<leila_shader::UsedResource>(end, table_used.len()))
+        } else {
+            Room::default()
+        };
+        let mut plans: Vec<TablePlan> = tables
+            .iter()
+            .map(|t| TablePlan { slot: t.slot, every_slot: t.every_slot, ..TablePlan::default() })
+            .collect();
+        let held = room.hold(&plans);
+        for (p, t) in plans.iter_mut().zip(&tables) {
+            p.named_bits = room.put(&t.named_bits);
+            p.slot_bits = room.put(&t.slot_bits);
+            p.halves = room.put(&t.halves);
+            p.half_dwords = room.put(&t.half_dwords);
+            p.indexed = room.put(&t.indexed);
+        }
+        let users = together.then(|| room.put(&host.user_data));
+        let direct = room.put(&direct);
+        for (p, t) in plans.iter_mut().zip(&tables) {
+            p.named = room.put(&t.named);
+        }
+        for (p, t) in plans.iter_mut().zip(&tables) {
+            p.used = room.put(&t.used);
+            #[cfg(feature = "diagnostics")]
+            {
+                p.constant_reads = room.put(&t.constant_reads);
+            }
+        }
+        let table_used = room.put(&table_used);
+        let tables = room.fill(held, &plans);
         Plan {
-            direct: crate::root_srv::reads(host),
+            room,
+            users,
+            direct,
             cbvs: host.user_data.iter().any(|u| leila_shader::emit::promote::cbv_index(u).is_some()),
             lists: host.root_srvs.contains(&SLOT_TABLES)
                 || host.user_data.iter().any(|u| leila_shader::emit::promote::view(u).is_some()),
@@ -733,6 +833,33 @@ impl Stage {
         }
         translation(&self.shader, self.quad, self.lists)
             .expect("host pipelines are made from translated shaders")
+    }
+}
+
+impl HostPipeline {
+    pub(super) fn near(&self, n: u8) -> bool {
+        use crate::listahead::fetch;
+        if n == 2 {
+            for stage in &self.stages {
+                fetch(stage, size_of::<Stage>());
+            }
+            return true;
+        }
+        let together = crate::listbinds::on();
+        for stage in &self.stages {
+            let plan = stage.plan_now(together);
+            if n == 3 {
+                stage.shader.near();
+                fetch(plan, size_of::<Plan>());
+            } else {
+                if let Some(users) = &plan.users {
+                    fetch(users.as_ptr(), size_of_val(&users[..]));
+                }
+                fetch(plan.tables.as_ptr(), size_of_val(&plan.tables[..]));
+                fetch(plan.direct.as_ptr(), size_of_val(&plan.direct[..]));
+            }
+        }
+        n == 3
     }
 }
 
@@ -1179,9 +1306,25 @@ impl Recipe {
         t.map(|t| &t.host)
     }
 
-    pub(crate) fn build(&self, codes: &[Option<Arc<[u8]>>]) -> Result<TablePso, &'static str> {
+    pub(crate) fn state(&self) -> &str {
+        &self.state
+    }
+
+    pub(crate) fn lean_stages(&self) -> Option<[LeanStage<'_>; 2]> {
+        let ([mesh, pixel], [(false, false), (false, false)]) = (&self.shaders[..], &self.stages[..]) else { return None };
+        if !self.mesh || self.quad_stage || mesh.stage != "mesh" || pixel.stage != "pixel" {
+            return None;
+        }
+        let of = |shader| {
+            let t = translation(shader, false, self.lists).filter(|t| !t.replaced)?;
+            Some(LeanStage { shader, running: &t.host, lists: self.lists })
+        };
+        Some([of(mesh)?, of(pixel)?])
+    }
+
+    pub(crate) fn build(&self, what: &str, codes: &[Option<Arc<[u8]>>]) -> Result<TablePso, &'static str> {
         let host = host().ok_or("no host device")?;
-        super::blobs::label(format!("shader lab: {}", self.name));
+        super::blobs::label(format!("{what}: {}", self.name));
         let guard = super::compiler_guard::Here::new();
         let stages: Vec<_> = self
             .shaders
@@ -1236,6 +1379,30 @@ impl Recipe {
     }
 }
 
+pub(crate) struct LeanStage<'a> {
+    shader: &'a Shader,
+    running: &'a leila_shader::emit::HostShader,
+    lists: bool,
+}
+
+impl LeanStage<'_> {
+    pub(crate) fn running(&self) -> &leila_shader::emit::HostShader {
+        self.running
+    }
+
+    pub(crate) fn lean(&self, form: leila_shader::emit::lean::Form<'_>) -> Option<Vec<u8>> {
+        let mut host = self.shader.lean_translation(self.lists, form)?;
+        let code = std::mem::take(&mut host.dxil);
+        same_but_code(&host, self.running).then_some(code)
+    }
+}
+
+fn same_but_code(bare: &leila_shader::emit::HostShader, whole: &leila_shader::emit::HostShader) -> bool {
+    let mut whole = whole.clone();
+    whole.dxil = Vec::new();
+    *bare == whole
+}
+
 pub(crate) struct TablePso {
     pub(crate) first_bind: FirstBind,
     pub(crate) pso: ID3D12PipelineState,
@@ -1247,6 +1414,7 @@ pub(crate) struct HostPipeline {
     pub(crate) table_fallback: Option<Box<TableFallback>>,
     pub(crate) depth_bias: Option<[f32; 3]>,
     _shared_shadow: Option<Arc<ShadowSlot>>,
+    pub(crate) raw: Option<Box<super::rr_raw::RawSibling>>,
     pub(crate) compute: bool,
     pub(crate) mesh: bool,
     pub(crate) first_bind: FirstBind,
@@ -1272,6 +1440,7 @@ pub(crate) struct HostPipeline {
     pub(crate) no_rt_skip: bool,
     pub(crate) no_rt_barrier: bool,
     pub(crate) lab: Option<Arc<crate::lab::Seat>>,
+    pub(crate) lean: Option<Arc<crate::meshlean::Seat>>,
 }
 
 fn barrier_without_inline_rt(hash: &str, inline_rt: bool) -> bool {
@@ -1325,6 +1494,18 @@ fn with_rect_fallback<T>(
         Err(_) if passed_over() => Fallback::PassedOver,
         Err(e) => Fallback::Refused(e),
     }
+}
+
+pub(super) fn promoted_or_lists<T>(
+    mut make: impl FnMut(bool, &mut bool) -> Option<T>,
+    passed_over: impl Fn() -> bool,
+) -> Option<T> {
+    let mut promoted = false;
+    let made = make(false, &mut promoted);
+    if promoted && made.is_none() && !passed_over() {
+        return make(true, &mut false);
+    }
+    made
 }
 
 fn conservative_retry_on() -> bool {
@@ -1408,8 +1589,45 @@ impl HostPipeline {
         }
         if crate::lab::on() {
             pipeline.lab = Some(Arc::new(crate::lab::Seat::new(Recipe::of(&pipeline, g, quad))));
+        } else if pipeline.mesh && pipeline.stages.len() == 2 && !quad && crate::meshlean::wanted() {
+            pipeline.lean = Some(crate::meshlean::Seat::new(Recipe::of(&pipeline, g, quad)));
+        }
+        if let [stage] = &pipeline.stages[..]
+            && pipeline.compute
+        {
+            pipeline.raw = super::rr_raw::RawSibling::of(stage, &pipeline.root);
         }
         Some(pipeline)
+    }
+
+    pub(crate) fn raw_bound(&self, token: crate::rrraw::state::Token) -> Option<&ID3D12PipelineState> {
+        self.raw.as_ref()?.bound(token)
+    }
+
+    pub(crate) fn raw_program(&self) -> Option<u64> {
+        self.raw_programs().next()
+    }
+
+    pub(crate) fn raw_programs(&self) -> impl Iterator<Item = u64> + Clone + '_ {
+        self.stages.iter().filter_map(super::rr_raw::program_of)
+    }
+
+    pub(crate) fn raw_executed(
+        &self,
+        list: &crate::host::HostList,
+        program: u64,
+        token: crate::rrraw::state::Token,
+        boot: Option<crate::rrraw::state::BootFrame>,
+        pso: usize,
+    ) {
+        use crate::rrraw::state::{BootNote, Taint, boot_note, note_bound, taint};
+        let sibling = self.raw_bound(token).is_some_and(|raw| raw.as_raw() as usize == pso);
+        match boot {
+            Some(frame) => boot_note(list, frame, BootNote::Dispatch { program, sibling }),
+            None if sibling => note_bound(program, token),
+            None if token.raw => taint(Taint::Refused(crate::rrraw::SIBLING_ABSENT)),
+            None => {}
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1428,37 +1646,24 @@ impl HostPipeline {
             && dynamic_bias_wanted()
             && g.is_some_and(|g| g.host_raster(true).1.is_some());
         let attempt = |dynamic: bool| {
-            let mut promoted = false;
-            let made = Self::make_variant(
-                device,
-                mesh_shaders,
-                ray_queries,
-                depth_bounds_supported,
-                dynamic,
-                &log_messages,
-                shaders,
-                g,
-                quad,
-                false,
-                &mut promoted,
-            );
-            if promoted && made.is_none() {
-                promoted = false;
-                return Self::make_variant(
-                    device,
-                    mesh_shaders,
-                    ray_queries,
-                    depth_bounds_supported,
-                    dynamic,
-                    &log_messages,
-                    shaders,
-                    g,
-                    quad,
-                    true,
-                    &mut promoted,
-                );
-            }
-            made
+            promoted_or_lists(
+                |lists, promoted| {
+                    Self::make_variant(
+                        device,
+                        mesh_shaders,
+                        ray_queries,
+                        depth_bounds_supported,
+                        dynamic,
+                        &log_messages,
+                        shaders,
+                        g,
+                        quad,
+                        lists,
+                        promoted,
+                    )
+                },
+                super::blobs::passed_over,
+            )
         };
         let made = attempt(dynamic);
         if dynamic && made.is_none() && !super::blobs::passed_over() {
@@ -1700,6 +1905,7 @@ impl HostPipeline {
                 quad,
                 lists,
                 plan: translated.plan(),
+                plan_together: crate::listbinds::ever().then(|| translated.plan_together()),
                 fallback,
             };
             let dwords = t.user_data_dwords();
@@ -2006,6 +2212,7 @@ impl HostPipeline {
             return Ok(HostPipeline {
                 table_fallback: None,
                 first_bind: FirstBind::default(),
+                raw: None,
                 depth_bias: None,
                 _shared_shadow: None,
                 compute: true,
@@ -2027,6 +2234,7 @@ impl HostPipeline {
                 card_name: std::sync::OnceLock::new(),
                 shared_name: std::sync::OnceLock::new(),
                 lab: None,
+                lean: None,
                 world: false,
                 coarse: std::sync::OnceLock::new(),
                 no_rt_skip,
@@ -2101,6 +2309,7 @@ impl HostPipeline {
             return Ok(HostPipeline {
                 table_fallback: None,
                 first_bind: FirstBind::default(),
+                raw: None,
                 depth_bias,
                 _shared_shadow: shared,
                 compute: false,
@@ -2122,6 +2331,7 @@ impl HostPipeline {
                 card_name: std::sync::OnceLock::new(),
                 shared_name: std::sync::OnceLock::new(),
                 lab: None,
+                lean: None,
                 world: g.draws_world_colour(),
                 coarse: std::sync::OnceLock::new(),
                 no_rt_skip: false,
@@ -2234,6 +2444,7 @@ impl HostPipeline {
         Ok(HostPipeline {
             table_fallback: None,
             first_bind: FirstBind::default(),
+            raw: None,
             depth_bias,
             _shared_shadow: shared,
             compute: false,
@@ -2254,6 +2465,7 @@ impl HostPipeline {
             card_name: std::sync::OnceLock::new(),
             shared_name: std::sync::OnceLock::new(),
             lab: None,
+            lean: None,
             world: g.draws_world_colour(),
             coarse: std::sync::OnceLock::new(),
             no_rt_skip: false,
@@ -2496,6 +2708,48 @@ fn mesh_pipeline(
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
+}
+
+pub(crate) fn mesh_of_our_own(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    mesh: &[u8],
+    pixel: Option<&[u8]>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    use windows::core::Interface;
+    #[repr(C)]
+    struct Stream {
+        root: Sub<*mut std::ffi::c_void>,
+        ms: Sub<D3D12_SHADER_BYTECODE>,
+        ps: Sub<D3D12_SHADER_BYTECODE>,
+        raster: Sub<D3D12_RASTERIZER_DESC>,
+        depth: Sub<D3D12_DEPTH_STENCIL_DESC>,
+        targets: Sub<D3D12_RT_FORMAT_ARRAY>,
+        topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+    }
+    let code = |c: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: c.as_ptr().cast(), BytecodeLength: c.len() };
+    let raster = D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, DepthClipEnable: true.into(), ..Default::default() };
+    let mut targets = D3D12_RT_FORMAT_ARRAY::default();
+    if pixel.is_some() {
+        targets.NumRenderTargets = 2;
+        targets.RTFormats[..2].fill(DXGI_FORMAT_R32G32B32A32_FLOAT);
+    }
+    let mut stream = Stream {
+        root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+        ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, code(mesh)),
+        ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, pixel.map(code).unwrap_or_default()),
+        raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, raster),
+        depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, D3D12_DEPTH_STENCIL_DESC::default()),
+        targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, targets),
+        topology: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE),
+    };
+    let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+        SizeInBytes: size_of::<Stream>(),
+        pPipelineStateSubobjectStream: std::ptr::from_mut(&mut stream).cast(),
+    };
+    let guard = super::compiler_guard::Here::new();
+    let made = unsafe { device.cast::<ID3D12Device2>()?.CreatePipelineState(&desc) };
+    if guard.crashed() { Err(windows::core::Error::empty()) } else { made }
 }
 
 fn code_slice(t: Option<&Translated>) -> &[u8] {
@@ -2980,6 +3234,7 @@ mod replacement_fallback_tests {
             depth_first: false,
             replaced,
             plan: OnceLock::new(),
+            plan_together: OnceLock::new(),
         }
     }
 
@@ -3263,6 +3518,7 @@ mod describe_tests {
             depth_first: false,
             replaced: false,
             plan: OnceLock::new(),
+            plan_together: OnceLock::new(),
         }
     }
 
@@ -3338,6 +3594,113 @@ mod describe_tests {
             #[cfg(feature = "diagnostics")]
             assert_eq!(got.constant_reads, exp.constant_reads);
         }
+    }
+
+    #[test]
+    #[ignore = "a bench"]
+    fn bench_of_plans() {
+        const PLANS: usize = 40_009;
+        let programs: Vec<Translated> = (0..PLANS as u32).map(|i| program(8 + i % 24, 6 + i % 10)).collect();
+        let mut other = Vec::new();
+        let loose: Vec<Plan> = programs.iter().map(|t| { other.push(vec![0u8; 3000]); Plan::of(t) }).collect();
+        let close: Vec<Plan> = programs.iter().map(|t| { other.push(vec![0u8; 3000]); Plan::together(t) }).collect();
+        for (name, plans) in [("a block each", &loose), ("together", &close)] {
+            let mut lines = 0;
+            for (plan, t) in plans.iter().zip(&programs) {
+                let mut seen = std::collections::HashSet::new();
+                let mut touch = |at: usize, bytes: usize| if bytes > 0 { seen.extend(at / 64..=(at + bytes - 1) / 64) };
+                read(plan, t, &mut touch);
+                lines += seen.len();
+            }
+            let (mut at, mut sum) = (1usize, 0usize);
+            let start = std::time::Instant::now();
+            for _ in 0..PLANS * 4 {
+                at = (at + 14_983) % PLANS;
+                read(&plans[at], &programs[at], &mut |from, bytes| {
+                    for k in (0..bytes).step_by(8) {
+                        sum = sum.wrapping_add(usize::from(unsafe { *((from + k) as *const u8) }));
+                    }
+                });
+            }
+            let ns = start.elapsed().as_nanos() as f64 / (PLANS * 4) as f64;
+            println!("{name}: {:.1} lines, {ns:.0} ns a plan ({sum})", lines as f64 / PLANS as f64);
+        }
+        println!("a plan {} bytes, a table of it {}", size_of::<Plan>(), size_of::<TablePlan>());
+    }
+
+    fn read(plan: &Plan, t: &Translated, touch: &mut impl FnMut(usize, usize)) {
+        fn list<T>(list: &[T], touch: &mut impl FnMut(usize, usize)) {
+            touch(list.as_ptr() as usize, size_of_val(list));
+        }
+        touch(std::ptr::from_ref(plan) as usize, size_of::<Plan>());
+        list(&plan.tables, touch);
+        for table in &plan.tables {
+            list(&table.named_bits, touch);
+            list(&table.slot_bits, touch);
+            list(&table.halves, touch);
+            list(&table.half_dwords, touch);
+        }
+        list(plan.users.as_deref().unwrap_or(&t.host.user_data), touch);
+    }
+
+    fn program(users: u32, entries: u32) -> Translated {
+        use leila_shader::{ResourceType, RootType, UsedResource};
+        let mut t = translated_test();
+        t.host.user_data = (0..users).map(|i| UserData { index: i, root: RootType::Table, slot: (i % 3) as u8, dword: i }).collect();
+        t.host.slot_views = vec![(1, 3)];
+        t.used = (0..entries)
+            .map(|k| UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: k * 8,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 0,
+                slot: (k % 3) as u8,
+            })
+            .collect();
+        t
+    }
+
+    #[test]
+    fn a_plan_in_one_block_says_the_same() {
+        use leila_shader::{ResourceType, RootType, UsedResource};
+        let mut t = translated_test();
+        t.host.user_data = (0..7)
+            .map(|i| UserData { index: i, root: if i % 3 == 0 { RootType::Table } else { RootType::Constants }, slot: (i % 5) as u8, dword: i })
+            .collect();
+        t.host.half_views = vec![(1, 40), (1, 8), (3, 16)];
+        t.host.slot_views = vec![(1, 70), (3, leila_shader::emit::EVERY_ENTRY)];
+        t.used = [(1, 0), (1, 5), (1, 70), (3, 2), (4, 1)]
+            .iter()
+            .map(|&(slot, entry)| UsedResource {
+                kind: if entry == 5 { ResourceType::Cbv } else { ResourceType::Srv },
+                root: RootType::Table,
+                table_offset_dwords: entry * 8,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 0,
+                slot,
+            })
+            .collect();
+        let (loose, close) = (Plan::of(&t), Plan::together(&t));
+        assert!(loose.users.is_none() && loose.tables.len() >= 3);
+        assert_eq!(close.users.as_deref(), Some(&t.host.user_data[..]));
+        assert_eq!(close.table_used, loose.table_used);
+        assert_eq!(close.direct.len(), loose.direct.len());
+        assert_eq!((close.cbvs, close.lists, close.memory, close.structures), (loose.cbvs, loose.lists, loose.memory, loose.structures));
+        assert_eq!((close.biased, close.structure_user), (loose.biased, loose.structure_user));
+        assert_eq!(close.tables.len(), loose.tables.len());
+        for (a, b) in close.tables.iter().zip(&loose.tables) {
+            assert_eq!((a.slot, a.every_slot), (b.slot, b.every_slot));
+            assert_eq!((a.used, a.named, a.named_bits), (b.used, b.named, b.named_bits));
+            assert_eq!((a.indexed, a.halves, a.half_dwords, a.slot_bits), (b.indexed, b.halves, b.half_dwords, b.slot_bits));
+        }
+        let from = close.tables.as_ptr() as usize;
+        assert_eq!(from % 64, 0);
+        assert!((close.table_used.as_ptr() as usize - from) < 2048);
     }
 }
 

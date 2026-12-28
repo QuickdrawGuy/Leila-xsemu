@@ -20,6 +20,11 @@ blake3.workspace = true
 tracing.workspace = true
 leila-tracy.workspace = true
 windows = { workspace = true, features = [
+    "Devices_Enumeration",
+    "Devices_Lights",
+    "Foundation",
+    "Foundation_Collections",
+    "UI",
     "Win32_Foundation",
     "Win32_Media_Audio",
     "Win32_System_Com",

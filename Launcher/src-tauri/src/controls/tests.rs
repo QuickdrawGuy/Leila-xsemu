@@ -88,6 +88,26 @@ fn keyboard_preserves_options_comments_and_unknown_keys_and_replaces_aliases() {
 }
 
 #[test]
+fn aiming_speed_is_kept_next_to_the_keys() {
+    let dir = Install::new("aim");
+    let file = launch::controls_ini(&dir.0);
+    assert_eq!(aim_speed(&dir.0), None);
+    set_aim_speed(&dir.0, "0.5").unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "ads_sensitivity = 0.5\n");
+    fs::write(&file, "[Keyboard]\r\nsensitivity = 2\r\nADS_Sensitivity = 1.50\r\nmove_up = K\r\n").unwrap();
+    assert_eq!(aim_speed(&dir.0).as_deref(), Some("1.50"));
+    set_aim_speed(&dir.0, "0.25").unwrap();
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.contains("sensitivity = 2\r\n") && text.contains("move_up = K\r\n"));
+    assert_eq!((text.to_lowercase().matches("ads_").count(), aim_speed(&dir.0).as_deref()), (1, Some("0.25")));
+    set_aim_speed(&dir.0, "1").unwrap();
+    assert_eq!(aim_speed(&dir.0), None);
+    for wrong in ["", "0", "3", "NaN", "fast"] {
+        assert!(set_aim_speed(&dir.0, wrong).is_err(), "{wrong}");
+    }
+}
+
+#[test]
 fn per_device_inheritance_raw_routes_and_default_omission_round_trip() {
     let dir = Install::new("pad");
     let c = fallback(&dir.0);

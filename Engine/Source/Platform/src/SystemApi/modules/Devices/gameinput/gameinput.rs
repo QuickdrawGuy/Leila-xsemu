@@ -16,6 +16,7 @@ use crate::{HleExport, HleModule};
 
 pub mod mouse;
 mod haptics;
+mod lights;
 mod taps;
 mod playstation;
 mod remap;
@@ -24,6 +25,7 @@ mod flydigi;
 mod ps5_trigger;
 mod script;
 mod sdl;
+mod speaker;
 mod stats;
 #[cfg(any(windows, test))]
 mod touchpad;
@@ -66,6 +68,7 @@ pub fn install_dualsense_triggers() {
     {
         playstation::install_hook();
         flydigi::start();
+        lights::start();
         haptics::install();
         install_console_ctrl_handler();
     }
@@ -100,6 +103,11 @@ pub fn dualsense_haptics_live() -> bool {
 
 pub fn set_dualsense_haptics_gain_db(db: f32) {
     haptics::set_gain_db(db);
+}
+
+pub fn set_dualsense_speaker_volume(percent: u32) -> bool {
+    speaker::set_volume(percent);
+    speaker::on()
 }
 
 pub fn set_dualsense_trigger_intensity(spec: &str) {
@@ -283,7 +291,16 @@ impl PadActivity {
 
 static ACTIVITY: PadActivity = PadActivity::new();
 
+static PAD_THERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn keys_heard() -> bool {
+    !mouse::keyboard_mouse_off() || !PAD_THERE.load(Ordering::Relaxed)
+}
+
 fn maps_keys() -> bool {
+    if mouse::keyboard_mouse_off() {
+        return keys_heard();
+    }
     ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
 }
 
@@ -1014,11 +1031,15 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        let any_pad = pads.iter().any(Option::is_some);
+        PAD_THERE.store(any_pad, Ordering::Relaxed);
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
         }
-        let any_pad = pads.iter().any(Option::is_some);
+        if !keys_heard() {
+            keys.clear();
+        }
         let mapped = !blocked && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
             mouse::discard_motion();

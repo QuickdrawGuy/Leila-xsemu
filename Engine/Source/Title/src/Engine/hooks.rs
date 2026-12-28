@@ -404,6 +404,7 @@ pub struct FrameHeapGlobals {
     pub cards: [usize; 1],
     pub gpupool: usize,
     pub gpupool_size: usize,
+    pub frame_count: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -426,6 +427,18 @@ pub struct TransientPages {
     pub context_cmdbuf_at: usize,
     pub submit_flag_at: usize,
     pub submit_flag: u8,
+    pub cursors: PageCursors,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PageCursors {
+    pub take: Function,
+    pub compute_take: Function,
+    pub close: Function,
+    pub close_list: Function,
+    pub compute_close: Function,
+    pub compute_close_list: Function,
+    pub compute_cmdbuf_at: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1074,6 +1087,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             cards: [4],
             gpupool: 0x77A_E390,
             gpupool_size: 0x77A_E398,
+            frame_count: 0x689_1A00,
         },
         transient: TransientPages {
             pool_base: 0x75D_F1B8,
@@ -1094,6 +1108,19 @@ const HOOKS: &[Hooks] = &[Hooks {
             context_cmdbuf_at: 0x1_2780,
             submit_flag_at: 0xC,
             submit_flag: 1,
+            cursors: PageCursors {
+                take: Function { rva: 0x49B0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56], rip_relative: &[] },
+                compute_take: Function { rva: 0x3_1B90, entry: &[0x41, 0x57, 0x41, 0x56, 0x56], rip_relative: &[] },
+                close: Function { rva: 0x4DA_A110, entry: &[0x56, 0x53, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+                close_list: Function { rva: 0x7270, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+                compute_close: Function { rva: 0x4FB_3B70, entry: &[0x56, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] },
+                compute_close_list: Function {
+                    rva: 0x10_E0B0,
+                    entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20],
+                    rip_relative: &[],
+                },
+                compute_cmdbuf_at: 0x1_2300,
+            },
         },
         materials: MaterialInstances {
             handles_at: 0x30,

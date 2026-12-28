@@ -12,6 +12,7 @@ pub(crate) struct Piece {
     pub(crate) data: *mut u8,
     pub(crate) arena: Option<usize>,
     pub(crate) own_bytes: u64,
+    pub(crate) lease: Option<crate::carduploads::Lease>,
 }
 
 struct Arena {
@@ -79,7 +80,7 @@ impl Staging {
             if made.len < len {
                 return Err(made);
             }
-            return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None, own_bytes: made.len });
+            return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None, own_bytes: made.len, lease: None });
         }
         if len > ARENA_PIECE_MOST {
             return Err(made);
@@ -120,7 +121,7 @@ impl Staging {
         a.used += piece;
         a.usage.waiting += 1;
         a.usage.idle_since = None;
-        Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i), own_bytes: 0 }
+        Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i), own_bytes: 0, lease: None }
     }
 
     pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {

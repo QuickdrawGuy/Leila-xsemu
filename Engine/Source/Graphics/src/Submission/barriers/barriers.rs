@@ -14,7 +14,7 @@ pub(crate) use fewer::Reads;
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
-const SYNC_COMPUTE_SHADING: u32 = 0x80;
+pub(crate) const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
@@ -247,6 +247,7 @@ pub(crate) fn holds(layout: u32, access: u32) -> bool {
         ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21),
         ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22),
         ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23),
+        ACCESS_UNORDERED_ACCESS => matches!(layout, LAYOUT_UNORDERED_ACCESS | 18 | 20),
         _ => false,
     }
 }
@@ -719,6 +720,7 @@ pub(crate) struct Read {
     says: Vec<(usize, bool, bool)>,
     twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
     twin_scoped: Vec<std::sync::Arc<crate::resource::Twin>>,
+    twins_named: Vec<std::sync::Arc<crate::resource::Twin>>,
     refused: u32,
     #[cfg(feature = "diagnostics")]
     told: Vec<(usize, u32)>,
@@ -741,6 +743,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.says.clear();
     read.twins.clear();
     read.twin_scoped.clear();
+    read.twins_named.clear();
     read.refused = 0;
     #[cfg(feature = "diagnostics")]
     {
@@ -929,6 +932,9 @@ impl Read {
         if let Some(twin) = twin {
             let [from, to] = r.layout.map(shared_layout);
             if from == LAYOUT_UNORDERED_ACCESS || to == LAYOUT_UNORDERED_ACCESS {
+                if crate::evict::may() {
+                    self.twins_named.push(twin.clone());
+                }
                 let g = Global { sync, access: r.access };
                 if twin_takes_scoped_barrier(crate::perf_flags::opt_barrier_twin_scope(), g) {
                     self.twin_scoped.push(twin.clone());
@@ -1069,6 +1075,7 @@ pub(crate) enum Wait {
     CopyAfter,
     StructureCopyBefore,
     StructureCopyAfter,
+    DistantWindows,
     #[cfg(feature = "diagnostics")]
     Dump,
 }
@@ -1090,6 +1097,10 @@ impl Wait {
             Wait::StructureCopyAfter => Global {
                 sync: [SYNC_COPY_RTAS | SYNC_BUILD_RTAS, SYNC_ALL],
                 access: [ACCESS_RTAS_WRITE, ACCESS_COMMON],
+            },
+            Wait::DistantWindows => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
             },
             #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
@@ -1113,6 +1124,7 @@ impl Wait {
             Wait::CopyAfter => "after a copy on the card",
             Wait::StructureCopyBefore => "before a copy of a ray-tracing structure",
             Wait::StructureCopyAfter => "after a copy of a ray-tracing structure",
+            Wait::DistantWindows => "before a draw of the distant windows",
             Wait::Dump => "before the dump's copies of the draw above",
         }
     }
@@ -1126,6 +1138,7 @@ impl Wait {
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
             Wait::StructureCopyBefore => stats::SITE_STRUCTURE_COPY_BEFORE,
             Wait::StructureCopyAfter => stats::SITE_STRUCTURE_COPY_AFTER,
+            Wait::DistantWindows => stats::SITE_DISTANT_WINDOWS,
             Wait::Dump => stats::SITE_DUMP,
         }
     }
@@ -1140,6 +1153,56 @@ pub(crate) fn clamp_buffer_barrier() -> bool {
         }
         on
     })
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Buffer {
+    sync: [u32; 2],
+    access: [u32; 2],
+    resource: *mut std::ffi::c_void,
+    offset: u64,
+    size: u64,
+}
+const _: () = assert!(
+    size_of::<Buffer>() == size_of::<windows::Win32::Graphics::Direct3D12::D3D12_BUFFER_BARRIER>()
+);
+
+impl Buffer {
+    pub(crate) fn whole(sync: [u32; 2], access: [u32; 2], resource: &ID3D12Resource) -> Buffer {
+        Buffer { sync, access, resource: resource.as_raw(), offset: 0, size: u64::MAX }
+    }
+}
+
+pub(crate) fn flush(list: &HostList) {
+    list.flush_pending_barriers();
+}
+
+pub(crate) fn record_buffers(list: &HostList, barriers: &[Buffer]) {
+    if barriers.is_empty() {
+        return;
+    }
+    list.flush_pending_barriers();
+    list.noted_barrier();
+    let group = D3D12_BARRIER_GROUP {
+        Type: windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: barriers.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: barriers.as_ptr().cast() },
+    };
+    unsafe { list.list7.Barrier(&[group]) };
+}
+
+pub(crate) fn record_textures7(list7: &ID3D12GraphicsCommandList7, barriers: &[Texture]) {
+    if !barriers.is_empty() {
+        record(list7, &[], barriers);
+    }
+}
+
+#[cfg(test)]
+impl Texture {
+    pub(crate) fn resource(&self) -> *mut core::ffi::c_void {
+        self.resource
+    }
 }
 
 pub(crate) fn wait_buffers(
@@ -1162,20 +1225,8 @@ pub(crate) fn wait_buffers(
         recorded(list, wait.site());
         crate::passes::by(wait.site());
     }
-    #[repr(C)]
-    struct BufferBarrier {
-        sync: [u32; 2],
-        access: [u32; 2],
-        resource: *mut std::ffi::c_void,
-        offset: u64,
-        size: u64,
-    }
-    const _: () = assert!(
-        std::mem::size_of::<BufferBarrier>()
-            == std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_BUFFER_BARRIER>()
-    );
     let mut entries = [const {
-        BufferBarrier {
+        Buffer {
             sync: [0; 2],
             access: [0; 2],
             resource: std::ptr::null_mut(),
@@ -1192,7 +1243,7 @@ pub(crate) fn wait_buffers(
         if count == entries.len() {
             return self::wait(list, wait);
         }
-        entries[count] = BufferBarrier {
+        entries[count] = Buffer {
             sync: g.sync,
             access: g.access,
             resource: raw,
@@ -1682,6 +1733,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> Re
             read.copies.clear();
             read.twins.clear();
             read.twin_scoped.clear();
+            read.twins_named.clear();
             return Err(ToDirect);
         }
         if !list.compute && crate::queues::async_compute()
@@ -1713,6 +1765,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> Re
             list.note_gpu_work();
         }
         fewer::title(list, read);
+        for twin in read.twins_named.drain(..) {
+            list.holds_twin(&twin);
+        }
         let has_twins = !read.twins.is_empty();
         if has_twins {
             list.flush_pending_barriers();
@@ -1783,6 +1838,7 @@ pub(crate) fn title_fits(list: &HostList, count: u32, groups: *const u8) -> bool
             read.copies.clear();
             read.twins.clear();
             read.twin_scoped.clear();
+            read.twins_named.clear();
             fits
         })
 }
@@ -2194,7 +2250,8 @@ pub(crate) mod stats {
     pub(crate) const TWINS_NOT: usize = 33;
     pub(crate) const SITE_STRUCTURE_COPY_BEFORE: usize = 34;
     pub(crate) const SITE_STRUCTURE_COPY_AFTER: usize = 35;
-    const COUNTERS: usize = 36;
+    pub(crate) const SITE_DISTANT_WINDOWS: usize = 36;
+    const COUNTERS: usize = 37;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     pub(crate) static PAIRS: Mutex<Option<HashMap<Global, u64>>> = Mutex::new(None);
@@ -2372,6 +2429,13 @@ mod compute_queue_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_distant_windows_wait_is_one_the_host_takes() {
+        let g = Wait::DistantWindows.global();
+        assert!(g.global_takes() && g.orders_indirect());
+        assert!((0..2).all(|i| valid_scope(g.sync[i], g.access[i], false)));
+    }
 
     #[test]
     fn structure_copy_waits_name_the_copy_stage() {

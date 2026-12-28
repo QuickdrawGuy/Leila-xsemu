@@ -1,3 +1,7 @@
+#[path = "raw_sites.rs"]
+pub(super) mod raw_sites;
+pub use raw_sites::{RR_RAW, RrRaw, rr_raw};
+pub(super) use raw_sites::with_rr_raw;
 use crate::dxbc::{Container, FourCC};
 use crate::identity::{self, Part};
 use crate::ir::Reg;
@@ -49,7 +53,15 @@ fn water_ultra_gi() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LEILA_WATER_ULTRA_GI").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| {
+        std::env::var("LEILA_WATER_ULTRA_GI").is_ok_and(|v| v.trim() == "1")
+            || std::env::var("LEILA_RR_RAW").is_ok_and(|v| raw_reflections_asked(&v))
+    })
+}
+
+fn raw_reflections_asked(value: &str) -> bool {
+    let value = value.trim();
+    value == "1" || value.eq_ignore_ascii_case("arm")
 }
 
 #[cfg(test)]
@@ -709,6 +721,8 @@ fn rules_for_base(container: &[u8]) -> [u8; 32] {
     let d = super::uniform_joins::keyed(d, h);
     let d = super::branch_gradients::keyed(d, h);
     let d = super::tuned::keyed(d, h);
+    let mesh = program.as_ref().is_some_and(|p| p.stage == crate::native::HwStage::Ms);
+    let d = vertices_keyed(d, super::lower::mesh_vertices().filter(|_| mesh));
     if super::host_uses_wave32() == wave32 && super::host_nvidia() == nvidia && ssr_wavewide() == ssr {
         DIGEST_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
@@ -719,6 +733,15 @@ fn rules_for_base(container: &[u8]) -> [u8; 32] {
         });
     }
     d
+}
+
+fn vertices_keyed(d: [u8; 32], most: Option<u32>) -> [u8; 32] {
+    let Some(n) = most else { return d };
+    let mut h = blake3::Hasher::new();
+    h.update(&d);
+    h.update(b"LEILA_MESH_VERTICES");
+    h.update(&n.to_le_bytes());
+    *h.finalize().as_bytes()
 }
 
 thread_local! {
@@ -929,6 +952,7 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_counted);
         any = true;
     }
+    any |= raw_sites::feed_rr_raw(h, &mut f);
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -1077,16 +1101,23 @@ mod tests {
     }
 
     #[test]
+    fn fewer_mesh_vertices_move_a_key_only_when_asked() {
+        assert_eq!(vertices_keyed([7; 32], None), [7; 32]);
+        assert_ne!(vertices_keyed([7; 32], Some(96)), [7; 32]);
+        assert_ne!(vertices_keyed([7; 32], Some(96)), vertices_keyed([7; 32], Some(64)));
+    }
+
+    #[test]
     fn scoped_and_core_sources_are_disjoint_and_unparsed_rules_stay_empty() {
         let core = crate::sources();
         let scoped = crate::scoped_sources();
         let (scoped, focus) = scoped.split_at(8);
-        assert_eq!(focus.len(), 6);
+        assert_eq!(focus.len(), 8);
         assert!(focus.iter().all(|s| !core.contains(s)));
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 8);
-        assert_eq!(aux.len(), 11);
+        assert_eq!(aux.len(), 12);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
@@ -1715,7 +1746,20 @@ mod auto_lane_pairs_tests {
 
 #[cfg(test)]
 mod water_ultra_gi_tests {
-    use super::{CODE, Rule, TEST_WATER_ULTRA_GI, WATER_GENERATOR, WATER_RULES, WHOLE, rule_for_host, water_rule};
+    use super::{
+        CODE, Rule, TEST_WATER_ULTRA_GI, WATER_GENERATOR, WATER_RULES, WHOLE, raw_reflections_asked, rule_for_host,
+        water_rule,
+    };
+
+    #[test]
+    fn raw_reflections_ask_for_the_water_rules_by_their_own_values() {
+        for on in ["1", " 1 ", "arm", "ARM"] {
+            assert!(raw_reflections_asked(on), "{on:?}");
+        }
+        for off in ["", "0", "off", "on", "2"] {
+            assert!(!raw_reflections_asked(off), "{off:?}");
+        }
+    }
 
     #[test]
     fn water_reflection_rules_are_present_and_gated() {
