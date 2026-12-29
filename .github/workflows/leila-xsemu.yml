@@ -13,6 +13,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       LEILA_CHANNEL: release
+      CARGO_TERM_VERBOSE: "true"
     steps:
       - name: Preserve upstream source line endings
         shell: pwsh
@@ -21,7 +22,7 @@ jobs:
       - name: Verify original release source and locked dependencies
         shell: pwsh
         run: |
-          git fetch --depth=1 https://github.com/tshadofr/Leila.git fd1431f22e28f821fef36afa1e81a84f0c5023e8
+          git fetch --depth=1 https://github.com/tshadofr/Leila.git c94ac0318bdeeb22b30ead179509556f5b0c8f2c
           if ($LASTEXITCODE -ne 0) { throw 'Upstream release fetch failed' }
           python apps/victory/ci/verify-upstream.py
           if ($LASTEXITCODE -ne 0) { throw 'Upstream source preservation failed' }
@@ -36,7 +37,7 @@ jobs:
       - name: Save built runner before launch validation
         uses: actions/upload-artifact@v4
         with:
-          name: leila-v2.4.0-xsemu-${{ github.sha }}
+          name: leila-v2.4.1-xsemu-build-diagnostics-${{ github.sha }}
           path: ${{ runner.temp }}/leila-target/x86_64-pc-windows-msvc/release/victory.exe
           if-no-files-found: error
       - name: Run original launcher tests and compatibility format tests
@@ -44,6 +45,12 @@ jobs:
         run: |
           cargo test --locked --release --target x86_64-pc-windows-msvc --target-dir "$env:RUNNER_TEMP/leila-target" --workspace -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'Launcher or compatibility tests failed' }
+      - name: Test the unchanged launcher frontend
+        shell: pwsh
+        run: |
+          $tests = @(Get-ChildItem Launcher/tests -Filter "*.test.mjs" | ForEach-Object FullName)
+          node --test @tests
+          if ($LASTEXITCODE -ne 0) { throw "Original frontend tests failed" }
       - name: Validate packaged shaders using the original engine loader
         shell: pwsh
         run: ./apps/victory/ci/shader-loader.ps1
@@ -56,3 +63,10 @@ jobs:
           git diff --exit-code
           if ($LASTEXITCODE -ne 0) { throw 'Build changed tracked source files' }
           (Get-FileHash "$env:RUNNER_TEMP/leila-target/x86_64-pc-windows-msvc/release/victory.exe" -Algorithm SHA256).Hash
+
+      - name: Publish the validated runner
+        uses: actions/upload-artifact@v4
+        with:
+          name: leila-v2.4.1-xsemu-validated-${{ github.sha }}
+          path: ${{ runner.temp }}/leila-target/x86_64-pc-windows-msvc/release/victory.exe
+          if-no-files-found: error
