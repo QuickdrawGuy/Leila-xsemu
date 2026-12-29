@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::share::{self, Outcome, SAVES_FILES_MAX, SAVES_MAX};
 
-const XUID: &str = "0009000000000001";
+pub(crate) const XUID: &str = "0009000000000001";
 const SCID: &str = "00000000-0000-0000-0000-00007952987a";
 const TITLE: &str = "7952987A";
 const DEPTH: usize = 12;
@@ -213,7 +213,7 @@ fn user_of(set: &str) -> String {
     set.rsplit('/').next().filter(|u| share::uuid(u)).unwrap_or_default().to_string()
 }
 
-fn own(saves: &Path) -> (String, BTreeMap<String, u64>) {
+pub(crate) fn own(saves: &Path) -> (String, BTreeMap<String, u64>) {
     let found = if saves.is_dir() { list_dir(saves).map(newest).unwrap_or_default() } else { Vec::new() };
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     for f in &found {
@@ -226,7 +226,7 @@ fn own(saves: &Path) -> (String, BTreeMap<String, u64>) {
     (set.map_or_else(|| SCID.to_string(), |s| user_of(&s)), mine)
 }
 
-fn friendly(container: &str) -> String {
+pub(crate) fn friendly(container: &str) -> String {
     let name = container.split('~').next().unwrap_or(container);
     match name.strip_prefix("SARC").and_then(|n| n.parse::<u32>().ok()) {
         Some(15) => "Autosave".into(),
@@ -240,27 +240,27 @@ fn friendly(container: &str) -> String {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Slot {
-    id: String,
-    name: String,
-    date: u64,
-    mine: Option<u64>,
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) date: u64,
+    pub(crate) mine: Option<u64>,
     pick: bool,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Set {
-    id: String,
+    pub(crate) id: String,
     user: String,
     newest: u64,
-    slots: Vec<Slot>,
+    pub(crate) slots: Vec<Slot>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Preview {
-    sets: Vec<Set>,
-    chosen: usize,
+    pub(crate) sets: Vec<Set>,
+    pub(crate) chosen: usize,
 }
 
 pub fn preview(data: &Path, from: &Path) -> Result<Preview, String> {
@@ -306,13 +306,144 @@ pub(crate) fn copy_tree_with(from: &Path, to: &Path, copied: &mut dyn FnMut(u64)
     Ok(())
 }
 
+const NAME_AT: usize = 296;
+const HEAD: usize = 296;
+const TITLE_AT: usize = 36;
+const TOP: usize = 0x170;
+const TOP_SUM: usize = 0x160;
+const TOP_SEED: u32 = 0x4bf6_72ed;
+const AUTO_AT: usize = 0x152;
+const SLOT_AT: usize = 0x15c;
+const BODY_SUM: usize = 8;
+const HEAD_SUM: usize = 12;
+const HEAD_ORDER: [std::ops::Range<usize>; 6] = [16..24, 36..292, 24..28, 28..32, 32..36, 8..12];
+const PARTS: [&str; 2] = ["Save Game Data", "Save Game Header"];
+pub(crate) const AUTOSAVE: u32 = 15;
+
+pub(crate) struct Look {
+    pub(crate) title: String,
+    pub(crate) date: Option<u64>,
+    pub(crate) moves: bool,
+    pub(crate) broken: bool,
+}
+
+pub(crate) fn slot_number(container: &str) -> Option<u32> {
+    let digits = container.split('~').next()?.strip_prefix("SARC").filter(|d| d.len() == 4 && d.bytes().all(|b| b.is_ascii_digit()))?;
+    digits.parse().ok().filter(|n| *n <= AUTOSAVE)
+}
+
+pub(crate) fn slot_container(number: u32) -> String {
+    let name = format!("SARC{number:04}");
+    let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+    format!("{name}~{hash:016x}")
+}
+
+fn slot_manifest(name: &str) -> Vec<u8> {
+    [name, name, PARTS[0], PARTS[1]].iter().flat_map(|s| (s.len() as u32).to_le_bytes().into_iter().chain(s.bytes())).collect()
+}
+
+fn number_at(bytes: &[u8], at: usize) -> u32 {
+    bytes.get(at..at + 4).and_then(|b| b.try_into().ok()).map_or(0, u32::from_le_bytes)
+}
+
+fn sum(seed: u32, bytes: &[u8]) -> u32 {
+    let mixed = bytes.iter().fold(seed, |h, b| {
+        let h = h.wrapping_add(*b as i8 as u32);
+        let h = h.wrapping_add(h << 10);
+        h ^ (h >> 6)
+    });
+    let h = mixed.wrapping_add(mixed << 3);
+    let h = h ^ (h >> 11);
+    h.wrapping_add(h << 15)
+}
+
+fn put(bytes: &mut [u8], at: usize, value: u32) {
+    bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+pub(crate) fn seal(body: &mut [u8], head: &mut [u8]) {
+    put(body, TOP_SUM, 0);
+    let top = sum(TOP_SEED, &body[..TOP]);
+    put(body, TOP_SUM, top);
+    put(head, BODY_SUM, sum(0, body));
+    let own = HEAD_ORDER.into_iter().fold(0, |seed, part| sum(seed, &head[part]));
+    put(head, HEAD_SUM, own);
+}
+
+fn sealed(blobs: &BTreeMap<String, Vec<u8>>) -> bool {
+    let (Some(body), Some(head)) = (blobs.get("0"), blobs.get("1")) else { return false };
+    let (mut fresh_body, mut fresh_head) = (body.clone(), head.clone());
+    seal(&mut fresh_body, &mut fresh_head);
+    fresh_body == *body && fresh_head == *head
+}
+
+fn known_layout(container: &str, blobs: &BTreeMap<String, Vec<u8>>) -> bool {
+    let Some(number) = slot_number(container).filter(|n| slot_container(*n).eq_ignore_ascii_case(container)) else { return false };
+    let name = format!("SARC{number:04}");
+    let (Some(manifest), Some(body), Some(head)) = (blobs.get("manifest"), blobs.get("0"), blobs.get("1")) else { return false };
+    let mut places = body.windows(name.len()).enumerate().filter(|(_, w)| *w == name.as_bytes()).map(|(at, _)| at);
+    blobs.len() == 3
+        && *manifest == slot_manifest(&name)
+        && head.len() == HEAD
+        && number_at(head, 0) == 6
+        && body.len() >= TOP
+        && body.starts_with(b"ASAV\x02\0\0\0")
+        && number_at(head, 4) as usize == body.len()
+        && !head.windows(name.len()).any(|w| w == name.as_bytes())
+        && places.next() == Some(NAME_AT)
+        && places.next().is_none()
+}
+
+fn renamed(from: &str, to: &str, blobs: &mut BTreeMap<String, Vec<u8>>) -> Result<(), String> {
+    let number = slot_number(to).filter(|n| slot_container(*n) == to && known_layout(from, blobs)).ok_or("This save cannot be put in another slot.")?;
+    if !sealed(blobs) {
+        return Err("This save is damaged.".into());
+    }
+    let name = format!("SARC{number:04}");
+    blobs.insert("manifest".into(), slot_manifest(&name));
+    let (Some(mut body), Some(mut head)) = (blobs.remove("0"), blobs.remove("1")) else { return Err("This save is damaged.".into()) };
+    body[NAME_AT..NAME_AT + name.len()].copy_from_slice(name.as_bytes());
+    body[AUTO_AT] = u8::from(number == AUTOSAVE);
+    put(&mut body, SLOT_AT, number);
+    seal(&mut body, &mut head);
+    blobs.extend([("0".into(), body), ("1".into(), head)]);
+    Ok(())
+}
+
+pub(crate) fn looks(from: &Path, set: &str) -> Result<BTreeMap<String, Look>, String> {
+    let mut source = Source::open(from)?;
+    let mut budget = SAVES_MAX;
+    let mut out = BTreeMap::new();
+    for f in std::mem::take(&mut source.found).into_iter().filter(|f| f.set == set) {
+        let mut blobs = BTreeMap::new();
+        for b in &f.blobs {
+            blobs.insert(b.name.clone(), source.read(b, &mut budget)?);
+        }
+        let head = blobs.get("1").filter(|h| h.len() == HEAD && slot_number(&f.container).is_some());
+        let title = head.map(|h| {
+            let letters: Vec<u16> = h[TITLE_AT..].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).take_while(|c| *c != 0).collect();
+            String::from_utf16_lossy(&letters)
+        });
+        let date = head.map(|h| u64::from(number_at(h, 16))).filter(|d| (1_700_000_000..4_000_000_000).contains(d));
+        let known = known_layout(&f.container, &blobs);
+        let moves = known && sealed(&blobs);
+        out.insert(f.container, Look { title: title.unwrap_or_default(), date, moves, broken: known && !moves });
+    }
+    Ok(out)
+}
+
 pub fn import(data: &Path, from: &Path, set: &str, picks: &[String], replace_all: bool) -> Result<Outcome, String> {
+    let picks: Vec<(String, String)> = picks.iter().map(|p| (p.clone(), p.clone())).collect();
+    import_to(data, from, set, &picks, replace_all)
+}
+
+pub(crate) fn import_to(data: &Path, from: &Path, set: &str, picks: &[(String, String)], replace_all: bool) -> Result<Outcome, String> {
     let mut source = Source::open(from)?;
     let saves = share::saves_dir(data);
     let (user, _) = own(&saves);
     let found: Vec<Found> = std::mem::take(&mut source.found)
         .into_iter()
-        .filter(|f| f.set == set && (replace_all || picks.iter().any(|p| p == &f.container)))
+        .filter(|f| f.set == set && (replace_all || picks.iter().any(|(p, _)| p == &f.container)))
         .collect();
     if found.is_empty() {
         return Err("Pick at least one save to import.".into());
@@ -326,16 +457,27 @@ pub fn import(data: &Path, from: &Path, set: &str, picks: &[String], replace_all
         }
         let mut budget = SAVES_MAX;
         for f in &found {
-            let dir = incoming.join(XUID).join(&user).join(&f.container);
+            let to = picks.iter().find(|(p, _)| p == &f.container).map_or(&f.container, |(_, to)| to);
+            let dir = incoming.join(XUID).join(&user).join(to);
             if dir.exists() {
                 std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
             }
+            let mut moved = BTreeMap::new();
+            if *to != f.container {
+                for b in &f.blobs {
+                    moved.insert(b.name.clone(), source.read(b, &mut budget)?);
+                }
+                renamed(&f.container, to, &mut moved)?;
+            }
             for b in &f.blobs {
-                let rel = format!("{XUID}/{user}/{}/v{}/{}", f.container, f.version, b.name);
+                let rel = format!("{XUID}/{user}/{to}/v{}/{}", f.version, b.name);
                 if !share::save_path_ok(&rel) {
                     return Err(format!("Not a save path: {rel}"));
                 }
-                let bytes = source.read(b, &mut budget)?;
+                let bytes = match moved.remove(&b.name) {
+                    Some(bytes) => bytes,
+                    None => source.read(b, &mut budget)?,
+                };
                 share::write_save(&incoming.join(&rel), &bytes, b.date)?;
             }
         }
@@ -651,6 +793,26 @@ mod tests {
         let user = data.join("7952987A/saves").join(XUID).join(SCID);
         std::fs::create_dir_all(&user).unwrap();
         (data, user)
+    }
+
+    #[test]
+    fn check_numbers_match_values_worked_out_elsewhere() {
+        assert_eq!((sum(0, b"a"), sum(0, b"The quick brown fox jumps over the lazy dog"), sum(1, &[0x80, 0xff, 7])), (0xca2e_9442, 0x519e_91f5, 0x38b4_2dc8));
+        let mut body: Vec<u8> = (0..400u32).map(|i| ((i * 7 + 3) % 256) as u8).collect();
+        let mut head: Vec<u8> = (0..296u32).map(|i| ((i * 5 + 1) % 256) as u8).collect();
+        seal(&mut body, &mut head);
+        assert_eq!((number_at(&body, TOP_SUM), number_at(&head, BODY_SUM), number_at(&head, HEAD_SUM)), (0x9533_bc00, 0xa59c_dc67, 0xea52_3641));
+        let once = (body.clone(), head.clone());
+        seal(&mut body, &mut head);
+        assert_eq!((body, head), once);
+    }
+
+    #[test]
+    fn a_foreign_save_is_not_renamed() {
+        let mut blobs = BTreeMap::from([("0".to_string(), b"theirs".to_vec()), ("manifest".to_string(), manifest(1))]);
+        let before = blobs.clone();
+        assert_eq!(renamed(&slot_container(1), &slot_container(4), &mut blobs), Err("This save cannot be put in another slot.".into()));
+        assert_eq!(blobs, before);
     }
 
     #[test]

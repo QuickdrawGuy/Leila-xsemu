@@ -22,6 +22,9 @@ pub(super) fn mesh_exact_on() -> bool {
     if let Some(on) = TEST_MESH_EXACT.get() {
         return on;
     }
+    if super::super::lean::own_counts() {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| parse(std::env::var("LEILA_MESH_EXACT").ok().as_deref()))
 }

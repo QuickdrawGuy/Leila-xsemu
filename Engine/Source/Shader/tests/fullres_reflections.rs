@@ -16,6 +16,9 @@ const OPAQUE: u64 = 0x425f_4f8e_ab8c_7578;
 const ALPHA: u64 = 0x4a91_3b36_d8c4_f41d;
 const STD: u64 = 0x5760_82ff_a6c8_171c;
 const FULL: u64 = 0x0af3_8db4_05c5_9ec3;
+const PLAIN: u64 = 0x7e3c_ed6b_269c_dc97;
+const SMALL: u64 = 0x1b47_fc62_14f0_1eab;
+const TWICE: u64 = 0x9182_a516_b505_e2ab;
 
 fn length(fnv: u64) -> usize {
     match fnv {
@@ -23,6 +26,9 @@ fn length(fnv: u64) -> usize {
         ALPHA => 9728,
         STD => 5504,
         FULL => 14336,
+        PLAIN => 8512,
+        SMALL => 7168,
+        TWICE => 6272,
         _ => unreachable!(),
     }
 }
@@ -51,6 +57,9 @@ fn reflection_rules_cover_the_stored_code_and_key_their_lds() {
         (ALPHA, 15, Some(4608)),
         (STD, 10, None),
         (FULL, 10, None),
+        (PLAIN, 10, Some(4608)),
+        (SMALL, 10, Some(4608)),
+        (TWICE, 12, Some(4608)),
     ] {
         let len = length(fnv);
         assert_eq!(lds_rule(len, fnv), allocation, "{fnv:#018x}");
@@ -77,12 +86,11 @@ fn reflection_rules_cover_the_stored_code_and_key_their_lds() {
         }
         assert_eq!(code_rules_for(len + 4, fnv).count(), 0);
         assert_eq!(code_rules_for(len, fnv ^ 1).count(), 0);
-        for other in [OPAQUE, ALPHA, STD, FULL] {
-            if other != fnv {
+        for other in [OPAQUE, ALPHA, STD, FULL, PLAIN, SMALL, TWICE] {
+            if other != fnv && length(other) != len {
                 assert_eq!(code_rules_for(len, other).count(), 0, "{fnv:#018x} vs {other:#018x}");
             }
         }
-        assert_eq!(LDS_BYTES.iter().filter(|e| e.0 == len && e.1 != fnv).count(), 0);
     }
 }
 
@@ -181,17 +189,58 @@ fn the_cache_has_sixteen_entries_a_column() {
 }
 
 #[test]
+fn three_more_caches_have_sixteen_entries_a_column() {
+    let words = |i: u32, x: u32, y: u32, at: u32| {
+        vec![
+            format!("v_and_b32 v{x}, 15, v{i}"),
+            format!("v_lshrrev_b32 v{y}, 4, v{i}"),
+            format!("v_lshl_add_u32 v{x}, v{x}, 4, v{y}"),
+            format!("ds_write_b32 v19, v{y} offset:{at}"),
+            format!("v_cmpx_le_u32 exec, lit(0x00000080), v{i}"),
+        ]
+    };
+    let read = |r: u32, at: u32| format!("ds_read_b32 v{r}, v{r} offset:{at}");
+    let mut plain = words(1, 11, 12, 3332);
+    plain.extend(["v_lshl_add_u32 v1, v12, 4, v13", "v_add_lshl_u32 v25, s7, v12, 4"].map(String::from));
+    plain.extend([30, 30, 30, 30, 32].map(|r| read(r, 3332)));
+    assert_eq!(text(&resolve_words(PLAIN)), plain);
+    let mut small = words(8, 11, 12, 3328);
+    small.extend(["v_lshl_add_u32 v8, v6, 4, v7", "v_add_lshl_u32 v29, s7, v6, 4"].map(String::from));
+    small.extend([33, 33, 33, 33, 32].map(|r| read(r, 3328)));
+    assert_eq!(text(&resolve_words(SMALL)), small);
+    let mut twice = words(9, 12, 13, 3328);
+    twice.push("v_lshl_add_u32 v6, v8, 4, v9".to_owned());
+    for _ in 0..2 {
+        twice.push("v_add_lshl_u32 v29, s7, v8, 4".to_owned());
+        twice.extend([33, 33, 32].map(|r| read(r, 3328)));
+    }
+    assert_eq!(text(&resolve_words(TWICE)), twice);
+}
+
+#[test]
+fn the_fill_covers_what_a_group_reads() {
+    let filled: std::collections::HashMap<u32, (u32, u32)> =
+        (0..192).map(|i| ((i & 15) << 4 | i >> 4, (i & 15, i >> 4))).collect();
+    assert_eq!(filled.len(), 192);
+    for (x, y) in (0..12).flat_map(|x| (0..12).map(move |y| (x, y))) {
+        assert_eq!(filled.get(&(x * 16 + y)), Some(&(x, y)));
+    }
+}
+
+#[test]
 fn the_cache_fits_its_lds() {
-    for fnv in [OPAQUE, ALPHA] {
+    for (fnv, colours, reads) in
+        [(OPAQUE, 260, 5), (ALPHA, 260, 5), (PLAIN, 260, 5), (SMALL, 256, 5), (TWICE, 256, 6)]
+    {
         let offsets: Vec<u32> = text(&resolve_words(fnv))
             .iter()
             .filter(|t| t.starts_with("ds_"))
             .map(|t| t.rsplit("offset:").next().unwrap().parse().unwrap())
             .collect();
         let positions = offsets[0];
-        assert_eq!(offsets.len(), 6, "{fnv:#018x}: one store and five reads of a position");
+        assert_eq!(offsets.len(), 1 + reads, "{fnv:#018x}: one store and the reads of a position");
         assert!(offsets.iter().all(|&o| o == positions), "{fnv:#018x}: {offsets:?}");
-        assert!(positions.is_multiple_of(4) && positions >= 260 + 12 * 256, "{fnv:#018x}: positions at {positions}");
+        assert!(positions.is_multiple_of(4) && positions >= colours + 12 * 256, "{fnv:#018x}: positions at {positions}");
         assert!(
             positions + 4 * 256 <= lds_rule(length(fnv), fnv).unwrap(),
             "{fnv:#018x}: {} bytes of LDS",

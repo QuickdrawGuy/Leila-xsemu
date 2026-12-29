@@ -68,12 +68,21 @@ fn heap_mb_override() -> Option<u64> {
     })
 }
 
+fn pc_heaps_small() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| leila_core::switch::on("LEILA_PC_HEAPS_SMALL"))
+}
+
+fn pc_heap_size(kind: Kind, size: u64, small: bool) -> u64 {
+    if small && matches!(kind, Kind::Upload | Kind::ReadBack | Kind::Shared) { size.min(MOST) } else { size }
+}
+
 fn heap_bytes_for(kind: Kind) -> u64 {
     if let Some(bytes) = heap_mb_override() {
         return bytes;
     }
     let physical = if kind == Kind::Card { card_physical_vram() } else { 0 };
-    heap_size_for(kind, physical, crate::perf_flags::low_vram_alloc())
+    pc_heap_size(kind, heap_size_for(kind, physical, crate::perf_flags::low_vram_alloc()), pc_heaps_small())
 }
 
 fn most_bytes_for(kind: Kind, card_heap: u64) -> u64 {
@@ -102,7 +111,10 @@ fn zeroed_asked(value: Option<&str>) -> bool {
     matches!(said.as_str(), "1" | "on" | "true" | "yes")
 }
 
-fn new_heap_size(kind: Kind) -> u64 {
+fn new_heap_size(kind: Kind, len: u64) -> u64 {
+    if kind.on_card_only() && crate::cardpack::buffers() {
+        return crate::cardpack::class(kind, len, matches!(kind, Kind::Chunk | Kind::SmallChunk)).1;
+    }
     let size = heap_size(kind);
     if kind.on_card_only() { crate::cardroom::buffer_heap(size, card_physical_vram()) } else { size }
 }
@@ -127,9 +139,14 @@ pub(crate) enum Kind {
     Shared = 3,
     Zeroed = 4,
     Brief = 5,
+    Chunk = 6,
+    SmallChunk = 7,
+    Tiny = 8,
+    Small = 9,
+    Middle = 10,
 }
 
-const KINDS: usize = 6;
+const KINDS: usize = 11;
 const KIND_OF: [Kind; KINDS] = [
     Kind::Card,
     Kind::Upload,
@@ -137,18 +154,23 @@ const KIND_OF: [Kind; KINDS] = [
     Kind::Shared,
     Kind::Zeroed,
     Kind::Brief,
+    Kind::Chunk,
+    Kind::SmallChunk,
+    Kind::Tiny,
+    Kind::Small,
+    Kind::Middle,
 ];
 
 impl Kind {
     fn place(self) -> crate::hostmem::Place {
         match self {
-            Kind::Card | Kind::Zeroed | Kind::Brief => crate::hostmem::Place::Card,
-            _ => crate::hostmem::Place::Pc,
+            Kind::Upload | Kind::ReadBack | Kind::Shared => crate::hostmem::Place::Pc,
+            _ => crate::hostmem::Place::Card,
         }
     }
 
     fn on_card_only(self) -> bool {
-        matches!(self, Kind::Card | Kind::Brief)
+        !matches!(self, Kind::Upload | Kind::ReadBack | Kind::Shared | Kind::Zeroed)
     }
 
     fn heaps(self) -> Kind {
@@ -164,6 +186,14 @@ impl Kind {
             }
         }
         self
+    }
+
+    fn heaps_for(self, len: u64, tiles: bool) -> Kind {
+        if self.on_card_only() && crate::cardpack::buffers() {
+            crate::cardpack::class(self, len, tiles).0
+        } else {
+            self.heaps()
+        }
     }
 }
 
@@ -185,6 +215,16 @@ const PC_EMPTY_HOLD: Duration = Duration::from_secs(60);
 
 const CARD_EMPTY_HOLD: Duration = Duration::from_secs(5);
 
+#[cfg(test)]
+static MOVED_ON_MS: AtomicU64 = AtomicU64::new(0);
+
+fn card_clock() -> Instant {
+    #[cfg(test)]
+    return Instant::now() + Duration::from_millis(MOVED_ON_MS.load(Ordering::Relaxed));
+    #[cfg(not(test))]
+    Instant::now()
+}
+
 fn past_the_spare(empty: bool, spare: &mut bool) -> bool {
     empty && std::mem::replace(spare, true)
 }
@@ -197,14 +237,7 @@ fn card_expired(empty: bool, since: &mut Option<Instant>, now: Instant) -> bool 
     now.saturating_duration_since(*since.get_or_insert(now)) >= CARD_EMPTY_HOLD
 }
 
-static MAKE_LOCK: [Mutex<()>; KINDS] = [
-    const { Mutex::new(()) },
-    const { Mutex::new(()) },
-    const { Mutex::new(()) },
-    const { Mutex::new(()) },
-    const { Mutex::new(()) },
-    const { Mutex::new(()) },
-];
+static MAKE_LOCK: [Mutex<()>; KINDS] = [const { Mutex::new(()) }; KINDS];
 
 fn expired_extra_empty(
     empty_since: impl IntoIterator<Item = (usize, Option<Instant>)>,
@@ -472,7 +505,6 @@ fn create(
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: match kind {
-            Kind::Card | Kind::Brief => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
             Kind::Shared => D3D12_HEAP_PROPERTIES {
@@ -482,6 +514,7 @@ fn create(
                 ..Default::default()
             },
             Kind::Zeroed => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+            _ => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
         },
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -511,9 +544,9 @@ fn create(
         device,
         &heap,
         match kind {
-            Kind::Card | Kind::Brief => crate::residency::Priority::Critical,
             Kind::Zeroed => crate::residency::Priority::Elevated,
-            _ => crate::residency::Priority::Low,
+            Kind::Upload | Kind::ReadBack | Kind::Shared => crate::residency::Priority::Low,
+            _ => crate::residency::Priority::Critical,
         },
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
@@ -620,7 +653,7 @@ fn take_mapped(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Hea
             None => return None,
         }
     };
-    let size = new_heap_size(kind);
+    let size = new_heap_size(kind, len);
     let (heap, span) = match create(device, kind, size) {
         Ok(made) => made,
         Err(error) => {
@@ -776,12 +809,12 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         h.free.give_back(at, len);
         if hold {
             if h.empty() {
-                h.empty_since.get_or_insert_with(Instant::now);
+                h.empty_since.get_or_insert_with(card_clock);
             } else {
                 h.empty_since = None;
             }
         }
-        let released: Vec<Heap> = if KIND_OF[kind].on_card_only() && crate::cardroom::short() {
+        let released: Vec<Heap> = if KIND_OF[kind].on_card_only() && (crate::cardroom::short() || crate::cardpack::buffers()) {
             Vec::new()
         } else if kind == Kind::Card as usize || !hold {
             let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
@@ -834,7 +867,7 @@ pub(crate) fn trim_idle() {
 
 fn trim_card() {
     static HELD_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let short = crate::cardroom::short();
+    let short = crate::cardroom::short() || crate::cardpack::buffers();
     if !short && !HELD_BACK.load(Ordering::Relaxed) {
         return;
     }
@@ -842,8 +875,8 @@ fn trim_card() {
     {
         let Ok(mut pools) = POOLS.try_lock() else { return };
         HELD_BACK.store(short, Ordering::Relaxed);
-        let now = Instant::now();
-        for kind in [Kind::Card, Kind::Brief] {
+        let now = card_clock();
+        for kind in KIND_OF.into_iter().filter(|k| k.on_card_only()) {
             let pool = &mut pools[kind as usize];
             let before = released.len();
             let mut spare = false;
@@ -938,8 +971,8 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
-    let kind = kind.heaps();
-    let len = piece_len_for(size, most_bytes(kind))?;
+    let len = piece_len_for(size, most_bytes(kind.heaps()))?;
+    let kind = kind.heaps_for(len, false);
     let (heap, number, at) = take(device, kind, len)?;
     place_in(device, kind, pool, size, len, heap, number, at, state, flags)
 }
@@ -1096,7 +1129,7 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     if len == 0 || !len.is_multiple_of(STEP) || len > most_bytes(kind) {
         return None;
     }
-    let kind = kind.heaps();
+    let kind = kind.heaps_for(len, true);
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
@@ -1116,6 +1149,16 @@ pub(crate) fn counts() -> [u64; 5] {
 #[cfg(test)]
 mod low_vram_heap_tests {
     use super::{HEAP, Kind, LOW_VRAM_CARD_HEAP, MOST, SMALL_CARD_HEAP, heap_size_for};
+
+    #[test]
+    fn only_heaps_in_the_pcs_memory_shrink_and_still_hold_the_largest_piece() {
+        for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
+            assert_eq!([false, true].map(|small| super::pc_heap_size(kind, HEAP, small)), [HEAP, MOST]);
+        }
+        for kind in [Kind::Card, Kind::Zeroed, Kind::Brief] {
+            assert_eq!(super::pc_heap_size(kind, HEAP, true), HEAP);
+        }
+    }
 
     #[test]
     fn card_heaps_shrink_on_low_vram_cards_only_when_switched_on() {
@@ -1422,7 +1465,7 @@ mod tests {
         assert!(most_bytes(Kind::Card) <= crate::cardroom::BUFFER_HEAP);
         assert!(most_bytes(Kind::Brief) <= crate::cardroom::BUFFER_HEAP);
         for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::Zeroed] {
-            assert_eq!(new_heap_size(kind), heap_size(kind), "only the card's");
+            assert_eq!(new_heap_size(kind, STEP), heap_size(kind), "only the card's");
         }
     }
 
@@ -1468,6 +1511,126 @@ mod tests {
             look();
             println!("all let go: {:?}", (heaps(), used()));
             assert!(heaps()[0] <= start.0[0]);
+        }
+        unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter and 4 GB of its memory; run alone, with and without LEILA_CARD_PACK=1"]
+    fn a_drive_leaves_little_empty_space_in_buffer_heaps() {
+        const MB: u64 = 1 << 20;
+        enum Held {
+            Tiles(Tiles),
+            Buffer(ID3D12Resource),
+        }
+        let host = crate::host::host().expect("D3D12 host");
+        let mut x = 77u64;
+        let mut word = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let used = || host.video_memory().expect("figures")[1] >> 20;
+        let start = used();
+        let mut live: BTreeMap<u64, Vec<(usize, u64, Held)>> = BTreeMap::new();
+        let mut taken: std::collections::HashMap<usize, BTreeMap<u64, u64>> = Default::default();
+        let (mut in_use, mut made, mut slow, mut slowest, mut free_sum, mut looks) = ([0u64; 5], 0u64, 0u64, 0u128, 0, 0u64);
+        for frame in 0..40 * 1200u64 {
+            for (class, len, held) in live.remove(&frame).unwrap_or_default() {
+                in_use[class] -= len;
+                if let Held::Tiles(t) = &held {
+                    taken.get_mut(&(t.heap.as_raw() as usize)).unwrap().remove(&t.at);
+                }
+                match held {
+                    Held::Tiles(t) => drop(t),
+                    Held::Buffer(b) => drop(b),
+                }
+            }
+            let sway = (frame as f64 / 1300.0).sin();
+            let loading = if frame < 1500 { 1.0 } else { 0.0 };
+            let want = [
+                1080.0 + 50.0 * sway,
+                60.0 + 10.0 * sway,
+                220.0 + 45.0 * sway + 90.0 * loading,
+                60.0 + 40.0 * (frame / 40 % 3) as f64 + 60.0 * loading,
+                300.0 + 25.0 * sway,
+            ];
+            for (class, &want) in want.iter().enumerate() {
+                for _ in 0..200 {
+                    if in_use[class] as f64 >= want * MB as f64 {
+                        break;
+                    }
+                    let mut part = || (word() >> 11) as f64 / (1u64 << 53) as f64;
+                    let (size, life) = (part(), part());
+                    let mut long = |mean: f64| (-mean * (1.0 - part()).ln()) as u64;
+                    let life = match class {
+                        0 | 1 => if life < 0.2 { long(20_000.0) } else { long(2_500.0) },
+                        3 => 3 + (life * 6.0) as u64,
+                        _ => if life < 0.15 { long(30_000.0) } else { long(1_500.0) },
+                    } + 2;
+                    let len = match class {
+                        0 => 4 * MB,
+                        1 => MB,
+                        2 => STEP,
+                        3 => STEP * (1 + (size * 60.0) as u64),
+                        _ if size < 0.6 => STEP,
+                        _ if size < 0.95 => STEP * (1 + word() % 16),
+                        _ => MB * (1 + word() % 8),
+                    };
+                    let pool = crate::hostmem::POOLS[0];
+                    let began = Instant::now();
+                    let held = if class < 3 {
+                        Held::Tiles(tiles(&host.device, Kind::Card, pool, len).expect("a piece"))
+                    } else {
+                        let kind = if class == 3 { Kind::Brief } else { Kind::Card };
+                        let (state, flags) = (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAGS(0));
+                        Held::Buffer(buffer(&host.device, kind, pool, len, state, flags).expect("a buffer"))
+                    };
+                    let us = began.elapsed().as_micros();
+                    slowest = slowest.max(us);
+                    slow += u64::from(us > 1000);
+                    made += 1;
+                    if let Held::Tiles(t) = &held {
+                        let of = taken.entry(t.heap.as_raw() as usize).or_default();
+                        assert!(of.range(..t.at + len).next_back().is_none_or(|(&at, &n)| at + n <= t.at), "two in one place");
+                        of.insert(t.at, len);
+                    }
+                    in_use[class] += len;
+                    live.entry(frame + life).or_default().push((class, len, held));
+                }
+            }
+            if frame % 20 == 0 {
+                MOVED_ON_MS.fetch_add(1000, Ordering::Relaxed);
+                trim_idle();
+            }
+            if frame % 1200 == 1199 {
+                let [heaps, pieces] = crate::hostmem::card_buffer_heaps().map(|b| b >> 20);
+                (free_sum, looks) = (free_sum + heaps - pieces, looks + 1);
+                if frame % 6000 == 5999 {
+                    println!("{} min: heaps {heaps} MB, free in them {}, the card's use {} MB", frame / 1200 + 1, heaps - pieces, used() - start);
+                }
+            }
+        }
+        println!(
+            "free on average {} MB; {made} pieces taken, {slow} over 1 ms, the longest {slowest} us; {:?} [placed, back, retried, heaps, released]",
+            free_sum / looks,
+            counts()
+        );
+        for mb in [2u64, 4, 8, 32, 128] {
+            let mut all = Vec::new();
+            let mut most = 0;
+            let began = Instant::now();
+            for _ in 0..8 {
+                let one = Instant::now();
+                all.push(create(&host.device, Kind::Card, mb << 20).expect("a heap"));
+                most = most.max(one.elapsed().as_micros());
+            }
+            println!("a heap of {mb} MB: {} us, the longest {most}", began.elapsed().as_micros() / 8);
+            crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, 8 * (mb << 20));
+            let began = Instant::now();
+            drop(all);
+            println!("  let go: {} us", began.elapsed().as_micros() / 8);
         }
         unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
     }

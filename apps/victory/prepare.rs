@@ -34,7 +34,7 @@ fn digest(bytes: &[u8]) -> String {
 
 fn fidelityfx(out: &Path) -> Result<()> {
     // Same upstream URLs and pinned hashes as Leila's original build.ps1.
-    let base = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX";
+    let base = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.1/Kits/FidelityFX";
     let dir = out.join("amd");
     fs::create_dir_all(&dir)?;
     for (name, expected) in [
@@ -114,7 +114,7 @@ fn sdl(out: &Path, work: &Path) -> Result<()> {
 }
 
 fn xess(root: &Path, downloads: &Path) -> Result<()> {
-    // Match v2.4.0's Get-Xess in build.ps1, including Intel's SDK archive
+    // Match v2.4.1's Get-Xess in build.ps1, including Intel's SDK archive
     // checksum and every original file size/checksum from xess.json.
     let manifest: Vec<serde_json::Value> = serde_json::from_slice(&fs::read(
         root.join("Launcher/src-tauri/xess.json"),
@@ -174,11 +174,11 @@ fn xess(root: &Path, downloads: &Path) -> Result<()> {
 
 fn release_shaders(out: &Path, downloads: &Path) -> Result<()> {
     use crate::release_assets::{RELEASE_BYTES, RELEASE_SHA256, RELEASE_URL};
-    let archive = downloads.join("Leila.V2.4.exe");
+    let archive = downloads.join("Leila.V2.4.1.exe");
     let bytes = match fs::read(&archive) {
         Ok(bytes) if bytes.len() == RELEASE_BYTES && digest(&bytes) == RELEASE_SHA256 => bytes,
         _ => {
-            println!("cargo:warning=Fetching the pinned official Leila v2.4.0 shader assets");
+            println!("cargo:warning=Fetching the pinned official Leila v2.4.1 shader assets");
             let bytes = ureq::get(RELEASE_URL)
                 .call()?
                 .body_mut()
@@ -186,7 +186,7 @@ fn release_shaders(out: &Path, downloads: &Path) -> Result<()> {
                 .limit((RELEASE_BYTES + 1) as u64)
                 .read_to_vec()?;
             if bytes.len() != RELEASE_BYTES || digest(&bytes) != RELEASE_SHA256 {
-                return Err("Official Leila v2.4.0 does not match its pinned SHA-256; refusing to bundle shader assets".into());
+                return Err("Official Leila v2.4.1 does not match its pinned SHA-256; refusing to bundle shader assets".into());
             }
             fs::write(&archive, &bytes)?;
             bytes
@@ -208,7 +208,7 @@ fn release_shaders(out: &Path, downloads: &Path) -> Result<()> {
         fs::write(path, data)?;
     }
     println!(
-        "cargo:warning=Bundled {} original v2.4.0 shader assets ({} DXIL programs)",
+        "cargo:warning=Bundled {} original v2.4.1 shader assets ({} DXIL programs)",
         files.len(),
         crate::release_assets::DXIL_FILES
     );
@@ -238,7 +238,7 @@ pub fn run(root: &Path) -> Result<()> {
         println!("cargo:rerun-if-changed={}", root.join(input).display());
     }
     println!("cargo:rerun-if-env-changed=DXC");
-    println!("cargo:warning=Preparing Leila v2.4.0's original engine and launcher");
+    println!("cargo:warning=Preparing Leila v2.4.1's original engine and launcher");
     let engine = root.join("Engine");
     let target_dir = engine.join("target");
     // Match upstream build.ps1: separate workspace/lockfile/release profile,

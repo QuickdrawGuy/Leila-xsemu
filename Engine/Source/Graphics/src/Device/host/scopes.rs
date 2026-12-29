@@ -2,6 +2,9 @@
 pub(super) struct Scopes {
     named: super::FastMap<usize, bool>,
     cuts: Vec<usize>,
+    first: super::FastMap<usize, bool>,
+    past_first: bool,
+    pub(super) join: Option<u64>,
 }
 
 impl Scopes {
@@ -11,6 +14,7 @@ impl Scopes {
 
     pub(super) fn end(&mut self) {
         self.named.clear();
+        self.past_first = true;
     }
 
     pub(super) fn title(
@@ -21,9 +25,11 @@ impl Scopes {
         let uses = named
             .into_iter()
             .map(|(copy, [before, after])| (copy, before, after));
-        if crate::barriers::scope_cut(&mut self.named, uses) {
+        if crate::barriers::scope_cut(&mut self.named, uses.clone()) {
             self.cuts.push(first);
+            self.past_first |= first > 0;
         }
+        self.note_first(uses);
     }
 
     pub(super) fn copyback<T>(
@@ -34,8 +40,22 @@ impl Scopes {
     ) {
         if crate::barriers::scope_cut(&mut self.named, sources.iter().copied()) {
             self.cuts.push(lists.len());
+            self.past_first |= !lists.is_empty();
         }
+        self.note_first(sources.iter().copied());
         lists.push(list);
+    }
+
+    fn note_first(&mut self, uses: impl Iterator<Item = (usize, bool, bool)>) {
+        if !self.past_first {
+            for (copy, before_none, _) in uses {
+                self.first.entry(copy).or_insert(before_none);
+            }
+        }
+    }
+
+    pub(super) fn sides(&self) -> (&super::FastMap<usize, bool>, &super::FastMap<usize, bool>) {
+        (&self.first, &self.named)
     }
 
     pub(super) fn execute<T>(&self, lists: &[T], base: usize, mut call: impl FnMut(&[T])) {
@@ -94,6 +114,22 @@ mod tests {
         })
         .unwrap();
         (events, marks, last)
+    }
+
+    #[test]
+    fn the_sides_are_the_first_calls_and_the_last_ones() {
+        let mut scopes = Scopes::default();
+        scopes.title(0, [(7, [true, false]), (8, [false, true])]);
+        scopes.title(1, [(8, [true, false]), (9, [true, false])]);
+        let (first, last) = scopes.sides();
+        assert_eq!((first.get(&7), first.get(&8), first.get(&9)), (Some(&true), Some(&false), None));
+        assert_eq!((last.get(&7), last.get(&8), last.get(&9)), (None, Some(&false), Some(&false)));
+
+        let mut scopes = Scopes::default();
+        scopes.upload([7].into_iter());
+        scopes.title(0, [(7, [true, false]), (8, [true, false])]);
+        let (first, _) = scopes.sides();
+        assert_eq!((first.get(&7), first.get(&8)), (Some(&false), Some(&true)), "a cut at the first list parts nothing");
     }
 
     #[test]

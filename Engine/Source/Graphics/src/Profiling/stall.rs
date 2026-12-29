@@ -15,11 +15,12 @@ pub(crate) enum Doing {
     WideWait,
     PipelineWait,
     PipelineMake,
+    MipsLock,
 }
 
 impl Doing {
     fn from(n: u32) -> Doing {
-        const ALL: [Doing; 12] = [
+        const ALL: [Doing; 13] = [
             Doing::Nothing,
             Doing::Idle,
             Doing::GuardsLock,
@@ -32,6 +33,7 @@ impl Doing {
             Doing::WideWait,
             Doing::PipelineWait,
             Doing::PipelineMake,
+            Doing::MipsLock,
         ];
         ALL.get(n as usize).copied().unwrap_or(Doing::Nothing)
     }
@@ -87,7 +89,7 @@ fn os_thread_id() -> u32 {
     unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
 }
 
-fn thread_id() -> u32 {
+pub(crate) fn thread_id() -> u32 {
     TID.try_with(|cell| {
         let tid = cell.get();
         if tid != 0 {
@@ -138,6 +140,7 @@ fn zone(what: Doing) -> leila_tracy::Zone {
         Doing::WideWait => at!("wait: the other threads' refresh jobs"),
         Doing::PipelineWait => at!("pipeline: wait for another thread's"),
         Doing::PipelineMake => at!("pipeline: make here"),
+        Doing::MipsLock => at!("wait: the streamed textures' lock"),
     })
 }
 
@@ -165,6 +168,38 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     Noted { before: Some(before), zone }
 }
 
+pub(crate) fn waits_for(id: u32) -> Option<&'static str> {
+    let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
+    let s = SLOT[..taken].iter().rev().find(|s| s.thread.load(Relaxed) == id)?;
+    Some(match Doing::from(s.what.load(Relaxed)) {
+        Doing::Nothing | Doing::Idle => return None,
+        Doing::GuardsLock => "waits for the guards' lock",
+        Doing::JournalLock => "waits for the journal's lock",
+        Doing::ReadingWait => "waits to read while memory is mapped anew",
+        Doing::ChangeWait => "waits to map memory until reads end",
+        Doing::Handler => "in a write to guarded memory",
+        Doing::CardWait => "waits for the card",
+        Doing::LineWait => "waits for submissions sent ahead",
+        Doing::WideWait => "waits for a wide refresh",
+        Doing::PipelineWait => "waits for a pipeline",
+        Doing::PipelineMake => "makes a pipeline",
+        Doing::MipsLock => "waits for the streamed textures' lock",
+    })
+}
+
+pub(crate) fn holder(id: u32) -> Option<u32> {
+    let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
+    let s = SLOT[..taken].iter().rev().find(|s| s.thread.load(Relaxed) == id)?;
+    let lock = match Doing::from(s.what.load(Relaxed)) {
+        Doing::GuardsLock => 0,
+        Doing::JournalLock => 1,
+        Doing::MipsLock => MIPS_LOCK,
+        _ => return None,
+    };
+    let holder = TAKER[lock].thread.load(Relaxed) as u32;
+    (holder != 0 && holder != id).then_some(holder)
+}
+
 #[cfg(feature = "diagnostics")]
 pub(crate) fn notes() -> [u64; 2] {
     static LAST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -187,12 +222,14 @@ const _: () = {
     assert!(std::mem::align_of::<AlignedU64>() == 64);
 };
 
-pub(crate) static TAKER: [Taker; 2] = [const {
+pub(crate) const MIPS_LOCK: usize = 2;
+
+pub(crate) static TAKER: [Taker; 3] = [const {
     Taker {
         thread: AtomicU64::new(0),
         at: AtomicU64::new(0),
     }
-}; 2];
+}; 3];
 
 pub(crate) fn took(which: usize) {
     #[cfg(feature = "diagnostics")]

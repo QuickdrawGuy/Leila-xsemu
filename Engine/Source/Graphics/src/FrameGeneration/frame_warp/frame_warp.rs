@@ -1,4 +1,5 @@
 mod input;
+mod smooth;
 
 use input::{Look, Pad};
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -17,7 +18,12 @@ static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 static REAL: AtomicU64 = AtomicU64::new(0);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
 const MAX_AGE: Duration = Duration::from_millis(100);
+const MAX_AGE_SMOOTH: Duration = Duration::from_millis(300);
 const PAD_LEAD: f32 = 0.5;
+
+fn max_age() -> Duration {
+    if smooth::on() { MAX_AGE_SMOOTH } else { MAX_AGE }
+}
 static STRENGTH: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static LEAD: AtomicU32 = AtomicU32::new(f32::NAN.to_bits());
 
@@ -166,6 +172,23 @@ pub struct Mouse {
 static MOUSE: OnceLock<fn() -> Option<Mouse>> = OnceLock::new();
 pub fn controller_look(tick: u32, delta: [f32; 2]) {
     input::controller_look(tick, delta);
+    smooth::look(tick, delta);
+}
+
+pub(crate) fn frame_built() {
+    if mode() != Mode::Off {
+        smooth::built();
+    }
+}
+
+pub(crate) fn frame_begun() {
+    if mode() != Mode::Off {
+        smooth::begun();
+    }
+}
+
+pub(crate) fn still_interface() -> bool {
+    smooth::on()
 }
 
 pub fn delaying_mouse() -> bool {
@@ -278,6 +301,11 @@ fn orbit_distance(previous: &Shot, current: &Shot) -> Option<f32> {
     (d.is_finite() && (-0.5..=12.0).contains(&d)).then(|| d.max(0.0))
 }
 
+fn turn_limit(fov: f32, aspect: f32) -> f32 {
+    let y = (0.5 * fov).tan();
+    0.052f32.min(y * 0.10).min(0.10 / (y * aspect))
+}
+
 fn rotation(src: Basis, dst: Basis, fov: f32, aspect: f32, position: Axis) -> Option<Sample> {
     let y = (0.5 * fov).tan();
     let lens = [y * aspect, y, 1.0];
@@ -291,7 +319,7 @@ fn rotation(src: Basis, dst: Basis, fov: f32, aspect: f32, position: Axis) -> Op
     if !(1e-5..0.45).contains(&distance) {
         return None;
     }
-    let limit = 0.052f32.min(y * 0.10).min(0.10 / lens[0]);
+    let limit = turn_limit(fov, aspect);
     let dst = if distance > limit {
         between(src, dst, limit / distance)
     } else {
@@ -378,6 +406,7 @@ pub(crate) struct Shot {
     consumed: Option<[i32; 2]>,
     pad: Pad,
     look: Option<Look>,
+    tick: Option<smooth::Node>,
     reset: bool,
 }
 
@@ -406,6 +435,7 @@ pub(crate) fn capture(
         consumed: mouse.map(|m| m.consumed),
         pad,
         look,
+        tick: smooth::drawn(),
         reset,
     })
 }
@@ -489,7 +519,7 @@ impl History {
         let pair = self.last.zip(shot).filter(|(previous, current)| {
             current.at.checked_duration_since(previous.at).is_some_and(|dt| {
                 !current.reset
-                    && dt < MAX_AGE
+                    && dt < max_age()
                     && !dt.is_zero()
                     && (previous.fov - current.fov).abs() < 0.002
                     && (previous.aspect - current.aspect).abs() < 0.002
@@ -628,7 +658,7 @@ impl Frame {
             || self.epoch != latest.epoch
             || target.at < base.at
             || input.cutoff < base.at
-            || now.saturating_duration_since(base.at) > MAX_AGE
+            || now.saturating_duration_since(base.at) > max_age()
         {
             return None;
         }
@@ -664,6 +694,20 @@ impl Frame {
                 input_source = "direct mouse";
             }
         }
+        self.turned(fraction, source, anchor, correction, (input_source, gain), nvidia, tuning)
+    }
+
+    fn turned(
+        &self,
+        fraction: f32,
+        source: Basis,
+        anchor: Basis,
+        correction: [f32; 2],
+        (input_source, gain): (&'static str, f32),
+        nvidia: bool,
+        tuning: Tuning,
+    ) -> Option<Sample> {
+        let base = self.current;
         if (correction == [0.0; 2] && anchor == source)
             || !correction.iter().all(|v| v.is_finite() && v.abs() < 0.45)
         {
@@ -733,7 +777,37 @@ impl Frame {
         if !enabled() || crate::modmenu::SETTINGS_OPEN.load(Relaxed) {
             return None;
         }
-        let latest = HISTORY.try_lock().ok()?.latest?;
+        let source = self.source(fraction);
+        let shown = self.sample_now(fraction, nvidia, source);
+        let heading = |axes: Basis| axes[2][1].atan2(axes[2][0]);
+        smooth::meter(heading(source), heading(shown.map_or(source, |s| s.dst)));
+        shown
+    }
+
+    fn source(&self, fraction: f32) -> Basis {
+        if fraction == 1.0 {
+            self.current.axes
+        } else {
+            between(self.previous.axes, self.current.axes, fraction)
+        }
+    }
+
+    fn mouse_moves(&self, latest: Frame, input: Input, picture_relative: bool) -> bool {
+        let base = if picture_relative { self.current } else { latest.current };
+        input.mouse.zip(base.consumed).is_some_and(|(m, consumed)| {
+            m.pending != [0; 2]
+                || m.consumed != consumed
+                || (!picture_relative && self.previous.consumed.is_some_and(|p| p != consumed))
+        })
+    }
+
+    fn sample_now(&self, fraction: f32, nvidia: bool, source: Basis) -> Option<Sample> {
+        let carried = smooth::on();
+        let latest = if carried {
+            HISTORY.lock().unwrap_or_else(|e| e.into_inner()).latest
+        } else {
+            HISTORY.try_lock().ok()?.latest
+        };
         let now = Instant::now();
         let delay = input_delay();
         let cutoff = now.checked_sub(delay)?;
@@ -745,23 +819,29 @@ impl Frame {
                 input::delayed_mouse(cutoff, mouse)
             }
         });
-        self.pose(
+        let input = Input { mouse, pad, look, cutoff };
+        let tuning = Tuning { strength: strength(), lead: lead(), orbit: orbit_enabled() };
+        if carried
+            && let Some(drawn) = self.drawn(fraction)
+            && !latest.is_some_and(|latest| self.mouse_moves(latest, input, nvidia || cutoff < now))
+        {
+            let lead = tuning.lead.unwrap_or(1.0);
+            let most = smooth::most(self.current.fov, self.current.aspect);
+            let shift = smooth::step(cutoff, &drawn, most, lead);
+            return self.turned(fraction, source, source, shift, ("carried look", lead), nvidia, tuning);
+        }
+        smooth::rest();
+        self.pose(fraction, latest?, input, now, nvidia, tuning)
+    }
+
+    fn drawn(&self, fraction: f32) -> Option<smooth::Drawn> {
+        Some(smooth::Drawn {
+            from: self.previous.tick?,
+            to: self.current.tick?,
             fraction,
-            latest,
-            Input {
-                mouse,
-                pad,
-                look,
-                cutoff,
-            },
-            now,
-            nvidia,
-            Tuning {
-                strength: strength(),
-                lead: lead(),
-                orbit: orbit_enabled(),
-            },
-        )
+            turned: camera_turn(self.previous.axes, self.current.axes),
+            epoch: self.epoch,
+        })
     }
 }
 
@@ -898,6 +978,7 @@ mod tests {
             consumed: Some([0; 2]),
             pad: Pad::default(),
             look: None,
+            tick: None,
             reset: false,
         }
     }

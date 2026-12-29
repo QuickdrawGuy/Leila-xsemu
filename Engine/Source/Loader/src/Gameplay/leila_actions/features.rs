@@ -630,7 +630,11 @@ impl Game {
             unsafe { self.refill_player() };
         }
         if CAR_TOUGH.load(Relaxed) && frame.is_multiple_of(10) {
-            let _ = unsafe { self.repair_vehicle() };
+            static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+            let mut last = held(&LAST);
+            if repair_due(*last, Instant::now()) && unsafe { self.repair_vehicle() }.is_ok() {
+                *last = Some(Instant::now());
+            }
         }
     }
 
@@ -649,6 +653,10 @@ impl Game {
             hook(at, &HEAT, heat_hook as *const () as usize, &HEAT_ORIGINAL);
         }
     }
+}
+
+fn repair_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(1))
 }
 
 const RED_LEVEL_AT: usize = 0xb224;
@@ -2306,3 +2314,17 @@ fn has_weapon(me: Entity, weapon: u32) -> bool {
 #[cfg(test)]
 #[path = "features_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod repair_tests {
+    use super::*;
+
+    #[test]
+    fn the_car_is_repaired_once_a_second_at_most() {
+        let start = Instant::now();
+        assert!(repair_due(None, start));
+        assert!(!repair_due(Some(start), start + Duration::from_millis(999)));
+        assert!(repair_due(Some(start), start + Duration::from_secs(1)));
+        assert!(!repair_due(Some(start + Duration::from_secs(5)), start));
+    }
+}

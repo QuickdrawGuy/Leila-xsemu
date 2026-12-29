@@ -48,6 +48,8 @@ pub mod scriptevents;
 pub mod settings;
 #[path = "Fixes/spatial_fallback.rs"]
 pub mod spatial_fallback;
+#[path = "Fixes/sound_choice.rs"]
+pub mod sound_choice;
 #[path = "Input/vehicle.rs"]
 pub mod vehicle;
 

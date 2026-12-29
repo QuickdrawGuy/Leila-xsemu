@@ -2,7 +2,8 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 pub fn game_dir(args: Vec<OsString>, game_exe: &str) -> Result<Option<PathBuf>, String> {
-    if args.is_empty() {
+    // The original v2.4.1 desktop shortcut requests native --play behavior.
+    if args.is_empty() || args.as_slice() == [OsString::from("--play")] {
         return Ok(None);
     }
     if args.first().is_none_or(|a| a != "run") || args.len() < 2 {
@@ -53,6 +54,15 @@ pub fn game_dir(args: Vec<OsString>, game_exe: &str) -> Result<Option<PathBuf>, 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_desktop_shortcut_is_forwarded_to_leila() {
+        assert_eq!(super::game_dir(vec!["--play".into()], "game.exe").unwrap(), None);
+        assert_eq!(super::game_dir(Vec::new(), "game.exe").unwrap(), None);
+        for argument in ["--PLAY", "--play=1"] {
+            assert!(super::game_dir(vec![argument.into()], "game.exe").is_err());
+        }
+    }
+
     #[test]
     fn selected_folder_allows_forward_slashes_in_title_asset_paths() {
         let unique = std::time::SystemTime::now()

@@ -106,6 +106,7 @@ export type Options = {
   invertMouse: boolean;
   reverb: boolean;
   pipelineWait: number;
+  cpuThreads: number;
   streamBudgetMb: number | null;
   skipIntro: boolean;
   keptMipsMb: number | null;
@@ -182,10 +183,11 @@ export type Fix = {
   off: string | null;
 };
 
-export type Warning = { id: string; title: string; text: string };
+export type Warning = { id: string; title: string; text: string; code?: FailureCode | null };
 
 export type View = {
   warnings: Warning[];
+  status?: Status | null;
   fixes: Fix[];
   mode: Mode;
   savesDir: string;
@@ -215,7 +217,9 @@ export type PresetInfo = { id: string; name: string; group: string; description:
 export type Wish = "lightest" | "lighter" | "smoother" | "balanced" | "best-picture";
 export type Felt = "slow" | "good" | "nicer";
 export type BestPlan = { wish: Wish; preset: string; name: string; reason: string; on: boolean; options: Options };
-export type PresetStatus = { current: string; chosen: string; recommended: string; reason: string; best: Wish | null; canUndo: boolean; tooSmall: Record<string, string> };
+export type PresetStatus = { current: string; chosen: string; recommended: string; reason: string; best: Wish | null; canUndo: boolean; own: boolean; mine: boolean; tooSmall: Record<string, string> };
+
+export type CardFit = { light: "fits" | "tight" | "over" | "least"; needsMb: number; roomMb: number; changes: [string, string][] };
 
 export type InstallCheck = { dir: string; official: boolean; hasData: boolean; cloud: boolean; hasSaves: boolean };
 export type Bring = "move" | "copy" | "add" | "use";
@@ -236,6 +240,7 @@ export type Report = {
   xessFrames: boolean;
   rtx: number;
   cards: [string, string][];
+  outputs: string[];
 };
 
 export type Check = { id: string; name: string; ok: boolean; required: boolean; detail: string; fix: string | null };
@@ -252,8 +257,29 @@ export type SaveBackup = { file: string; date: number; slots: number };
 
 export type Progress = { stage: string; label: string; detail: string; current: number; total: number };
 
-export type FailureCode = "folder" | "running" | "other-running" | "blocked" | "old-card" | "driver" | "ray-tracing" | "memory" | "files" | "closed" | "permission" | "other";
+export type FailureCode = "folder" | "running" | "other-running" | "blocked" | "old-card" | "driver" | "ray-tracing" | "memory" | "files" | "game-files" | "waited" | "mod" | "frames" | "ours" | "closed" | "permission" | "other";
 export type Status = { state: "idle" | "preparing" | "running" | "error"; message: string; code?: FailureCode | null; playing?: boolean };
+
+export type ShopKind = "mod" | "menu" | "save" | "preset" | "controls";
+export type ShopItem = {
+  id: string; kind: ShopKind; name: string; by: string; text: string; about: string;
+  use?: string | null; key?: string | null; slot?: string | null;
+  pictures: number; size: number; version: string; added: string; changes?: string | null;
+  gameOk: boolean; source: "workshop" | "try" | "mine";
+  installed: { version: string; on: boolean; update: boolean; date: number } | null;
+  liked: boolean; gone: boolean;
+  needs?: string[]; adds?: { id: string; name: string }[]; licence?: string | null; page?: string | null; failed?: string | null;
+};
+export type ShopView = { items: ShopItem[]; offline: boolean; empty: boolean; checked: number; note: string | null; allOff?: boolean; mods?: number; failed?: { name: string; text: string }[] };
+export type ShopClash = {
+  kind: "file" | "said" | "key" | "save" | "settings" | "controls" | "needs"; soft: boolean; blocked: boolean; what: string;
+  withId: string | null; withName: string | null; mine: number | null; theirs: number | null;
+};
+export type ShopSave = { pick: string; title: string; from: string; to: string | null; date: number };
+export type ShopCheck = { clashes: ShopClash[]; accept: string; saves?: ShopSave[] };
+export type ShopAction = "install" | "turnOn" | "turnOff" | "remove";
+export type ShopChoice = "plain" | "back" | "keep";
+export type ShopAnswer = { done: true; view: ShopView } | { done: false; check: ShopCheck };
 
 export const api = {
   state: () => invoke<View>("state"),
@@ -268,11 +294,14 @@ export const api = {
   chooseWarpFile: (path: string | null) => invoke<WarpFile>("choose_warp_file", { path }),
   removeOlder: () => invoke<number>("remove_older"),
   packLogs: () => invoke<string>("pack_logs"),
+  addShortcut: () => invoke<void>("add_shortcut"),
+  reportProblem: () => invoke<{ copied: boolean }>("report_problem"),
+  showReport: () => invoke<void>("show_report"),
   compared: () => invoke<string | null>("compared"),
   setTheme: (theme: Theme) => invoke<void>("set_theme", { theme }),
   language: () => invoke<string>("launcher_language"),
   setLanguage: (language: string) => invoke<void>("set_launcher_language", { language }),
-  setGameDir: (path: string) => invoke<View>("set_game_dir", { path }),
+  setGameDir: (path: string) => invoke<[View, string | null]>("set_game_dir", { path }),
   checkInstallDir: (path: string) => invoke<InstallCheck>("check_install_dir", { path }),
   setInstallDir: (path: string, bring: Bring, allowOfficial: boolean) =>
     invoke<[View, Moved]>("set_install_dir", { path, bring, allowOfficial }),
@@ -319,8 +348,22 @@ export const api = {
   presetsApply: (id: string, options: Options) => invoke<Options>("presets_apply", { id, options }),
   presetsReset: () => invoke<Options>("presets_reset"),
   presetsUndo: () => invoke<Options>("presets_undo"),
+  presetsMine: (options: Options) => invoke<Options>("presets_mine", { options }),
+  cardFit: (options: Options) => invoke<CardFit | null>("card_fit", { options }),
+  fitApply: (options: Options) => invoke<Options>("fit_apply", { options }),
+  workshopState: (refresh: boolean) => invoke<ShopView>("workshop_state", { refresh }),
+  workshopPicture: (id: string, index: number) => invoke<string>("workshop_picture", { id, index }),
+  workshopCheck: (id: string, action: ShopAction) => invoke<ShopCheck>("workshop_check", { id, action }),
+  workshopInstall: (id: string, accept: string, picks?: string[]) => invoke<ShopAnswer>("workshop_install", { id, accept, picks }),
+  workshopStop: (id: string) => invoke<void>("workshop_stop", { id }),
+  workshopTurn: (id: string, on: boolean, accept: string) => invoke<ShopAnswer>("workshop_turn", { id, on, accept }),
+  workshopRemove: (id: string, choice: ShopChoice, accept: string) => invoke<ShopAnswer>("workshop_remove", { id, choice, accept }),
+  workshopLike: (id: string, on: boolean) => invoke<ShopView>("workshop_like", { id, on }),
+  workshopAll: (on: boolean) => invoke<ShopView>("workshop_all", { on }),
+  workshopAddFile: (path: string) => invoke<ShopAnswer & { id?: string }>("workshop_add_file", { path }),
 };
 
 export const onMode = (f: (mode: Mode) => void) => listen<Mode>("launch-mode", (e) => f(e.payload));
 export const onProgress = (f: (p: Progress) => void) => listen<Progress>("progress", (e) => f(e.payload));
 export const onStatus = (f: (s: Status) => void) => listen<Status>("status", (e) => f(e.payload));
+export const onWorkshop = (f: (p: { id: string; got: number; total: number }) => void) => listen<{ id: string; got: number; total: number }>("workshop-progress", (e) => f(e.payload));

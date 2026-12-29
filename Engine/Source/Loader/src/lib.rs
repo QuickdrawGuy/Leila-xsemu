@@ -44,7 +44,7 @@ mod windows;
 
 pub use console_insn::zero_loops_fault;
 pub use crash::{
-    locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
+    last_line, locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
@@ -53,7 +53,7 @@ pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
 pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};
 pub use resolve::{ImportResolver, Provenance, Resolution};
-pub use stacks::{dump_stacks, dump_stacks_on_schedule, profile_on_schedule};
+pub use stacks::{dump_stacks, dump_stacks_on_schedule, profile_on_schedule, stack_of};
 pub use threads::disable_thread_calls;
 pub use thunks::UnimplementedPolicy;
 pub use gone_objects::answer_gone_objects;

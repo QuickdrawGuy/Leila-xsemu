@@ -837,8 +837,9 @@ fn give_frame(runtime: &Runtime, handle: abi::Handle, state: &mut State, frame: 
     let numbered = SLEPT.id(frame);
     let now = Instant::now();
     let step = state.last.replace(now).map(|last| now.duration_since(last));
-    let given = crate::dlssfg::frame_waits();
-    let inputs = crate::dlssfg::for_streamline(wanted != 0 && numbered.is_some());
+    let calm = wanted == 0 || crate::dlssfg::calm_for_makers();
+    let given = calm && crate::dlssfg::frame_waits();
+    let inputs = crate::dlssfg::for_streamline(wanted != 0 && numbered.is_some() && calm);
     let earlier = state.sizes.take();
     let mut tagged = false;
     let mut missing = not_given(given, numbered.is_some(), inputs.is_some());

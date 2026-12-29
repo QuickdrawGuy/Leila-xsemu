@@ -57,6 +57,31 @@ pub(crate) fn window_wanted() -> bool {
     coalesce_on()
 }
 
+pub(crate) fn movable() -> bool {
+    FED.get().is_some_and(|fed| fed.leaves_with().is_some())
+}
+
+pub(crate) fn leave_window(host: &crate::host::Host, heap: &windows::Win32::Graphics::Direct3D12::ID3D12Heap) -> bool {
+    FED.get().is_some_and(|fed| leave(host, fed, heap))
+}
+
+#[cfg(test)]
+fn leave_for_test(host: &crate::host::Host, fed: &crate::shadow::Shadow, to: crate::cardhome::To) {
+    let bytes = fed.leaves_with().expect("a heap that can move");
+    let new = crate::cardhome::tried(host, to, bytes, || true).expect("a place for it");
+    assert!(host.quiet_for_test() && leave(host, fed, &new.heap));
+}
+
+fn leave(host: &crate::host::Host, fed: &crate::shadow::Shadow, heap: &windows::Win32::Graphics::Direct3D12::ID3D12Heap) -> bool {
+    let mut feed = feed();
+    if !fed.leave_window(host, heap.clone()) {
+        return false;
+    }
+    feed.window = None;
+    window::ends();
+    true
+}
+
 pub(crate) fn copies_went() {
     frozen::went();
     window::went();

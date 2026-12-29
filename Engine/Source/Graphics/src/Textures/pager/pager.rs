@@ -53,34 +53,114 @@ fn stream_keep_pool() -> bool {
 static RELIEF: Mutex<Option<relief::Relief>> = Mutex::new(None);
 static RELIEF_ON: AtomicBool = AtomicBool::new(false);
 static RELIEF_GOAL: AtomicU64 = AtomicU64::new(0);
+static RELIEF_STARVED: AtomicBool = AtomicBool::new(false);
+static RELIEF_REFUSED: AtomicU64 = AtomicU64::new(0);
 static RELIEF_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static RELIEF_ASKED: AtomicU64 = AtomicU64::new(0);
+
+static LOAD_NOW: AtomicUsize = AtomicUsize::new(0);
+
+const DEADLOCK: (usize, &[u8]) = (
+    0x227_9D93,
+    &[
+        0x8A, 0x1D, 0x47, 0x94, 0x8F, 0x08, 0xC5, 0xF8, 0x77, 0xE8, 0x1F, 0x4E, 0x21, 0xFE, 0x3C, 0x01, 0x77, 0x05, 0xF6,
+        0xC3, 0x01, 0x74, 0x97, 0xCC,
+    ],
+);
+const LOADS_NOW: [(usize, &[u8]); 3] = [
+    (0x48_EBC0, &[0x8A, 0x05, 0xB2, 0x76, 0xFB, 0x06, 0xC3]),
+    (0x1C8_2B38, &[0xC6, 0x05, 0xA1, 0x06, 0xEF, 0x08, 0x01]),
+    (0x1C8_2C14, &[0xC6, 0x05, 0xC5, 0x05, 0xEF, 0x08, 0x00]),
+];
+
+fn load_now_byte(read: impl Fn(usize, usize) -> Vec<u8>) -> Option<usize> {
+    let same = [DEADLOCK].iter().chain(&LOADS_NOW).all(|(at, bytes)| read(*at, bytes.len()) == *bytes);
+    let after = DEADLOCK.0 + 6;
+    let to = i32::from_le_bytes(DEADLOCK.1[2..6].try_into().ok()?);
+    same.then(|| after.checked_add_signed(to as isize)).flatten()
+}
+
+pub unsafe fn install_load_now(base: usize) {
+    let read = |at: usize, len: usize| unsafe { std::slice::from_raw_parts((base + at) as *const u8, len) }.to_vec();
+    let found = load_now_byte(read);
+    LOAD_NOW.store(found.map_or(0, |at| base + at), Relaxed);
+    tracing::info!(found = found.is_some(), "streamed memory: the title's wait for all it asked for, during which its pool keeps its own size");
+}
+
+fn title_waits(t: &Title) -> bool {
+    let load_now = LOAD_NOW.load(Relaxed);
+    unsafe {
+        t.pause != 0 && (t.pause as *const u8).read_volatile() & STREAMING_PAUSE != 0
+            || load_now != 0 && (load_now as *const u8).read_volatile() != 0
+    }
+}
+
+fn note_starved(t: &Title) {
+    if unsafe { (t.starved as *const u8).read_volatile() } != 0 {
+        RELIEF_STARVED.store(true, Relaxed);
+    }
+}
 
 pub(crate) fn relief_tick() {
     if !RELIEF_ON.load(Relaxed) {
         return;
     }
+    note_starved(title());
     let Ok(mut g) = RELIEF.try_lock() else { return };
     let Some(r) = g.as_mut() else { return };
     let now = std::time::Instant::now();
     if !r.due(now) {
         return;
     }
-    let Some((_, used, _)) = pressure_sample() else { return };
+    let Some((refused, used, _)) = pressure_sample() else { return };
+    let empty = crate::texheap::bytes().map_or(0, |[heaps, taken]| heaps.saturating_sub(taken));
     let card = crate::cardmem::figures()
-        .map(|f| relief::Card { used: f.used, budget: f.budget, target: f.target() });
-    let Some((from, to)) = r.step(now, card, used) else { return };
-    RELIEF_GOAL.store(to, Relaxed);
+        .map(|f| relief::Card { used: f.used, empty, budget: f.budget, target: f.target() });
+    let starved = RELIEF_STARVED.swap(false, Relaxed) | (RELIEF_REFUSED.swap(refused, Relaxed) != refused);
+    let waits = title_waits(title());
+    let before = r.allowed();
+    let moved = r.step(now, card, used, starved, waits);
+    let allowed = r.allowed();
+    let (goal, undone) = (r.goal(), r.undone());
+    static WAITED: AtomicBool = AtomicBool::new(false);
+    let waited = WAITED.swap(waits, Relaxed);
+    if waited != waits && goal < OWN.load(Relaxed) {
+        tracing::info!(
+            pool_used_mb = used >> 20,
+            "streamed memory: the title {} for its streaming{}",
+            if waits { "waits" } else { "no longer waits" },
+            if waits { ": its pool has its own size meanwhile" } else { "" }
+        );
+    }
+    if allowed != before {
+        RELIEF_GOAL.store(allowed, Relaxed);
+    }
+    drop(g);
+    if allowed != before || waits != waited {
+        Locked::take().settle();
+    }
+    let Some((from, to)) = moved else {
+        if allowed != before {
+            tracing::info!(
+                pool_used_mb = used >> 20,
+                "streamed memory: loads refused for a while may take the pool to {} MB, its goal is {} MB",
+                allowed >> 20,
+                goal >> 20
+            );
+        }
+        return;
+    };
     tracing::info!(
         card_used_mb = card.map_or(0, |c| c.used >> 20),
         card_budget_mb = card.map_or(0, |c| c.budget >> 20),
+        texture_heaps_empty_mb = empty >> 20,
         pool_used_mb = used >> 20,
         "streamed memory: the kept pool's budget goes from {} MB to {} MB ({}; LEILA_STREAM_POOL_RELIEF)",
         from >> 20,
         to >> 20,
         if to < from {
             "the card stands past its budget"
-        } else if r.undone() {
+        } else if undone {
             "the title let go of nothing for it"
         } else {
             "the card has room again"
@@ -687,12 +767,22 @@ fn lower_budget() {
         BUDGET_FROM.store(from, Relaxed);
         RESTORE_KEEP.store(keep, Relaxed);
         RELIEF_ASKED.store(asked, Relaxed);
-        RELIEF_GOAL.store(0, Relaxed);
         RELIEF_WRITTEN.store(0, Relaxed);
-        let relieved = leila_core::switch::on("LEILA_STREAM_POOL_RELIEF");
-        *RELIEF.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-            relieved.then(|| relief::Relief::new(own, asked));
+        let start = relief::asked(std::env::var("LEILA_STREAM_POOL_RELIEF").ok().as_deref(), class)
+            .map(|start| if t.pause != 0 && LOAD_NOW.load(Relaxed) != 0 { start } else { 0 });
+        let relief = start.map(|start| relief::Relief::new(own, asked, start));
+        let relieved = relief.is_some();
+        let first = relief.as_ref().map(relief::Relief::allowed).filter(|&goal| goal < own);
+        RELIEF_GOAL.store(first.unwrap_or(0), Relaxed);
+        *RELIEF.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = relief;
         RELIEF_ON.store(relieved, Relaxed);
+        if relieved {
+            tracing::info!(
+                start_mb = first.unwrap_or(own) >> 20,
+                load_now_known = LOAD_NOW.load(Relaxed) != 0,
+                "streamed memory: the kept pool's budget follows the card (LEILA_STREAM_POOL_RELIEF)"
+            );
+        }
         let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
         tracing::info!(
             protected_small_categories = protected_count,
@@ -765,6 +855,16 @@ fn category_budget(category: u64, asked: u64, own: u64, keep: bool, protect_smal
     } else {
         lowered_category_budget(category, asked, own)
     }
+}
+
+fn spare_the_small(own: [u64; CATEGORIES], lower: impl Fn(u64) -> u64) -> [u64; CATEGORIES] {
+    let mut budgets = own.map(lower);
+    let spared: u64 = [3, 4].iter().map(|&i| own[i] - budgets[i].min(own[i])).sum();
+    if spared < budgets[0] {
+        budgets[0] -= spared;
+        [budgets[3], budgets[4]] = [3, 4].map(|i| budgets[i].max(own[i]));
+    }
+    budgets
 }
 
 pub fn open(base: usize, len: usize) {
@@ -978,18 +1078,23 @@ impl Locked {
         if goal == 0 || own == 0 {
             return;
         }
+        note_starved(self.0);
+        let waits = title_waits(self.0);
         let budget = self.budget();
-        let to = if self.streaming_pause() { own } else { relief::pool_budget(budget, goal, self.used()) };
+        let to = if waits { own } else { relief::pool_budget(budget, goal, self.used()) };
         if to != budget {
             self.set_budget(to);
         }
-        if RELIEF_WRITTEN.swap(goal, Relaxed) == goal {
+        let asked = RELIEF_ASKED.load(Relaxed);
+        let target = if waits { asked } else { goal.min(asked) };
+        if RELIEF_WRITTEN.swap(target, Relaxed) == target {
             return;
         }
-        let target = goal.min(RELIEF_ASKED.load(Relaxed));
-        for (i, slot) in OWN_CATEGORIES.iter().enumerate() {
-            let budget =
-                category_budget(slot.load(Relaxed), target, own, RESTORE_KEEP.load(Relaxed), protect_small_categories());
+        let budgets = spare_the_small(
+            std::array::from_fn(|i| OWN_CATEGORIES[i].load(Relaxed)),
+            |own_category| category_budget(own_category, target, own, RESTORE_KEEP.load(Relaxed), protect_small_categories()),
+        );
+        for (i, budget) in budgets.into_iter().enumerate() {
             let at = (self.0.categories + i * 8) as *mut u64;
             unsafe { at.write_volatile(budget) };
         }
@@ -2852,6 +2957,7 @@ mod tests {
             LOWERED.store(0, Relaxed);
             RELIEF_GOAL.store(0, Relaxed);
             RELIEF_WRITTEN.store(0, Relaxed);
+            LOAD_NOW.store(0, Relaxed);
             RAISED_LOOK.store(u64::MAX, Relaxed);
             RAISED_SINCE.store(0, Relaxed);
             ELASTIC.store(1, Relaxed);
@@ -3419,6 +3525,77 @@ mod tests {
         assert_eq!(TEST_USED.load(Relaxed), 0);
         assert_all_waiters_zero();
         assert_eq!(BREACHES.load(Relaxed), breaches_before, "test must not trigger any allocator breaches");
+    }
+
+    #[test]
+    fn the_byte_is_named_only_by_this_builds_code() {
+        let image = |change: Option<usize>| {
+            move |at: usize, len: usize| {
+                let (_, bytes) = [DEADLOCK].into_iter().chain(LOADS_NOW).find(|(a, _)| *a == at).unwrap();
+                assert_eq!(bytes.len(), len);
+                let mut bytes = bytes.to_vec();
+                if change == Some(at) {
+                    bytes[len - 1] ^= 1;
+                }
+                bytes
+            }
+        };
+        assert_eq!(load_now_byte(image(None)), Some(0xAB7_31E0));
+        for (at, _) in [DEADLOCK].into_iter().chain(LOADS_NOW) {
+            assert_eq!(load_now_byte(image(Some(at))), None, "{at:#x}");
+        }
+        let named = |(at, bytes): (usize, &[u8])| {
+            let to = i32::from_le_bytes(bytes[2..6].try_into().unwrap());
+            (at + if bytes[0] == 0xC6 { 7 } else { 6 }).checked_add_signed(to as isize).unwrap()
+        };
+        assert_eq!(LOADS_NOW.map(named), [0x744_6278, 0xAB7_31E0, 0xAB7_31E0]);
+    }
+
+    #[test]
+    fn two_small_classes_keep_their_size_and_the_first_pays() {
+        const MIB: u64 = 1 << 20;
+        let own = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0].map(|mb| mb * MIB);
+        let lower = |c| lowered_category_budget(c, 3584 * MIB, 3977 * MIB);
+        let budgets = spare_the_small(own, lower);
+        assert_eq!([budgets[3], budgets[4]], [80 * MIB, 100 * MIB]);
+        assert_eq!(budgets.iter().sum::<u64>(), own.map(lower).iter().sum());
+        assert_eq!((lower(own[0]) - budgets[0]) >> 20, 17);
+        for i in [1, 2, 5, 6, 7, 8, 9] {
+            assert_eq!(budgets[i], lower(own[i]), "{i}");
+        }
+        assert_eq!(spare_the_small([0, 0, 0, 80 * MIB, 0, 0, 0, 0, 0, 0], lower)[3], lower(80 * MIB), "nothing to pay with");
+    }
+
+    #[test]
+    fn the_pool_has_its_own_size_in_both_waits() {
+        const MIB: u64 = 1 << 20;
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _arena = TestArena::open(16, 3977 * MIB);
+        static BYTE: AtomicU8 = AtomicU8::new(0);
+        LOAD_NOW.store(std::ptr::addr_of!(BYTE) as usize, Relaxed);
+        OWN.store(3977 * MIB, Relaxed);
+        RELIEF_ASKED.store(3584 * MIB, Relaxed);
+        RELIEF_GOAL.store(3000 * MIB, Relaxed);
+        let settled = || {
+            let t = Locked::take();
+            t.settle();
+            TEST_BUDGET.load(Relaxed) / MIB
+        };
+        assert_eq!(settled(), 3000);
+        for wait in [&BYTE, &TEST_PAUSE] {
+            wait.store(STREAMING_PAUSE, Relaxed);
+            assert_eq!(settled(), 3977);
+            TEST_USED.store(3500 * MIB, Relaxed);
+            wait.store(0, Relaxed);
+            assert_eq!(settled(), 3564);
+            TEST_USED.store(2900 * MIB, Relaxed);
+            assert_eq!(settled(), 3000);
+        }
+        TEST_PAUSE.store(1, Relaxed);
+        assert_eq!(settled(), 3000);
+        TEST_PAUSE.store(0, Relaxed);
+        RELIEF_GOAL.store(0, Relaxed);
+        LOAD_NOW.store(0, Relaxed);
     }
 
     #[test]

@@ -25,9 +25,10 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
         pacer();
     }
     let exact = (1..=EXACT_SLEEP_MAX_MS).contains(&ms) && sleep_exact();
+    let look = look(place, ms);
     let sleep = || {
         leila_gpu::framewaits::title_sleep(place, ms, || {
-            if !(exact && exact_sleep(ms)) {
+            if !look.is_some_and(|l| hand_over(l, ms)) && !(exact && exact_sleep(ms)) {
                 unsafe { windows_sys::Win32::System::Threading::Sleep(ms) }
             }
         });
@@ -111,12 +112,16 @@ thread_local! {
 }
 
 fn exact_sleep(ms: u32) -> bool {
+    timer_or(ms * 1_000, None)
+}
+
+fn timer_or(us: u32, event: Option<HANDLE>) -> bool {
     EXACT_TIMER
         .try_with(|timer| {
             if timer.0.is_null() {
                 return false;
             }
-            let due = -(i64::from(ms) * 10_000);
+            let due = -(i64::from(us) * 10);
             unsafe {
                 windows_sys::Win32::System::Threading::SetWaitableTimer(
                     timer.0,
@@ -126,10 +131,110 @@ fn exact_sleep(ms: u32) -> bool {
                     std::ptr::null(),
                     0,
                 ) != 0
-                    && host_wait_for_single_object(timer.0, u32::MAX) == 0
+                    && match event {
+                        None => host_wait_for_single_object(timer.0, u32::MAX) == 0,
+                        Some(event) => {
+                            let both = [event, timer.0];
+                            windows_sys::Win32::System::Threading::WaitForMultipleObjects(2, both.as_ptr(), 0, u32::MAX) <= 1
+                        }
+                    }
             }
         })
         .unwrap_or(false)
+}
+
+const SLEEP_STUB: usize = 0x92_eca0;
+const LOOKS: [(usize, u32); 2] = [(0x23c_f729, 1), (0x12_073e, 2)];
+const STREAM_LOOKS: [usize; 6] = [0x1e1_011f, 0x1e1_018f, 0x1e1_01d7, 0x1e1_0287, 0x1c8_2ba3, 0x1c8_2c00];
+const SHORT_LOOK_US: u32 = 800;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Look {
+    Partner(usize),
+    Stream,
+}
+
+fn looks_right(byte: impl Fn(usize) -> u8) -> bool {
+    let dword = |at: usize| u32::from_le_bytes(std::array::from_fn(|i| byte(at + i)));
+    let calls = |ret: usize| byte(ret - 5) == 0xe8 && ret.wrapping_add_signed(dword(ret - 4) as i32 as isize) == SLEEP_STUB;
+    [0x48, 0xff, 0x25].iter().enumerate().all(|(i, &b)| byte(SLEEP_STUB + i) == b)
+        && LOOKS.iter().all(|&(at, ms)| calls(at) && byte(at - 10) == 0xb9 && dword(at - 9) == ms)
+        && STREAM_LOOKS.iter().all(|&at| calls(at))
+}
+
+fn hand_over_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if leila_core::switch::off("LEILA_LOAD_HANDOVER") {
+            tracing::info!("loading hand-over: off (LEILA_LOAD_HANDOVER)");
+            return false;
+        }
+        let right = crate::vehicle::status_play_state().is_some()
+            && runtime::main_image().is_some_and(|base| {
+                looks_right(|at| unsafe { ((base + at) as *const u8).read_volatile() })
+            });
+        tracing::info!(on = right, "loading hand-over: the main and the drawing thread wake each other (LEILA_LOAD_HANDOVER)");
+        right
+    })
+}
+
+fn look(place: usize, ms: u32) -> Option<Look> {
+    let look = look_at(place, ms)?;
+    (leila_gpu::reflex::stands_still() && hand_over_on()).then_some(look)
+}
+
+fn look_at(place: usize, ms: u32) -> Option<Look> {
+    if let Some(i) = LOOKS.iter().position(|&(at, _)| at == place) {
+        return (ms == LOOKS[i].1).then_some(Look::Partner(i));
+    }
+    (ms == 1 && STREAM_LOOKS.contains(&place)).then_some(Look::Stream)
+}
+
+struct HandOver {
+    wake: [HANDLE; 2],
+    left: [std::sync::atomic::AtomicU64; 2],
+    clock: Instant,
+}
+unsafe impl Send for HandOver {}
+unsafe impl Sync for HandOver {}
+
+const DID_SOMETHING_US: u64 = 100;
+
+impl HandOver {
+    fn new() -> Option<Self> {
+        let wake = [(); 2].map(|()| unsafe {
+            windows_sys::Win32::System::Threading::CreateEventW(std::ptr::null(), 0, 0, std::ptr::null())
+        });
+        (!wake.contains(&std::ptr::null_mut())).then(|| Self { wake, left: Default::default(), clock: Instant::now() })
+    }
+
+    fn now(&self) -> u64 {
+        self.clock.elapsed().as_micros() as u64 + 1
+    }
+
+    fn sleep(&self, me: usize, ms: u32) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.now().saturating_sub(self.left[me].load(Relaxed)) >= DID_SOMETHING_US {
+            unsafe { windows_sys::Win32::System::Threading::SetEvent(self.wake[1 - me]) };
+        }
+        let slept = timer_or(ms * 1_000 - (1_000 - SHORT_LOOK_US), Some(self.wake[me])) || {
+            unsafe { host_wait_for_single_object(self.wake[me], ms) <= WAIT_TIMEOUT }
+        };
+        self.left[me].store(self.now(), Relaxed);
+        slept
+    }
+}
+
+fn hand_over(look: Look, ms: u32) -> bool {
+    static PAIR: OnceLock<Option<HandOver>> = OnceLock::new();
+    match look {
+        Look::Partner(me) => PAIR.get_or_init(HandOver::new).as_ref().is_some_and(|p| p.sleep(me, ms)),
+        Look::Stream => timer_or(SHORT_LOOK_US, None),
+    }
+}
+
+fn in_menu() -> bool {
+    crate::vehicle::status_play_state() == Some(crate::vehicle::PlayState::Menu)
 }
 
 const MAX_WAIT_SPIN_US: u32 = 200;
@@ -350,6 +455,7 @@ fn thread_cpu() -> u64 {
 }
 
 pub(crate) fn module() -> HleModule {
+    leila_gpu::frame::tell_menu(in_menu);
     let mut exports = vec![hle_export!(Sleep)];
     if wait_spin_us() != 0 {
         exports.push(hle_export!(WaitForSingleObject));
@@ -379,6 +485,46 @@ mod tests {
     use windows_sys::Win32::System::Threading::{
         CreateEventW, CreateMutexW, ReleaseMutex, SetEvent,
     };
+
+    #[test]
+    fn the_hand_over_acts_only_at_its_places_with_their_calls_in_order() {
+        assert_eq!(look_at(0x23c_f729, 1), Some(Look::Partner(0)));
+        assert_eq!(look_at(0x12_073e, 2), Some(Look::Partner(1)));
+        assert_eq!(look_at(0x12_073e, 1), None);
+        assert_eq!((look_at(0x1c8_2c00, 1), look_at(0x1c8_2c00, 3), look_at(0x5000, 1)), (Some(Look::Stream), None, None));
+
+        let mut code = std::collections::HashMap::new();
+        let mut put = |at: usize, bytes: &[u8]| bytes.iter().enumerate().for_each(|(i, &b)| drop(code.insert(at + i, b)));
+        put(SLEEP_STUB, &[0x48, 0xff, 0x25]);
+        for (at, ms) in LOOKS.into_iter().chain(STREAM_LOOKS.map(|at| (at, 1))) {
+            put(at - 10, &[0xb9]);
+            put(at - 9, &ms.to_le_bytes());
+            put(at - 5, &[0xe8]);
+            put(at - 4, &((SLEEP_STUB as i64 - at as i64) as i32).to_le_bytes());
+        }
+        let read = |code: &std::collections::HashMap<usize, u8>, at| code.get(&at).copied().unwrap_or(0);
+        assert!(looks_right(|at| read(&code, at)));
+        *code.get_mut(&(0x1c8_2c00 - 4)).unwrap() ^= 1;
+        assert!(!looks_right(|at| read(&code, at)));
+    }
+
+    #[test]
+    fn a_partner_is_woken_by_work_only_and_a_lost_wake_ends_in_time() {
+        let pair = HandOver::new().unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+        let began = Instant::now();
+        assert!(pair.sleep(0, 2));
+        assert!(began.elapsed() < Duration::from_millis(250));
+        let told = |of: usize| unsafe { host_wait_for_single_object(pair.wake[of], 0) } == WAIT_OBJECT_0;
+        assert!(told(1));
+        pair.left[0].store(pair.now() + 1_000_000, std::sync::atomic::Ordering::Relaxed);
+        assert!(pair.sleep(0, 1));
+        assert!(!told(1), "a look without work wakes nobody");
+        pair.left[1].store(0, std::sync::atomic::Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(1));
+        assert!(pair.sleep(1, 2));
+        assert!(told(0));
+    }
 
     #[test]
     fn spin_setting_is_off_by_default_and_bounded() {

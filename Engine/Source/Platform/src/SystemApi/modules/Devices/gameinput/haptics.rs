@@ -195,6 +195,51 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
     RING_STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn low_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !leila_core::switch::off("LEILA_HAPTICS_LOW");
+        tracing::info!(on, "haptics: kept under 1.5 kHz (LEILA_HAPTICS_LOW)");
+        on
+    })
+}
+
+struct Low {
+    sections: [[f64; 3]; 4],
+    past: [[[f64; 2]; 2]; 4],
+}
+
+impl Low {
+    const CORNER: f64 = 1_200.0;
+
+    fn new() -> Self {
+        let turn = 2.0 * std::f64::consts::PI * Self::CORNER / f64::from(RATE);
+        let section = |q: f64| {
+            let alpha = turn.sin() / (2.0 * q);
+            let a0 = 1.0 + alpha;
+            [(1.0 - turn.cos()) / 2.0 / a0, -2.0 * turn.cos() / a0, (1.0 - alpha) / a0]
+        };
+        let (soft, sharp) = (section(0.541_196), section(1.306_563));
+        Self { sections: [soft, sharp, soft, sharp], past: Default::default() }
+    }
+
+    fn run(&mut self, frames: &mut [[f32; 2]]) {
+        for frame in frames {
+            for (side, sample) in frame.iter_mut().enumerate() {
+                let mut x = if sample.is_finite() { f64::from(sample.clamp(-4.0, 4.0)) } else { 0.0 };
+                for (&[b, a1, a2], past) in self.sections.iter().zip(&mut self.past) {
+                    let past = &mut past[side];
+                    let y = b * x + past[0];
+                    past[0] = 2.0 * b * x - a1 * y + past[1];
+                    past[1] = b * x - a2 * y;
+                    x = y;
+                }
+                *sample = x as f32;
+            }
+        }
+    }
+}
+
 fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) {
     out.fill(0.0);
     if channels < 4 {
@@ -718,6 +763,7 @@ mod player {
             let mut mixed = vec![0f32; size as usize * channels];
             let mut spoken = vec![[0f32; 2]; size as usize];
             super::super::speaker::set_playing(channels >= 4);
+            let mut low = super::low_enabled().then(super::Low::new);
             let mut logged = Instant::now();
             let (mut played, mut starved) = (0u64, 0u64);
             while !STOPPING.load(Ordering::Acquire) {
@@ -753,6 +799,9 @@ mod player {
                     frames[got..said].fill([0.0; 2]);
                 }
                 let got = got.max(said);
+                if let Some(low) = &mut low {
+                    low.run(&mut frames[..got]);
+                }
                 if got > 0 {
                     let data = render.GetBuffer(got as u32)?;
                     let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
@@ -810,6 +859,27 @@ pub(super) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_low_pass_keeps_what_is_felt_and_stops_the_buzz() {
+        let level = |hz: f64| {
+            let tone = |i: usize| (2.0 * std::f64::consts::PI * hz * i as f64 / f64::from(RATE)).sin() as f32;
+            let mut frames: Vec<[f32; 2]> = (0..9_600).map(|i| [tone(i), 0.0]).collect();
+            let mut low = Low::new();
+            frames.chunks_mut(144).for_each(|piece| low.run(piece));
+            assert!(frames.iter().all(|f| f[1] == 0.0), "the sides are apart");
+            frames[4_800..].iter().step_by(16).fold(0f32, |m, f| m.max(f[0].abs()))
+        };
+        assert!(level(150.0) > 0.98 && level(400.0) > 0.95, "{} {}", level(150.0), level(400.0));
+        assert!(level(2_900.0) < 0.01 && level(5_000.0) < 0.001, "{}", level(2_900.0));
+        let mut step = vec![[1.0f32; 2]; 480];
+        Low::new().run(&mut step);
+        let half = step.iter().position(|f| f[0] > 0.5).unwrap();
+        assert!(half < 48, "{half} samples, a millisecond is 48");
+        let mut bad = [[f32::NAN, f32::INFINITY]; 64];
+        Low::new().run(&mut bad);
+        assert!(bad.iter().flatten().all(|&v| v == 0.0));
+    }
 
     #[test]
     fn the_speaker_plays_beside_the_actuators() {

@@ -29,6 +29,7 @@ export function OnNow({ view, report, flush, onGo }: { view: View; report: Repor
     ...(has("rawReflections") ? [{ label: "Full-detail reflections", tab: "enhancements", row: "Full-detail reflections (max ray tracing)" }] : []),
     ...(has("rtQuality") ? [{ label: "Higher ray tracing", tab: "enhancements", row: "Higher ray tracing quality" }] : []),
     ...(has("rayRegen") ? [{ label: "Ray Regeneration", tab: "enhancements", row: "AMD FSR Ray Regeneration" }] : []),
+    ...(has("smoothReflections") ? [{ label: "Smoother reflections", tab: "enhancements", row: "Smoother reflections" }] : []),
   ];
   if (panel && !["rayReconstruction", "rawReflections", "rtQuality", "rayRegen"].some((k) => has(k as never))) {
     chips.push({ label: "Ray tracing extras off", tab: "enhancements", row: vendor === "AMD" ? "AMD FSR Ray Regeneration" : "DLSS Ray Reconstruction" });

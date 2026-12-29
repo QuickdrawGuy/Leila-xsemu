@@ -3,7 +3,7 @@ import { ArrowLeftRight, ArrowRight, Cpu, Gauge, Info, MemoryStick, Monitor, Mou
 import { useEffect, useId, useState } from "react";
 import logo from "../assets/logo.png";
 import { SharePanel } from "../components/SharePanel";
-import { PresetPicker, usePresets } from "../components/PresetPicker";
+import { PresetPicker, usePresetActions, usePresets } from "../components/PresetPicker";
 import { FrameRows, MakerTable } from "../components/FrameRows";
 import { FrameWarpRow } from "../components/FrameWarpRow";
 import { ModeLine } from "../components/LaunchMode";
@@ -13,8 +13,9 @@ import type { EnhancementChange } from "../lib/api";
 import { FocusChoice } from "../components/PcPicker";
 import { api, CardState, Focus, Graphics, Options, Report, View } from "../lib/api";
 import { barText, cardWay, pickCardWay } from "../lib/bar";
-import { CLEAR_PARTICLES, MEMORY_BACK, MEMORY_EASE, MENU_EDGES, PICTURE_GROUPS, PictureRow, SINGLE_BARS, SMALL_TEXT, WHOLE_WORLD, pictureValue, setPicture } from "../lib/graphics";
+import { CLEAR_PARTICLES, MEMORY_EASE, MENU_EDGES, PICTURE_GROUPS, PictureRow, SINGLE_BARS, SMALL_TEXT, WHOLE_WORLD, pictureValue, setPicture } from "../lib/graphics";
 import { isOn, pickUpscaler, shownUpscaler, UPSCALERS, whyNotDlss, whyNotDlss5, whyNotUpscaler } from "../lib/upscale";
+import { HeavyRows, useCardFit } from "../lib/fit";
 import { frameCard } from "../lib/frames";
 import { MENU_ROWS } from "../lib/menu-rows";
 import { EASIER_ROWS, NEW_ROWS, NewRow } from "../lib/new-rows";
@@ -57,6 +58,7 @@ const SHARPNESS = [{ value: 1, label: "Soft" }, { value: 0, label: "Normal" }, {
 const TEXTURES = [{ value: 0, label: "Full" }, { value: 4, label: "Full up close" }, { value: 1, label: "One step lower" }, { value: 2, label: "Two steps lower" }, { value: 3, label: "Auto" }];
 const BUDGETS = [0, 2000, 2500, 3000, 4000, 5000, 6000];
 const KEPT = [0, 128, 256, 512].map((value) => ({ value, label: value ? `${value} MB` : "Auto" }));
+const THREADS = [{ value: 0, label: "Auto" }, ...[6, 8, 10, 12].map((n) => ({ value: n, label: String(n) }))];
 const PLACEMENT = [{ value: "fast", label: "Fast" }, { value: "together", label: "Together" }];
 const AIM = ["0.25", "0.5", "0.75", "1", "1.25", "1.5", "2"];
 const LANGUAGES = [
@@ -104,6 +106,7 @@ export function Settings({
   flush,
   locked,
   onCopy,
+  onReport,
   onOpen,
   onCredits,
   onDirectory,
@@ -122,6 +125,7 @@ export function Settings({
   flush: () => Promise<void>;
   locked: boolean;
   onCopy: () => void;
+  onReport: () => void;
   onOpen: (which: string) => void;
   onCredits: () => void;
   onDirectory: () => void;
@@ -160,6 +164,9 @@ export function Settings({
   const r = useRecommended(o);
   const { status: presetStatus, find } = usePresets(o, view.presets);
   const chosen = find(presetStatus?.chosen)?.levels;
+  const fit = useCardFit(o, view);
+  const { apply: applySet } = usePresetActions(flush, o, onPresetApplied);
+  const heavy = { rows: fit?.changes.map(([row]) => row) ?? [], over: fit?.light === "over", act: locked ? undefined : () => applySet(() => api.fitApply(o)) };
   const rg = r.graphics;
   const gpu = report?.specs.gpu;
   const nvidia = gpu?.vendor === "NVIDIA";
@@ -220,9 +227,13 @@ export function Settings({
       case "fov": return !on("foveation") && "Turn on Foveated rendering first.";
       case "fast": return Boolean(o.fixes.LEILA_CORES) && "Set Processor use to Fast first.";
       case "warp": return !on("frame_warp") && "Turn on NVIDIA Reflex 2 (Frame Warp) first.";
+      case "frames": return o.frameGen === "off" && "Turn on Frame generation first.";
       case "small": return !nvidia ? "Needs an NVIDIA card. Other cards do not need it."
         : cardState !== undefined && bar !== "on-needs-windows" && bar !== "on-needs-driver" && "Helps only where Resizable BAR is on but Leila cannot use it directly, with an older Windows version or driver.";
-      case "direct": return Boolean(report) && !nvidia && !barOn && "Needs Resizable BAR or an NVIDIA card.";
+      case "direct": {
+        const waits = bar === "on-needs-windows" || bar === "on-needs-driver";
+        return Boolean(report) && !barOn && !(nvidia && waits) && (waits ? "The new way needs Resizable BAR on a PC where games can use it." : "Needs Resizable BAR.");
+      }
       case "notdirect": return way !== "off" && (nvidia || barOn) && "Not needed on your card. Leila already writes straight into its memory.";
       case "six": return Boolean(report?.specs.cores) && report!.specs.cores < 6 && "Needs a processor with 6 or more cores.";
       case "radeon": return Boolean(report) && !radeon && "Only for AMD Radeon cards.";
@@ -236,7 +247,7 @@ export function Settings({
     : /RX\s*[45]\d\d\b|VEGA|RADEON VII/i.test(gpu.name) ? "Needs a newer Radeon card with a current driver."
     : up !== "off" && o.frameGen !== "off" && "Waits while Frame generation is on. Turn that off to use it.";
   const lines = (list: NewRow[]) => list.map((n) => (
-    <button key={n.row} className="settings-link new-link" onClick={() => onShow(n.tab, n.row)}>
+    <button key={n.name ?? n.row} className="settings-link new-link" onClick={() => onShow(n.tab, n.row)}>
       <span><strong>{n.name ?? n.row}</strong><small>{n.text}</small></span><ArrowRight size={15} />
     </button>
   ));
@@ -247,6 +258,7 @@ export function Settings({
     : nvidia ? "On this PC: NVIDIA's direct window is used where the driver allows it."
     : "On this PC: the usual way is used.";
   const cards = report?.cards ?? [];
+  const outputs = report?.outputs ?? [];
   const menuRows = (card: string) => MENU_ROWS.filter((row) => row.card === card).map((row) => {
     const old = row.key === "nvapi_cvv" && Boolean(o.fixes.LEILA_CVV);
     const value = old ? "on" : game.values[row.key] ?? row.usual.value;
@@ -270,6 +282,7 @@ export function Settings({
   const qualities = QUALITY.map((q) => ({ value: q.value, label: q.label }));
 
   return (
+    <HeavyRows.Provider value={heavy}>
     <div className="page settings-page">
       <div className="settings-layout">
         <nav className="settings-nav" aria-label="Settings sections">
@@ -352,6 +365,7 @@ export function Settings({
                     <Toggle title="Cleaner fast camera turns" hint="Can reduce smearing when you turn the camera very fast (game version 1.0.2.1 only)." {...game.toggle("turn_fix")} />
                     {menuRows("picture")}
                   </Card>
+                  <Card title="Look of the picture">{menuRows("looks")}</Card>
                   <Card title="Map">{menuRows("hud")}</Card>
                   <Card title="Photo Mode">{menuRows("photos")}</Card>
                   <Card title="Window">
@@ -450,6 +464,9 @@ export function Settings({
                   <Row title="Processor use" hint="How the game spreads its work over your processor. Fast suits most PCs. Together keeps the main work on one group of cores, which can help some Ryzen X3D processors." rec={r.fixes.LEILA_CORES ? "Together" : "Fast"}>
                     <Choice value={o.fixes.LEILA_CORES ? "together" : "fast"} options={PLACEMENT} onChange={(v) => set({ fixes: { ...o.fixes, LEILA_CORES: v === "together" } })} />
                   </Row>
+                  <Row title="Processor threads" hint="How many processor threads prepare work for the graphics card. Auto uses more of them on processors with 20 or more threads. More can raise the frame rate when a strong graphics card waits for the processor." rec="Auto">
+                    <Choice value={o.cpuThreads} options={THREADS} onChange={(cpuThreads) => set({ cpuThreads })} />
+                  </Row>
                   {menuRows("cores")}
                   <Row title="Graphics card" hint="Which graphics card the game runs on, for PCs with more than one. Auto takes the fastest one. If the chosen card is missing, another one is used." rec="Auto" blocked={Boolean(report) && cards.length < 2 && "This PC has one graphics card."}>
                     <select className="pc-select" aria-label="Graphics card" value={game.values.graphics_card ?? ""} onChange={(e) => void game.put("graphics_card", e.target.value)}>
@@ -467,7 +484,7 @@ export function Settings({
                   <Row title="Recent texture memory" hint="The most video memory used to keep textures you just passed, and Auto fits your card." rec={pick(KEPT, r.keptMipsMb ?? 0)}>
                     <Choice value={o.keptMipsMb ?? 0} onChange={(v) => set({ keptMipsMb: v || null })} options={KEPT} />
                   </Row>
-                  {extra(MEMORY_BACK)}
+                  <Toggle title="Give back unused video memory" hint="When your graphics card is nearly full, memory the game is done with is given back. The picture stays the same. It can cause a short hitch, and does nothing while there is room." rec={!r.fixes.LEILA_CARD_ROOM} checked={!o.fixes.LEILA_CARD_ROOM} onChange={(v) => set({ fixes: { ...o.fixes, LEILA_CARD_ROOM: !v } })} />
                   {extra(MEMORY_EASE)}
                   {extra(WHOLE_WORLD, gpu != null && gpu.vramMb < 14336 && "Needs a graphics card with 16 GB or more.")}
                   <Toggle
@@ -483,7 +500,7 @@ export function Settings({
                   {menuRows("memory")}
                   {menuRows("pace")}
                 </Card>
-                <Card title="Speed parts to try" description="They do not help every PC. Change one at a time. Compare a speed part under Advanced shows what most of them do on yours.">{menuRows("try")}</Card>
+                <Card title="Speed parts to try" description="They do not help every PC. Change one at a time. Compare a speed part under Advanced shows what some of them do on yours.">{menuRows("try")}</Card>
                 <Card title="FPS counter">{menuRows("counter")}</Card>
                 </>
               )}
@@ -533,6 +550,14 @@ export function Settings({
               {at("audio") && (
                 <Card title="Audio" description="Changes take effect the next time the game starts.">
                   <Toggle title="Room echo" hint="Adds the echo of rooms and streets, so turn it off only if sound stutters." rec={r.reverb} checked={o.reverb} onChange={(reverb) => set({ reverb })} />
+                  {menuRows("sound")}
+                  <Row title="Sound output" hint="Where the game's sound plays. If it is unplugged, Windows' own output is used." rec="Windows' own">
+                    <select className="pc-select" aria-label="Sound output" value={game.values.sound_device ?? ""} onChange={(e) => void game.put("sound_device", e.target.value)}>
+                      <option value="">Windows' own</option>
+                      {outputs.map((name) => <option key={name} value={name} translate="no">{name}</option>)}
+                      {game.values.sound_device && !outputs.includes(game.values.sound_device) && <option value={game.values.sound_device}>Not connected now</option>}
+                    </select>
+                  </Row>
                 </Card>
               )}
 
@@ -547,9 +572,10 @@ export function Settings({
                     <Choice value={g.textureSharpness} onChange={(v) => setG({ textureSharpness: v })} options={SHARPNESS} />
                   </Row>
                   {rows("Textures")}
+                  {menuRows("textures")}
                 </Card>
                 {PICTURE_GROUPS.filter((group) => !["World detail", "Textures", "Finishing"].includes(group.name)).map((group) => (
-                  <Card key={group.name} title={group.name}>{rows(group.name)}</Card>
+                  <Card key={group.name} title={group.name}>{rows(group.name)}{group.name === "Shadows" && menuRows("shadows")}</Card>
                 ))}
                 <Card title="Texture and car distance" description="Fine tuning that few players need. Higher numbers use more video memory.">{menuRows("distance")}</Card>
                 <Card title="Finishing">
@@ -588,6 +614,9 @@ export function Settings({
                   </Card>
                   <Card title="Game values for tests" description="Leave these as they are unless someone who helps you asks for a change.">{menuRows("tests")}</Card>
                   <Card title="Diagnostics">
+                    <Row title="Report a problem" hint="Makes one file with your settings, the last logs and a check of this PC, and copies it so you can paste it in our Discord. It holds no names, saves or pictures. Nothing is sent by itself.">
+                      <button className="secondary-button" onClick={onReport}>Report a problem</button>
+                    </Row>
                     <Row title="Pack logs for support" hint="Packs the logs into one file for support. Leila takes out the names, folders and keys it knows. Look through the file yourself before you share it." note={packed ? { text: packed } : null}>
                       <button className="secondary-button" disabled={packing} onClick={pack}>{packing ? "Packing…" : "Pack logs"}</button>
                     </Row>
@@ -655,6 +684,7 @@ export function Settings({
         </section>
       </div>
     </div>
+    </HeavyRows.Provider>
   );
 }
 

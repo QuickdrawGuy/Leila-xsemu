@@ -1,5 +1,6 @@
 use crate::config::{Config, Options, GAME_EXE};
-use crate::{best, download, engine, front, game_settings, hdr, journal, one_setting, paths, prereqs, presets, shell, switches, system, xess};
+use crate::{best, download, engine, front, game_settings, hdr, journal, last_run, one_setting, paths, prereqs, presets, shell, switches, system, xess};
+use crate::reason::Kind;
 use regex::Regex;
 use serde::Serialize;
 use std::io::{BufRead, BufReader};
@@ -64,8 +65,11 @@ pub struct Shared {
     cancelled: AtomicBool,
     held: AtomicBool,
     saves_warned: AtomicBool,
+    saves_held: AtomicBool,
     pub backup_failed: AtomicBool,
+    pub cut_short: Mutex<Option<Kind>>,
     pub leaving: AtomicBool,
+    pub status: Mutex<Option<Status>>,
     playing: AtomicBool,
     pub ran: Mutex<Option<best::Wish>>,
     pub changed: Mutex<Option<(best::Wish, String)>>,
@@ -99,6 +103,7 @@ impl Shared {
         *busy = true;
         *self.ran.lock().unwrap() = None;
         *self.changed.lock().unwrap() = None;
+        *self.cut_short.lock().unwrap() = None;
         self.playing.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -143,13 +148,20 @@ pub fn emit_progress(app: &AppHandle, stage: &str, label: &str, detail: String, 
     let _ = app.emit("progress", Progress { stage: stage.into(), label: label.into(), detail, current, total });
 }
 
+fn tell(app: &AppHandle, status: Status) {
+    if let Some(shared) = app.try_state::<Arc<Shared>>() {
+        *shared.status.lock().unwrap() = Some(status.clone());
+    }
+    let _ = app.emit("status", status);
+}
+
 pub fn emit_status(app: &AppHandle, state: &str, message: impl Into<String>) {
-    let _ = app.emit("status", Status { state: state.into(), message: message.into(), code: None, playing: false });
+    tell(app, Status { state: state.into(), message: message.into(), code: None, playing: false });
 }
 
 fn emit_failure(app: &AppHandle, failure: Failure) {
     let Failure { code, playing, message } = failure;
-    let _ = app.emit("status", Status { state: "error".into(), message, code: Some(code), playing });
+    tell(app, Status { state: "error".into(), message, code: Some(code), playing });
 }
 
 fn mb(bytes: u64) -> String {
@@ -383,7 +395,7 @@ pub fn mode(cfg: &Config, specs: &system::Specs) -> Mode {
     Mode { up, kind: "fsr", times: Some(if four { 4 } else { 2 }), pending, why }
 }
 
-const CONTROLLERS: &str = "controller-remaps.ini";
+pub(crate) const CONTROLLERS: &str = "controller-remaps.ini";
 
 pub fn controls_ini(cfg: &Config) -> PathBuf {
     let data = cfg.data_dir().join("7952987A").join("controls.ini");
@@ -491,10 +503,25 @@ pub fn environment(cfg: &Config, specs: &system::Specs) -> Vec<(String, String)>
     if amd {
         env.extend(switches::RADEON_WATER.iter().map(|(k, v)| (k.to_string(), v.to_string())));
     }
+    if let Some((_, value)) = env.iter_mut().find(|(k, _)| k == switches::THREADS) {
+        *value = switches::work_threads(cfg.options.cpu_threads, specs.threads).to_string();
+    }
     if specs.platform.slow_cores {
         env.extend(switches::SLOW_CORES.iter().map(|(k, v)| (k.to_string(), v.to_string())));
     }
     env.extend(switches(cfg, specs));
+    if cfg.options.fixes.get("LEILA_CARD_ROOM") != Some(&true) {
+        for key in switches::MEMORY_BACK {
+            if !env.iter().any(|(k, _)| k == key) {
+                env.push((key.to_string(), "1".to_string()));
+            }
+        }
+    }
+    if let Some((key, value)) = switches::heap_stays(&engine::build()) {
+        if !env.iter().any(|(k, _)| k == key) {
+            env.push((key.to_string(), value.to_string()));
+        }
+    }
     let on = |key: &str| env.iter().any(|(k, v)| k == key && v == "1");
     let safe = on(switches::SAFE_PICTURE);
     let plain = safe || on(switches::PLAIN_SPEED);
@@ -517,6 +544,18 @@ pub fn environment(cfg: &Config, specs: &system::Specs) -> Vec<(String, String)>
         env.extend(switches::WATER_FIX.iter().map(|k| (k.to_string(), "1".to_string())));
     }
     env
+}
+
+fn scripts(cmd: &mut Command, own: Option<std::ffi::OsString>, own_dir: Option<std::ffi::OsString>, ours: Option<PathBuf>) {
+    let (key, dir) = ("LEILA_VISE", "LEILA_VISE_DIR");
+    if let Some(own) = own.filter(|v| !v.is_empty()) {
+        cmd.env(key, own);
+        if let Some(own_dir) = own_dir {
+            cmd.env(dir, own_dir);
+        }
+    } else if let Some(ours) = ours {
+        cmd.env(key, "1").env(dir, ours);
+    }
 }
 
 pub fn args(cfg: &Config, game_exe: &Path) -> Vec<String> {
@@ -787,27 +826,8 @@ fn unsupported_gpu(specs: &system::Specs, log: &Path) -> Failure {
     Failure::new(code, message)
 }
 
-fn closed(code: i32, starting: bool) -> Failure {
-    let when = if starting { "while starting" } else { "while you were playing" };
-    let (id, what, advice) = match code as u32 {
-        0x887A_0005 | 0x887A_0006 | 0x887A_0007 | 0x887A_0020 => (
-            "driver",
-            "The graphics driver stopped, so the game closed",
-            "Update the graphics driver. If it happens again, pick a lighter preset.",
-        ),
-        0xC000_0017 | 0xC000_009A | 0xC000_012D | 0x8007_000E => (
-            "memory",
-            "The PC ran out of memory, so the game closed",
-            "Close other programs, then press Check this PC and look at the page file.",
-        ),
-        0xC000_0135 | 0xC000_0139 | 0xC000_007B | 0xC000_0142 => (
-            "files",
-            "Windows could not load a file the game needs, so it closed",
-            "Press Check this PC and fix what it finds.",
-        ),
-        _ => ("closed", "The game closed by itself", "Try again. If it happens again, press Check this PC, then look in Fixes."),
-    };
-    Failure { code: id, playing: !starting, message: format!("{what} {when}. {advice}") }
+fn closed(kind: &Kind, starting: bool) -> Failure {
+    Failure { code: kind.code(), playing: !starting, message: kind.stopped(starting) }
 }
 
 fn start_error(error: std::io::Error) -> Failure {
@@ -925,7 +945,7 @@ pub fn runs(pid: u32, exe: &Path) -> bool {
     engine_pids(exe).contains(&pid)
 }
 
-fn last_exit(exe: &Path) -> Option<i32> {
+pub(crate) fn last_exit(exe: &Path) -> Option<i32> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE};
     let mut last = None;
@@ -978,7 +998,12 @@ fn play(app: &AppHandle, shared: &Shared, cfg: &Config, specs: &system::Specs, g
     let mut cmd = command(cfg, specs, &exe);
     cmd.env("LEILA_DISCORD_APP_ID", DISCORD_APP);
     cmd.envs(unwritten.variables);
+    scripts(&mut cmd, std::env::var_os("LEILA_VISE"), std::env::var_os("LEILA_VISE_DIR"), crate::workshop::scripts(cfg));
+    if crate::workshop::all_off(cfg) {
+        cmd.env("LEILA_NO_MODS", "1");
+    }
     cmd.args(args(cfg, &game_dir.join(GAME_EXE))).args(unwritten.args).stdin(Stdio::null()).stdout(Stdio::from(log)).stderr(Stdio::from(err));
+    let around = last_run::Around { data: cfg.data_dir(), game: Some(game_dir.into()), mods: crate::workshop::mod_names(cfg) };
     let _hdr = cfg.options.hdr.then(|| hdr::turn_on(&Config::folder(), &exe));
     let mut slot = shared.child.lock().unwrap();
     shared.check_cancelled()?;
@@ -987,7 +1012,12 @@ fn play(app: &AppHandle, shared: &Shared, cfg: &Config, specs: &system::Specs, g
         start_error(e)
     })?;
     *slot = Some(child);
+    let pid = slot.as_ref().map_or(0, |c| c.id());
     drop(slot);
+    let began_at = last_run::now();
+    let _open = last_run::Open::new(pid, &exe, &game_log, &logs, &around);
+    let mut watch = last_run::Watch::new(&game_log);
+    let name = game_log.file_name().unwrap_or_default().to_string_lossy();
     *shared.engine.lock().unwrap() = Some(exe.clone());
     let _hidden = Hidden::new(app, shared);
     emit_status(app, "running", "Playing");
@@ -999,6 +1029,9 @@ fn play(app: &AppHandle, shared: &Shared, cfg: &Config, specs: &system::Specs, g
             marked = true;
             started(cfg);
         }
+        if let Some(line) = watch.look() {
+            journal::note(&logs, &(line + &format!(", {} s after the start, log {name}", began.elapsed().as_secs())));
+        }
         let mut slot = shared.child.lock().unwrap();
         match slot.as_mut().map(|c| c.try_wait()) {
             Some(Ok(Some(status))) => {
@@ -1007,28 +1040,34 @@ fn play(app: &AppHandle, shared: &Shared, cfg: &Config, specs: &system::Specs, g
             }
             Some(Err(e)) => {
                 *slot = None;
+                journal::note(&logs, &format!("lost contact with the game after {} s, log {name}: {e}", began.elapsed().as_secs()));
                 return Err(Failure::new("other", format!("Lost contact with the game. {e}")));
             }
             Some(Ok(None)) => continue,
             None => {
-                journal::note(&logs, &format!("game stopped by the player after {} s", began.elapsed().as_secs()));
+                journal::note(&logs, &format!("game stopped by the player after {} s, log {name}", began.elapsed().as_secs()));
                 return Ok(());
             }
         }
     };
+    let ended_at = last_run::now();
+    if !engine_pids(&exe).is_empty() {
+        journal::note(&logs, &format!("the first game program ended after {} s and another one goes on, log {name}", began.elapsed().as_secs()));
+    }
     let restarted = last_exit(&exe);
     let exit = if exit == Some(0) { restarted.or(exit) } else { exit };
     let ran = began.elapsed();
     let starting = ran < Duration::from_secs(90);
-    let name = game_log.file_name().unwrap_or_default().to_string_lossy();
     let code = exit.map_or("unknown".to_string(), |c| format!("0x{:08X}", c as u32));
-    journal::note(&logs, &format!("game ended, code {code}, after {} s, log {name}", ran.as_secs()));
+    let kind = if exit == Some(0) { Kind::Unknown } else { around.why(exit, pid, &game_log, began_at, ended_at) };
+    let words = if exit == Some(0) { String::new() } else { last_run::last_words(&game_log).0 + &last_run::because(&kind) };
+    journal::note(&logs, &format!("game ended, code {code}, after {} s{words}, log {name}", ran.as_secs()));
     if exit != Some(0) && starting {
         paths::forget_started(&cfg.install_dir, &engine::build());
     }
     match exit {
         Some(EXIT_UNSUPPORTED_GPU) => Err(unsupported_gpu(specs, &game_log)),
-        Some(code) if code != 0 => Err(closed(code, starting)),
+        Some(code) if code != 0 => Err(closed(&kind, starting)),
         _ => {
             *shared.ran.lock().unwrap() = worth_asking(exit, ran).then(|| presets::status(cfg, specs).best).flatten();
             Ok(())
@@ -1061,6 +1100,50 @@ pub fn run(app: AppHandle, shared: Arc<Shared>) {
         Ok(()) => emit_status(&app, "idle", "Ready"),
         Err(e) => emit_failure(&app, e),
     }
+}
+
+#[derive(Debug, PartialEq)]
+enum Hold {
+    Ask,
+    Tell(Failure),
+    Wait,
+}
+
+fn held_back(cfg: &Config, ready: bool, checks: impl FnOnce() -> Vec<prereqs::Check>) -> Option<Hold> {
+    if cfg.ask_wish || cfg.show_picker || cfg.offer_import || cfg.game_dir.is_none() {
+        return Some(Hold::Ask);
+    }
+    if let Some(bad) = checks().into_iter().find(|c| c.required && !c.ok) {
+        let code = if bad.id == "build" { "folder" } else { "other" };
+        return Some(Hold::Tell(Failure::new(code, if code == "folder" { bad.detail } else { format!("{}: {}", bad.name, bad.detail) })));
+    }
+    (!ready).then_some(Hold::Wait)
+}
+
+pub fn play_now(app: AppHandle, alone: bool) {
+    let shared = app.state::<Arc<Shared>>().inner().clone();
+    crate::finish_start();
+    let cfg = Config::load();
+    if *shared.busy.lock().unwrap() {
+        return front::show(&app);
+    }
+    let hold = held_back(&cfg, engine::ready(&cfg.install_dir), prereqs::checks);
+    match hold {
+        Some(Hold::Ask) => return front::show(&app),
+        Some(Hold::Tell(failure)) => {
+            emit_failure(&app, failure);
+            return front::show(&app);
+        }
+        Some(Hold::Wait) => front::show(&app),
+        None => {}
+    }
+    if shared.begin().is_err() {
+        return front::show(&app);
+    }
+    if alone {
+        shared.leaving.store(true, Ordering::SeqCst);
+    }
+    run(app, shared);
 }
 
 fn old_saves_missing(cfg: &Config, missed: &paths::Missed, shared: &Shared) -> Option<String> {
@@ -1151,8 +1234,10 @@ pub fn keep_picture() -> Config {
 fn steps(app: &AppHandle, shared: &Shared) -> Result<(), Failure> {
     let cfg = Config::load();
     let game_dir = cfg.game_dir.clone().ok_or_else(|| Failure::new("folder", "Add your game folder first."))?;
-    if !game_dir.join(GAME_EXE).is_file() {
-        return Err(Failure::new("folder", "The game is no longer in your game folder. Add the folder again."));
+    match crate::folders::game(&game_dir) {
+        crate::folders::Game::Good => {}
+        crate::folders::Game::Other => return Err(Failure::new("folder", "The game is no longer in your game folder. Add the folder again.")),
+        bad => return Err(Failure::new("folder", bad.text().unwrap_or_default())),
     }
     cfg.options.validate()?;
     if game_running() {
@@ -1171,6 +1256,11 @@ fn steps(app: &AppHandle, shared: &Shared) -> Result<(), Failure> {
         journal::note(&logs, &format!("old files could not be copied: {}", missed.reason));
         if let Some(message) = old_saves_missing(&cfg, &missed, shared) {
             return Err(Failure::new("other", message));
+        }
+    }
+    if let crate::share::Left::Held(old) = crate::share::left() {
+        if !shared.saves_held.swap(true, Ordering::SeqCst) {
+            return Err(Failure::new("other", format!("{} If it fails again, the game starts without them.", crate::share::left_text(&old))));
         }
     }
     let cfg = keep_picture();
@@ -1262,6 +1352,10 @@ fn steps(app: &AppHandle, shared: &Shared) -> Result<(), Failure> {
     }
 
     shared.check_cancelled()?;
+    match crate::workshop::before_start(&cfg) {
+        Ok(notes) => notes.iter().for_each(|n| journal::note(&logs, &format!("workshop: {n}"))),
+        Err(e) => journal::note(&logs, &format!("the Workshop's mods could not be checked: {e}")),
+    }
     emit_progress(app, "settings", "Applying your settings", String::new(), 0, 0);
     let cfg = keep_picture();
     if let Err(e) = game_settings::apply(&cfg.data_dir(), &cfg.options) {
@@ -1488,9 +1582,9 @@ mod tests {
 
     #[test]
     fn a_closed_game_is_explained_without_numbers() {
-        for (code, word) in [(0x887A_0005_u32, "graphics driver"), (0xC000_012D, "ran out of memory"), (0xC000_0135, "could not load a file"), (0xC000_0005, "closed by itself"), (1, "closed by itself")] {
+        for (kind, word) in [(Kind::Card, "graphics driver"), (Kind::Memory, "ran out of memory"), (Kind::Load, "could not load a file"), (Kind::Unknown, "Report a problem")] {
             for starting in [true, false] {
-                let Failure { message: text, playing, .. } = closed(code as i32, starting);
+                let Failure { message: text, playing, .. } = closed(&kind, starting);
                 assert_eq!(playing, !starting);
                 assert!(text.contains(word), "{text}");
                 assert!(!text.chars().any(|c| c.is_ascii_digit()), "{text}");
@@ -1505,8 +1599,8 @@ mod tests {
         assert_eq!((blocked(225), blocked(2), blocked(5)), ("blocked", "blocked", "other"));
         assert_eq!(Failure::from(engine::REMOVED.to_string()).code, "blocked");
         assert_eq!(Failure::from("disk full".to_string()).code, "other");
-        for (code, id) in [(0x887A_0005_u32, "driver"), (0xC000_012D, "memory"), (0xC000_0135, "files"), (0xC000_0005, "closed")] {
-            assert_eq!(closed(code as i32, true).code, id);
+        for (kind, id) in [(Kind::Card, "driver"), (Kind::Memory, "memory"), (Kind::Load, "files"), (Kind::Unknown, "closed")] {
+            assert_eq!(closed(&kind, true).code, id);
         }
         let mut pc = specs("NVIDIA GeForce GTX 1660");
         assert_eq!(unsupported_gpu(&pc, Path::new("missing.log")).code, "driver");
@@ -1514,6 +1608,25 @@ mod tests {
         pc.gpu.as_mut().unwrap().name = "AMD Radeon RX 5600 XT".into();
         pc.gpu.as_mut().unwrap().device_id = 0x731f;
         assert_eq!(unsupported_gpu(&pc, Path::new("missing.log")).code, "old-card");
+    }
+
+    #[test]
+    fn a_start_without_the_window_stops_for_every_question() {
+        let good = || Vec::new();
+        let bad = |id: &str| {
+            let id = id.to_string();
+            move || vec![prereqs::Check { id, name: "Name".into(), ok: false, required: true, detail: "Why.".into(), fix: None }]
+        };
+        let cfg = Config { game_dir: Some("game".into()), ..Default::default() };
+        assert_eq!(held_back(&cfg, true, good), None);
+        assert_eq!(held_back(&cfg, false, good), Some(Hold::Wait));
+        assert_eq!(held_back(&cfg, true, bad("build")), Some(Hold::Tell(Failure::new("folder", "Why."))));
+        assert_eq!(held_back(&cfg, false, bad("windows")), Some(Hold::Tell(Failure::new("other", "Name: Why."))));
+        for ask in [|c: &mut Config| c.ask_wish = true, |c: &mut Config| c.show_picker = true, |c: &mut Config| c.offer_import = true, |c: &mut Config| c.game_dir = None] {
+            let mut asking = cfg.clone();
+            ask(&mut asking);
+            assert_eq!(held_back(&asking, true, || panic!("no check is needed")), Some(Hold::Ask));
+        }
     }
 
     fn env(cfg: &Config, s: &system::Specs) -> HashMap<String, String> {
@@ -1524,6 +1637,54 @@ mod tests {
         let mut cfg = Config::default();
         cfg.install_dir = std::env::temp_dir().join(format!("leila-launch-{name}-{}", std::process::id()));
         cfg
+    }
+
+    #[test]
+
+    fn unused_video_memory_is_given_back_unless_turned_off() {
+        let mut cfg = Config::default();
+
+        for vendor in ["NVIDIA", "AMD", "Intel"] {
+            let mut card = specs("NVIDIA GeForce RTX 3070");
+
+            card.gpu.as_mut().unwrap().vendor = vendor.into();
+
+            let on = env(&cfg, &card);
+
+            assert!(switches::MEMORY_BACK.iter().all(|k| on.get(*k).map(String::as_str) == Some("1")), "{vendor}");
+        }
+
+        cfg.options.fixes.insert("LEILA_CARD_ROOM".into(), true);
+
+        let off = env(&cfg, &specs("NVIDIA GeForce RTX 3070"));
+
+        assert!(switches::MEMORY_BACK.iter().all(|k| off.get(*k).map(String::as_str) != Some("1")));
+    }
+
+    #[test]
+    fn the_graphics_heap_stays_with_the_one_engine_that_moves_it_unasked() {
+        assert_eq!(switches::heap_stays("leila-2.5.0-44a46abc"), Some(("LEILA_CARD_WINDOW_LEAVE", "0")));
+        for newer in ["leila-2.5.1-0123abcd", "leila-2.6.0-44a46abd", "none", ""] {
+            assert_eq!(switches::heap_stays(newer), None, "{newer}");
+        }
+        let sent = env(&Config::default(), &specs("NVIDIA GeForce RTX 2060 SUPER"));
+        let wanted = switches::heap_stays(&engine::build()).map(|(_, v)| v);
+        assert_eq!(sent.get("LEILA_CARD_WINDOW_LEAVE").map(String::as_str), wanted);
+    }
+
+    #[test]
+    fn script_mods_are_started_only_when_there_are_some_and_the_players_word_wins() {
+        let sent = |own: Option<&str>, own_dir: Option<&str>, ours: Option<&str>| {
+            let mut cmd = Command::new("x");
+            scripts(&mut cmd, own.map(Into::into), own_dir.map(Into::into), ours.map(PathBuf::from));
+            let mut all: Vec<_> = cmd.get_envs().map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.unwrap_or_default().to_string_lossy())).collect();
+            all.sort();
+            all
+        };
+        assert!(sent(None, None, None).is_empty() && sent(None, Some("D:/v"), None).is_empty());
+        assert_eq!(sent(None, None, Some("C:/w/vise")), ["LEILA_VISE=1", "LEILA_VISE_DIR=C:/w/vise"]);
+        assert_eq!(sent(Some("0"), None, Some("C:/w/vise")), ["LEILA_VISE=0"]);
+        assert_eq!(sent(Some("1"), Some("D:/v"), Some("C:/w/vise")), ["LEILA_VISE=1", "LEILA_VISE_DIR=D:/v"]);
     }
 
     #[test]
@@ -1558,6 +1719,21 @@ mod tests {
         let mut mixed = env(&cfg, &pc);
         assert_eq!(mixed.remove("LEILA_JOB_CORES").as_deref(), Some("ready"));
         assert_eq!(mixed, alike);
+    }
+
+    #[test]
+    fn the_thread_choice_reaches_the_engine() {
+        let mut cfg = nv_cfg("threads");
+        let mut pc = specs("NVIDIA GeForce RTX 2060 SUPER");
+        let sent = |cfg: &Config, pc: &system::Specs| env(cfg, pc).remove(switches::THREADS);
+        assert_eq!(sent(&cfg, &pc).as_deref(), Some("6"));
+        pc.threads = 24;
+        assert_eq!(sent(&cfg, &pc).as_deref(), Some("8"));
+        cfg.options.cpu_threads = 12;
+        cfg.options.validate().unwrap();
+        assert_eq!(sent(&cfg, &pc).as_deref(), Some("12"));
+        cfg.options.cpu_threads = 7;
+        assert!(cfg.options.validate().is_err());
     }
 
     #[test]

@@ -64,7 +64,7 @@ impl Look {
     }
 }
 
-struct Controller {
+pub(super) struct Controller {
     stick: Option<(Instant, [f32; 2])>,
     samples: Timeline<Pad>,
     run: u64,
@@ -74,7 +74,7 @@ struct Controller {
 }
 
 impl Controller {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             stick: None,
             samples: Timeline::new(),
@@ -85,7 +85,7 @@ impl Controller {
         }
     }
 
-    fn pad(&self, now: Instant) -> Pad {
+    pub(super) fn pad(&self, now: Instant) -> Pad {
         let axes = self
             .stick
             .filter(|(at, _)| now.saturating_duration_since(*at) < FRESH)
@@ -96,6 +96,10 @@ impl Controller {
         }
     }
 
+    pub(super) fn look_at(&self, cutoff: Instant) -> Option<Look> {
+        self.looks.at(cutoff).map(|(_, look)| look)
+    }
+
     fn pad_at(&self, at: Instant) -> Pad {
         self.samples
             .at(at)
@@ -103,7 +107,7 @@ impl Controller {
             .map_or(Pad::default(), |(_, pad)| pad)
     }
 
-    fn set_stick(&mut self, now: Instant, axes: Option<[f32; 2]>) {
+    pub(super) fn set_stick(&mut self, now: Instant, axes: Option<[f32; 2]>) {
         let axes = axes.unwrap_or_default().map(|v| {
             if v.abs() > DEADZONE && v.abs() <= 1.0 {
                 v
@@ -132,7 +136,7 @@ impl Controller {
         );
     }
 
-    fn record_look(&mut self, now: Instant, tick: u32, delta: [f32; 2]) {
+    pub(super) fn record_look(&mut self, now: Instant, tick: u32, delta: [f32; 2]) {
         let axes = self.pad(now).axes;
         if axes == [0.0; 2] || self.last_tick == Some(tick) {
             return;
@@ -175,7 +179,7 @@ pub(super) fn pad_and_look(now: Instant, cutoff: Instant, delayed_pad: bool) -> 
     } else {
         controller.pad(now)
     };
-    (pad, controller.looks.at(cutoff).map(|(_, look)| look))
+    (pad, controller.look_at(cutoff))
 }
 
 pub(super) fn remember_mouse(now: Instant, sample: Mouse) {

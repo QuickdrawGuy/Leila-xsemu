@@ -88,6 +88,9 @@ fn main() {
     code.push_str("];\n");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     std::fs::write(out.join("engine_files.rs"), code).unwrap();
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+    }
     xess(&manifest, &out, channel == "release" && files.iter().any(|(rel, _)| rel == "leila.exe"));
     tauri_build::build()
 }

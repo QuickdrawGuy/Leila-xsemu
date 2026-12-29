@@ -72,6 +72,20 @@ pub const LATE_UNMAP: u64 = 1 << 3;
 pub const CARD_UPLOADS: u64 = 1 << 4;
 pub const STORAGE_HELD: u64 = 1 << 5;
 pub const NATIVE_DRAWS: u64 = 1 << 6;
+pub const CARD_PACK: u64 = 1 << 8;
+pub const NATIVE_RECORD: u64 = 1 << 7;
+pub const CARD_RESERVE: u64 = 1 << 9;
+pub const SAVE_BESIDE: u64 = 1 << 16;
+pub const JOIN_STARTS: u64 = 1 << 20;
+pub const SPLIT_DRY: u64 = 1 << 21;
+pub const SMART_SPLIT: u64 = 1 << 22;
+pub const STREAM_RANK: u64 = 1 << 24;
+pub const STREAM_HELP: u64 = 1 << 25;
+pub const MESH_READS: u64 = 1 << 26;
+pub const MESH_COUNTS: u64 = 1 << 27;
+pub const WARP_SMOOTH: u64 = 1 << 40;
+pub const FG_WAKE: u64 = 1 << 41;
+pub const LIGHT_WAITS: u64 = 1 << 42;
 pub const CORES: u64 = JOB_SPILL | CLEAR_LOW | CLEAR_LISTS_MOST | LISTS_OVER | LISTS_READY;
 
 static STATE: Alone = Alone(AtomicU64::new(0));
@@ -151,7 +165,16 @@ fn idle_more(more: u64) -> Option<&'static str> {
         .or_else(|| crate::carduploads::flip_idle(more))
         .or_else(|| crate::storagelean::held::flip_idle(more))
         .or_else(|| crate::nativedraws::flip_idle(more))
+        .or_else(|| crate::cardpack::flip_idle(more))
+        .or_else(|| crate::nativerecord::flip_idle(more))
+        .or_else(|| crate::host::joined::flip_idle(more))
+        .or_else(|| crate::host::sendprep::flip_idle(more))
+        .or_else(|| crate::indirect::flip_idle(more))
+        .or_else(|| crate::lightwaits::flip_idle(more))
+        .or_else(|| (more & SAVE_BESIDE != 0 && !SAVED_BESIDE.load(Relaxed)).then_some("the title saved nothing beside itself"))
 }
+
+pub static SAVED_BESIDE: AtomicBool = AtomicBool::new(false);
 
 fn unmap_idle(more: u64) -> Option<&'static str> {
     (more & LATE_UNMAP != 0 && !LATE_UNMAPPED.load(Relaxed)).then_some("the title cleared no pages with a call of its own")
@@ -366,6 +389,14 @@ fn arm(text: &str) -> Option<Arm> {
                 more |= MESH_PACK;
                 0
             }
+            "mesh_reads" => {
+                more |= MESH_READS;
+                0
+            }
+            "mesh_counts" => {
+                more |= MESH_COUNTS;
+                0
+            }
             "lists_ahead" => {
                 more |= LISTS_AHEAD;
                 0
@@ -384,6 +415,54 @@ fn arm(text: &str) -> Option<Arm> {
             }
             "native_draws" => {
                 more |= NATIVE_DRAWS;
+                0
+            }
+            "card_pack" => {
+                more |= CARD_PACK;
+                0
+            }
+            "card_reserve" => {
+                more |= CARD_RESERVE;
+                0
+            }
+            "native_record" => {
+                more |= NATIVE_RECORD;
+                0
+            }
+            "join_starts" => {
+                more |= JOIN_STARTS;
+                0
+            }
+            "split_dry" => {
+                more |= SPLIT_DRY;
+                0
+            }
+            "smart_split" => {
+                more |= SMART_SPLIT;
+                0
+            }
+            "save_beside" => {
+                more |= SAVE_BESIDE;
+                0
+            }
+            "stream_rank" => {
+                more |= STREAM_RANK;
+                0
+            }
+            "stream_help" => {
+                more |= STREAM_HELP;
+                0
+            }
+            "warp_smooth" => {
+                more |= WARP_SMOOTH;
+                0
+            }
+            "light_waits" => {
+                more |= LIGHT_WAITS;
+                0
+            }
+            "fg_wake" => {
+                more |= FG_WAKE;
                 0
             }
             _ => return None,
@@ -848,6 +927,7 @@ mod tests {
         let states: Vec<_> = plan.iter().map(|a| (a.state, a.more)).collect();
         assert_eq!(states, [(0, MESH_LEAN), (HEAP_FROZEN, MESH_LEAN), (HEAP_FROZEN, 0)]);
         assert_eq!(arms("mesh_pack").unwrap()[0].more, MESH_PACK);
+        assert_eq!(arms("mesh_reads+mesh_counts").unwrap()[0].more, MESH_READS | MESH_COUNTS);
         assert!(!switches_more(!0) && !on_more(!0));
         let plan = arms("lists_ahead,lists_ahead+mesh_lean").unwrap();
         let states: Vec<_> = plan.iter().map(|a| (a.state, a.more)).collect();
@@ -870,6 +950,40 @@ mod tests {
         assert_eq!(states, [(0, NATIVE_DRAWS), (0, NATIVE_DRAWS | LISTS_AHEAD)]);
         let others = MESH_LEAN | MESH_PACK | LISTS_AHEAD | LATE_UNMAP | CARD_UPLOADS | STORAGE_HELD;
         assert_eq!(others & NATIVE_DRAWS, 0);
+        let plan = arms("native_record,native_record+native_draws").unwrap();
+        let states: Vec<_> = plan.iter().map(|a| (a.state, a.more)).collect();
+        assert_eq!(states, [(0, NATIVE_RECORD), (0, NATIVE_RECORD | NATIVE_DRAWS)]);
+        assert_eq!((others | NATIVE_DRAWS) & NATIVE_RECORD, 0);
+    }
+
+    #[test]
+    fn the_card_pack_arm_is_read_and_has_a_bit_of_its_own() {
+        let plan = arms("card_pack,card_pack+native_draws").unwrap();
+        let states: Vec<_> = plan.iter().map(|a| (a.state, a.more)).collect();
+        assert_eq!(states, [(0, CARD_PACK), (0, CARD_PACK | NATIVE_DRAWS)]);
+        let states: Vec<_> = arms("card_reserve,card_reserve+card_pack").unwrap().iter().map(|a| (a.state, a.more)).collect();
+        assert_eq!(states, [(0, CARD_RESERVE), (0, CARD_RESERVE | CARD_PACK)]);
+        let states: Vec<_> = arms("save_beside").unwrap().iter().map(|a| (a.state, a.more)).collect();
+        assert_eq!(states, [(0, SAVE_BESIDE)]);
+        let states: Vec<_> = arms("stream_rank,stream_rank+stream_help").unwrap().iter().map(|a| (a.state, a.more)).collect();
+        assert_eq!(states, [(0, STREAM_RANK), (0, STREAM_RANK | STREAM_HELP)]);
+    }
+
+    #[test]
+    fn the_pictures_arms_are_read_and_have_bits_of_their_own() {
+        let plan = arms("warp_smooth,fg_wake,warp_smooth+fg_wake").unwrap();
+        let states: Vec<_> = plan.iter().map(|a| (a.state, a.more)).collect();
+        assert_eq!(states, [(0, WARP_SMOOTH), (0, FG_WAKE), (0, WARP_SMOOTH | FG_WAKE)]);
+        let others = MESH_LEAN | MESH_PACK | LISTS_AHEAD | LATE_UNMAP | CARD_UPLOADS | STORAGE_HELD | NATIVE_DRAWS;
+        assert_eq!(others & (WARP_SMOOTH | FG_WAKE), 0);
+    }
+
+    #[test]
+    fn the_light_arm_is_read_and_has_a_bit_of_its_own() {
+        let plan = arms("light_waits,light_waits+fg_wake").unwrap();
+        let states: Vec<_> = plan.iter().map(|a| (a.state, a.more)).collect();
+        assert_eq!(states, [(0, LIGHT_WAITS), (0, LIGHT_WAITS | FG_WAKE)]);
+        assert_eq!(LIGHT_WAITS & (WARP_SMOOTH | FG_WAKE), 0);
     }
 
     #[test]

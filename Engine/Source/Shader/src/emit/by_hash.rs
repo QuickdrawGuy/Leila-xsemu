@@ -92,6 +92,29 @@ fn alpha_resolve_soft() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| alpha_resolve_grid_asked(std::env::var("LEILA_ALPHA_RESOLVE_SOFT").ok().as_deref()))
 }
+const SUN_TILE_SECOND: &[Code] = include!("by_hash/sun_tile_second.rs");
+fn sun_tile_second() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_zero(std::env::var("LEILA_SUN_TILE_SECOND").ok().as_deref()))
+}
+fn on_unless_zero(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+const REFLECTION_NOISE: &[Code] = include!("by_hash/reflection_noise.rs");
+const DEPTH_STEPS: &[Code] = include!("by_hash/depth_steps.rs");
+fn depth_steps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| alpha_resolve_grid_asked(std::env::var("LEILA_DEPTH_STEPS").ok().as_deref()))
+}
+fn reflection_noise() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| alpha_resolve_grid_asked(std::env::var("LEILA_REFLECTION_NOISE").ok().as_deref()))
+}
+const TILE_KEYS: &[Code] = include!("by_hash/tile_keys.rs");
+fn tile_keys_joined() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_zero(std::env::var("LEILA_TILE_KEYS_JOINED").ok().as_deref()))
+}
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
     let extra: &'static [Code] = if alpha_resolve_grid() { ALPHA_RESOLVE_GRID } else { &[] };
@@ -100,6 +123,10 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
         .chain(FULLRES_REFLECTIONS.iter().filter(|_| rt_fullres_reflections()))
         .chain(extra.iter())
         .chain(ALPHA_RESOLVE_SOFT.iter().filter(|_| alpha_resolve_soft()))
+        .chain(SUN_TILE_SECOND.iter().filter(|_| sun_tile_second()))
+        .chain(TILE_KEYS.iter().filter(|_| tile_keys_joined()))
+        .chain(DEPTH_STEPS.iter().filter(|_| depth_steps()))
+        .chain(REFLECTION_NOISE.iter().filter(|_| reflection_noise()))
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
         .filter(move |r| water || !water_rule(r))
@@ -235,6 +262,7 @@ pub(super) fn idle_lds_reads(c: &Container) -> bool {
 
 fn idle_lds_reads_of(h: u64) -> bool {
     IDLE_LDS_READS.contains(&h) || (rt_fullres_reflections() && h == ALPHA_TEMPORAL_RESOLVE)
+        || (ssr_wavewide() & SSR_REST_BIT != 0 && SSR_REST.contains(&h))
 }
 
 const ALIKE: &[u64] = include!("by_hash/alike.rs");
@@ -477,6 +505,13 @@ fn tiled_shadow_pairs() -> bool {
 const SSR_WAVEWIDE: &[u64] = include!("by_hash/ssr_wavewide.rs");
 const SSR_OPAQUE: u64 = 0x7168_dd78_1ca7_efb9;
 const SSR_ALPHA: u64 = 0xd2b1_69b8_2f67_ec5b;
+const SSR_REST: [u64; 4] = [
+    0xfd83_93c7_f4e0_e3da,
+    0xedb8_e662_37fc_38e6,
+    0x0494_59e0_c78e_0d50,
+    0x1127_6d0c_8bbe_180a,
+];
+const SSR_REST_BIT: u8 = 4;
 
 fn ssr_wavewide() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
@@ -485,7 +520,7 @@ fn ssr_wavewide() -> u8 {
 
 fn ssr_wavewide_of(value: Option<&str>) -> u8 {
     match value.map(str::trim) {
-        Some("1") => 3,
+        Some("1") => 7,
         Some("alpha") => 2,
         _ => 0,
     }
@@ -556,6 +591,8 @@ fn rule_for_host_with(
         1
     } else if h == SSR_ALPHA {
         2
+    } else if SSR_REST.contains(&h) {
+        SSR_REST_BIT
     } else {
         0
     };
@@ -1646,6 +1683,14 @@ mod ssr_wavewide_tests {
     use super::{Rule, SSR_WAVEWIDE, WHOLE, rule_for_host};
 
     #[test]
+    fn repairs_are_on_unless_zero() {
+        for on in [None, Some(""), Some("1")] {
+            assert!(super::on_unless_zero(on), "{on:?}");
+        }
+        assert!(!super::on_unless_zero(Some(" 0 ")));
+    }
+
+    #[test]
     fn local_shadow_screen_space_passes_pair_lanes_with_lds() {
         for h in [0x888a_f37a_584a_cf98u64, 0xeb9a_057a_81d1_8c42] {
             assert_eq!(rule_for_host(h, true, true, 0, false), Some(Rule::LanePairs));
@@ -1667,20 +1712,24 @@ mod ssr_wavewide_tests {
 
     #[test]
     fn ssr_pre_passes_are_wave_wide_only_when_asked() {
-        assert_eq!(SSR_WAVEWIDE, [0x7168_dd78_1ca7_efb9, 0xd2b1_69b8_2f67_ec5b]);
+        assert_eq!(SSR_WAVEWIDE[..2], [super::SSR_OPAQUE, super::SSR_ALPHA]);
+        assert_eq!(SSR_WAVEWIDE[2..], super::SSR_REST);
         assert_eq!(super::ssr_wavewide_of(None), 0);
         assert_eq!(super::ssr_wavewide_of(Some("0")), 0);
         assert_eq!(super::ssr_wavewide_of(Some("true")), 0);
-        assert_eq!(super::ssr_wavewide_of(Some("1")), 3);
+        assert_eq!(super::ssr_wavewide_of(Some("1")), 7);
         assert_eq!(super::ssr_wavewide_of(Some(" alpha ")), 2);
         for &h in SSR_WAVEWIDE {
             assert!(WHOLE.iter().all(|e| e.0 != h), "{h:#018x} in WHOLE");
             for nvidia in [false, true] {
-                assert_eq!(rule_for_host(h, nvidia, true, 3, false), Some(Rule::WaveWide));
+                assert_eq!(rule_for_host(h, nvidia, true, 7, false), Some(Rule::WaveWide));
                 assert_eq!(rule_for_host(h, nvidia, true, 0, false), None);
             }
         }
         for nvidia in [false, true] {
+            for h in super::SSR_REST {
+                assert_eq!(rule_for_host(h, nvidia, true, 2, false), None);
+            }
             assert_eq!(rule_for_host(super::SSR_ALPHA, nvidia, true, 2, false), Some(Rule::WaveWide));
             assert_eq!(rule_for_host(super::SSR_OPAQUE, nvidia, true, 2, false), None);
         }
@@ -1688,7 +1737,7 @@ mod ssr_wavewide_tests {
             if h == super::WATER_GENERATOR {
                 continue;
             }
-            assert_eq!(rule_for_host(h, false, true, 3, false), Some(rule));
+            assert_eq!(rule_for_host(h, false, true, 7, false), Some(rule));
             assert_eq!(rule_for_host(h, false, true, 2, false), Some(rule));
             assert_eq!(rule_for_host(h, false, true, 0, false), Some(rule));
         }

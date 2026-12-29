@@ -80,7 +80,7 @@ fn private_features() -> bool {
         crate::rr::ready(),
         crate::dlssfg::running().is_some(),
         crate::frame_warp::enabled(),
-        crate::ray_regen::active(),
+        crate::ray_regen::active() || crate::smooth_reflections::active(),
         streamline_fg,
     )
 }

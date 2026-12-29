@@ -10,17 +10,45 @@ const UNIT: u64 = 4 << 10;
 const LEAST: u64 = 16 << 10;
 const MOST: u64 = 4 << 20;
 
-fn configured() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = leila_core::switch::on("LEILA_CARD_UPLOADS");
-        tracing::info!(on, "textures' and taken buffers' bytes are written into card memory (LEILA_CARD_UPLOADS)");
-        on
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asked {
+    Off,
+    Bar,
+    Window,
+}
+
+fn asked_of(value: Option<&str>, on: impl FnOnce() -> bool) -> Asked {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("window") => Asked::Window,
+        Some("bar") => Asked::Bar,
+        _ if on() => Asked::Bar,
+        _ => Asked::Off,
+    }
+}
+
+fn asked() -> Asked {
+    static ASKED: OnceLock<Asked> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let asked = asked_of(std::env::var("LEILA_CARD_UPLOADS").ok().as_deref(), || leila_core::switch::on("LEILA_CARD_UPLOADS"));
+        tracing::info!(?asked, "textures' and taken buffers' bytes are written into card memory (LEILA_CARD_UPLOADS)");
+        asked
     })
 }
 
+fn room() -> bool {
+    asked() == Asked::Window || crate::host::whole_card_written()
+}
+
+pub(crate) fn configured() -> bool {
+    asked() != Asked::Off && room()
+}
+
 pub(crate) fn wanted() -> bool {
-    configured() || crate::flip::switches_more(crate::flip::CARD_UPLOADS)
+    (asked() != Asked::Off || crate::flip::switches_more(crate::flip::CARD_UPLOADS)) && room()
+}
+
+pub(crate) fn in_window() -> bool {
+    wanted() && !crate::host::host_if_initialized().is_some_and(|h| h.upload_heaps_supported())
 }
 
 fn on() -> bool {
@@ -80,7 +108,7 @@ fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut units: u32) {
     free.insert(first, units);
 }
 
-fn first_that_fits<T>(sizes: &[u64], mut ask: impl FnMut(u64) -> Result<T, Refused>) -> Option<(u64, T)> {
+pub(crate) fn first_that_fits<T>(sizes: &[u64], mut ask: impl FnMut(u64) -> Result<T, Refused>) -> Option<(u64, T)> {
     for &bytes in sizes {
         match ask(bytes) {
             Ok(had) => return Some((bytes, had)),
@@ -97,12 +125,26 @@ pub(crate) enum Refused {
     Never,
 }
 
+pub(crate) fn behind(buffer: ID3D12Resource, heap: ID3D12Heap, data: *mut u8, from: u64, to: u64) {
+    if from < to {
+        FREE.lock().unwrap_or_else(|e| e.into_inner()).insert((from / UNIT) as u32, ((to - from) / UNIT) as u32);
+    }
+    let _ = POOL.set(Some(Pool { buffer, _heap: heap, data: data as usize }));
+}
+
+pub(crate) fn none_left() {
+    let _ = POOL.set(None);
+}
+
 pub(crate) fn open(host: &crate::host::Host) {
     if !wanted() {
         return;
     }
     POOL.get_or_init(|| {
-        let sizes: &[u64] = if host.upload_heaps_supported() { &IN_HEAPS } else { &IN_WINDOW };
+        let sizes: &[u64] = match host.upload_heaps_supported() {
+            true => &IN_HEAPS,
+            false => &IN_WINDOW,
+        };
         let (bytes, (buffer, heap, data)) = first_that_fits(sizes, |bytes| host.uploads_on_card(bytes))?;
         FREE.lock().unwrap_or_else(|e| e.into_inner()).insert(0, (bytes / UNIT) as u32);
         tracing::info!("card uploads (LEILA_CARD_UPLOADS): {} MiB of card memory the processor writes", bytes >> 20);
@@ -111,7 +153,7 @@ pub(crate) fn open(host: &crate::host::Host) {
 }
 
 pub(crate) fn cut(len: u64) -> Option<Place> {
-    if !(LEAST..=MOST).contains(&len) || !on() || crate::cardwindow::state().1 {
+    if !(LEAST..=MOST).contains(&len) || !on() || crate::cardwindow::crowded() {
         return None;
     }
     let pool = POOL.get()?.as_ref()?;
@@ -165,6 +207,19 @@ mod tests {
     }
 
     #[test]
+    fn only_a_word_of_its_own_forces_a_small_window() {
+        let words = [None, Some("0"), Some("1"), Some(" BAR "), Some("Window")];
+        assert_eq!(words.map(|v| asked_of(v, || v == Some("1"))), [Asked::Off, Asked::Off, Asked::Bar, Asked::Bar, Asked::Window]);
+    }
+
+    #[test]
+    fn a_small_window_is_left_alone() {
+        crate::host::alone_in_process::alone(module_path!(), "a_small_window_is_left_alone", &[("LEILA_CARD_UPLOADS", "1")], || {
+            assert!(!configured() && !wanted() && !in_window());
+        });
+    }
+
+    #[test]
     fn a_smaller_pool_is_tried_where_a_larger_does_not_fit() {
         let mut asked = Vec::new();
         let mut ask = |most: u64, why| {
@@ -184,7 +239,7 @@ mod tests {
     #[test]
     #[ignore = "needs an NVIDIA card without a large BAR"]
     fn the_pool_fits_beside_the_titles_heaps() {
-        let on = [("LEILA_CARD_UPLOADS", "1"), ("LEILA_HEAP_COALESCE", "1")];
+        let on = [("LEILA_CARD_UPLOADS", "window"), ("LEILA_HEAP_COALESCE", "1")];
         crate::host::alone_in_process::alone(module_path!(), "the_pool_fits_beside_the_titles_heaps", &on, on_the_card);
     }
 
@@ -193,13 +248,16 @@ mod tests {
         use windows::core::Interface;
         const GRAPHICS_HEAP: u64 = 0xae0_0000;
         let host = crate::host::host().expect("a D3D12 device");
-        let _views = crate::descriptor::host::HostHeap::new(false, 1_245_184).expect("the view heap");
+        let views = crate::descriptor::host::HostHeap::new(false, 1_245_184).expect("the view heap");
         let fed = crate::shadow::Shadow::test_fed(1 << 40, GRAPHICS_HEAP).expect("the graphics heap");
         assert!(fed.fed_in_window(), "the graphics heap is not in the window");
-        assert!(matches!(POOL.get(), Some(Some(_))), "no pool");
-        let bytes = u64::from(FREE.lock().unwrap()[&0]) * UNIT;
-        println!("a pool of {} MiB", bytes >> 20);
-        let back = host.read_back_buffer(crate::hostmem::Pool::Upload, bytes).expect("a buffer to read");
+        let whole = FREE.lock().unwrap().clone();
+        let bytes = whole.values().map(|&n| u64::from(n) * UNIT).sum::<u64>();
+        println!("a pool of {} MiB beside the tables", bytes >> 20);
+        assert!(bytes > 0, "no pool");
+        assert_eq!(whole.keys().next(), Some(&((8 << 20) / UNIT as u32)), "the tables are not below the pool");
+        const TABLE: u64 = leila_shader::emit::SLOT_STRIDES_COUNT as u64 * 4;
+        let back = host.read_back_buffer(crate::hostmem::Pool::Upload, bytes.max(TABLE)).expect("a buffer to read");
         unsafe {
             let kind = D3D12_COMMAND_LIST_TYPE_COPY;
             let queue: ID3D12CommandQueue =
@@ -208,7 +266,35 @@ mod tests {
             let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, kind, &alloc, None).unwrap();
             list.Close().unwrap();
             let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-            for turn in 1..=40u64 {
+            for (turn, value) in [(41u64, 0x1234u32), (42, 0x77)] {
+                for (which, table) in [views.strides_buffer(), views.shifts_buffer()].into_iter().enumerate() {
+                    let last = views.test_store(which, value);
+                    alloc.Reset().unwrap();
+                    list.Reset(&alloc, None).unwrap();
+                    list.CopyBufferRegion(&back, 0, table.expect("a table"), 0, TABLE);
+                    list.Close().unwrap();
+                    queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                    let at = turn * 2 + which as u64 - 81;
+                    queue.Signal(&fence, at).unwrap();
+                    while fence.GetCompletedValue() < at {
+                        std::thread::yield_now();
+                    }
+                    let mut data = std::ptr::null_mut();
+                    back.Map(0, None, Some(&mut data)).unwrap();
+                    let read = std::slice::from_raw_parts(data as *const u32, (TABLE / 4) as usize);
+                    for (slot, &had) in read.iter().enumerate() {
+                        let want = if [0, 777, last as usize].contains(&slot) { value + which as u32 } else { 0 };
+                        assert_eq!(had, want, "table {which}, slot {slot}");
+                    }
+                    back.Unmap(0, None);
+                }
+                while let Some(place) = cut(LEAST) {
+                    std::ptr::write_bytes(place.data, 0xff, LEAST as usize);
+                    std::mem::forget(place.lease);
+                }
+                *FREE.lock().unwrap() = whole.clone();
+            }
+            for turn in 5..=44u64 {
                 alloc.Reset().unwrap();
                 list.Reset(&alloc, None).unwrap();
                 let (mut at, mut held) = (0, Vec::new());
@@ -236,7 +322,7 @@ mod tests {
                 back.Unmap(0, None);
             }
         }
-        assert_eq!(*FREE.lock().unwrap(), BTreeMap::from([(0, (bytes / UNIT) as u32)]));
+        assert_eq!(*FREE.lock().unwrap(), whole);
     }
 
     #[test]

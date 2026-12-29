@@ -158,7 +158,7 @@ mod tests {
             file: file::File::parse("[untested]\nwater_quality = high\n"),
             opts: SETTINGS
                 .iter()
-                .map(|def| Opt { def, wanted: None, running: None, queued: None, title: None, env: None, host: None })
+                .map(|def| Opt { def, wanted: None, running: None, queued: None, kept: false, title: None, env: None, host: None })
                 .collect(),
             menu: Default::default(),
             manager: None,

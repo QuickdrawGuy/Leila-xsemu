@@ -1,4 +1,4 @@
-use crate::config::{Config, GAME_EXE};
+use crate::config::Config;
 use crate::launch::{emit_progress, streamline_dir, wants_xess_frames};
 use crate::{download, engine, shell, system};
 use serde::Serialize;
@@ -136,6 +136,108 @@ fn memory(ram_mb: u64) -> Check {
     check("ram", "16 GB of memory", ok, false, detail, None)
 }
 
+const PAD_PROGRAMS: [(&str, &str); 6] = [
+    ("ds4windows.exe", "DS4Windows"),
+    ("dsx.exe", "DSX"),
+    ("rewasd.exe", "reWASD"),
+    ("x360ce.exe", "x360ce"),
+    ("joytokey.exe", "JoyToKey"),
+    ("antimicrox.exe", "AntiMicroX"),
+];
+const OVERLAYS: [(&str, &str); 2] = [("rtss.exe", "RivaTuner Statistics Server"), ("msiafterburner.exe", "MSI Afterburner")];
+
+fn running(list: &[(&str, &'static str)], programs: &[String]) -> Vec<&'static str> {
+    list.iter().filter(|(file, _)| programs.iter().any(|p| p.eq_ignore_ascii_case(file))).map(|(_, name)| *name).collect()
+}
+
+fn pad_programs(programs: &[String], connected: impl FnOnce() -> bool) -> Option<Check> {
+    let found = running(&PAD_PROGRAMS, programs);
+    let first = *found.first()?;
+    connected().then(|| {
+        check("pad-programs", "Controller program", false, false, format!("{first} is running. If buttons act twice, close it. Leila supports your controller by itself."), None)
+    })
+}
+
+fn overlay(programs: &[String], frame_gen: bool, crashed: impl FnOnce() -> bool) -> Option<Check> {
+    if !frame_gen {
+        return None;
+    }
+    let first = *running(&OVERLAYS, programs).first()?;
+    crashed().then(|| {
+        check("overlay", "Overlay program", false, false, format!("{first} is running, and the game stopped last time while frame generation was on. Close it and try again."), None)
+    })
+}
+
+fn programs() -> Vec<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
+        let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snap, &mut entry).is_ok();
+        while more {
+            let len = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
+            out.push(String::from_utf16_lossy(&entry.szExeFile[..len]));
+            more = Process32NextW(snap, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    out
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Device {
+    handle: *mut std::ffi::c_void,
+    kind: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DeviceInfo {
+    size: u32,
+    kind: u32,
+    vendor: u32,
+    product: u32,
+    version: u32,
+    page: u16,
+    usage: u16,
+    rest: [u32; 2],
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetRawInputDeviceList(list: *mut Device, count: *mut u32, size: u32) -> u32;
+    fn GetRawInputDeviceInfoW(device: *mut std::ffi::c_void, what: u32, data: *mut std::ffi::c_void, size: *mut u32) -> u32;
+}
+
+fn is_controller(kind: u32, page: u16, usage: u16) -> bool {
+    const HID: u32 = 2;
+    kind == HID && page == 1 && [4, 5].contains(&usage)
+}
+
+fn controller_connected() -> bool {
+    const INFO: u32 = 0x2000_000B;
+    let each = std::mem::size_of::<Device>() as u32;
+    let mut count = 0;
+    let mut list = vec![Device { handle: std::ptr::null_mut(), kind: 0 }; 256];
+    if unsafe { GetRawInputDeviceList(std::ptr::null_mut(), &mut count, each) } != 0 || count == 0 {
+        return false;
+    }
+    count = count.min(list.len() as u32);
+    let got = unsafe { GetRawInputDeviceList(list.as_mut_ptr(), &mut count, each) };
+    if got == u32::MAX {
+        return false;
+    }
+    list[..got as usize].iter().any(|device| {
+        let mut size = std::mem::size_of::<DeviceInfo>() as u32;
+        let mut info = DeviceInfo { size, kind: 0, vendor: 0, product: 0, version: 0, page: 0, usage: 0, rest: [0; 2] };
+        let read = unsafe { GetRawInputDeviceInfoW(device.handle, INFO, (&raw mut info).cast(), &mut size) };
+        read != u32::MAX && read > 0 && is_controller(info.kind, info.page, info.usage)
+    })
+}
+
 fn has_room(o: &crate::config::Options, mb: u64, shared: bool) -> bool {
     let need = crate::presets::needed_gb(o);
     if need == 0 { mb >= 3500 } else { !shared && (mb + 512) / 1024 >= u64::from(need) }
@@ -155,15 +257,12 @@ pub fn checks() -> Vec<Check> {
     let specs = system::specs();
     let mut out = Vec::new();
 
-    let game = cfg.game_dir.as_ref().is_some_and(|d| d.join(GAME_EXE).is_file());
-    out.push(check(
-        "build",
-        "Game folder",
-        game,
-        true,
-        if game { cfg.game_dir.as_ref().unwrap().display().to_string() } else { "Add the folder that holds the game's files".into() },
-        None,
-    ));
+    let (game, detail) = match cfg.game_dir.as_ref().map(|d| (d, crate::folders::game(d))) {
+        Some((dir, crate::folders::Game::Good)) => (true, dir.display().to_string()),
+        None | Some((_, crate::folders::Game::Other)) => (false, "Add the folder that holds the game's files".into()),
+        Some((_, bad)) => (false, bad.text().unwrap_or_default()),
+    };
+    out.push(check("build", "Game folder", game, true, detail, None));
 
     let handheld = crate::hardware::handheld(&specs);
     let windows_ok = specs.os_build >= 19041;
@@ -182,6 +281,9 @@ pub fn checks() -> Vec<Check> {
         Some("driver"),
     ));
 
+    if let Some(driver) = specs.gpu.as_ref().and_then(system::driver) {
+        out.push(check("driver-number", "Graphics driver", true, false, driver.text(), None));
+    }
     out.push(check("avx2", "Processor", specs.avx2, true,
         if specs.avx2 { "Supported" } else { "This processor is too old to start the game." }, None));
     if let Some(gpu) = &specs.gpu {
@@ -234,6 +336,9 @@ pub fn checks() -> Vec<Check> {
         out.push(free_memory(system::page_file().is_some_and(|f| f.managed), mb));
     }
     out.push(pagefile());
+    let programs = programs();
+    out.extend(pad_programs(&programs, controller_connected));
+    out.extend(overlay(&programs, cfg.options.frame_gen != "off", || crate::last_run::stopped_last_time(&cfg.logs_dir())));
 
     let free = free_space_gb(&cfg.install_dir);
     out.push(check(
@@ -325,6 +430,24 @@ pub fn fix(app: &AppHandle, id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hints_come_only_when_they_fit() {
+        let open = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let pads = open(&["explorer.exe", "DS4Windows.exe"]);
+        assert!(pad_programs(&pads, || false).is_none(), "no controller, no hint");
+        let hint = pad_programs(&pads, || true).unwrap();
+        assert!(!hint.required && hint.detail.starts_with("DS4Windows is running."));
+        assert!(pad_programs(&open(&["explorer.exe", "ds4windows"]), || panic!("not asked")).is_none());
+        let shown = open(&["RTSS.exe"]);
+        assert!(overlay(&shown, false, || true).is_none() && overlay(&shown, true, || false).is_none());
+        assert!(overlay(&shown, true, || true).unwrap().detail.starts_with("RivaTuner Statistics Server is running,"));
+        assert!(overlay(&pads, true, || true).is_none());
+        assert!(is_controller(2, 1, 5) && is_controller(2, 1, 4) && !is_controller(2, 1, 6) && !is_controller(1, 1, 5) && !is_controller(2, 12, 5));
+        assert_eq!(std::mem::size_of::<DeviceInfo>(), 32);
+        assert!(!programs().is_empty());
+        controller_connected();
+    }
 
     #[test]
     fn the_video_memory_check_agrees_with_the_preset_warnings() {

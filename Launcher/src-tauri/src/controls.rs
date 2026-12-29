@@ -152,6 +152,15 @@ pub fn set_value(cfg: &Config, key: &str, value: Option<&str>) -> Result<(), Str
     ini::set_value(&launch::controls_ini(cfg), key, value)
 }
 
+pub(crate) fn shared_ok(cfg: &Config, keys: Option<&str>, pads: Option<&str>) -> bool {
+    ini::shared_ok(&fallback(cfg), keys, pads)
+}
+
+pub(crate) fn key_named(text: &str) -> String {
+    let plain: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    ini::key_name(&plain).unwrap_or_else(|| plain.to_ascii_uppercase())
+}
+
 fn fallback(cfg: &Config) -> Catalog {
     let controls_file = launch::controls_ini(cfg);
     Catalog {

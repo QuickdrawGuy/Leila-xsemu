@@ -294,6 +294,31 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
+pub(crate) fn let_go_ended(ended: &dyn Fn(&windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool) -> usize {
+    const BUFFER: u32 = 1;
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut went = 0;
+    for &(_, _, at) in heaps.iter() {
+        let heap = unsafe { &*(at as *const Heap) };
+        if heap.samplers() {
+            continue;
+        }
+        let Some(Some(host)) = heap.host.get() else { continue };
+        let gone = host.let_go_ended(ended);
+        went += gone.len();
+        for slot in gone {
+            if let Some(handle) = heap.handle(slot)
+                && let Some(View::Placed(_, resource, desc)) = view(handle)
+                && resource[0] != BUFFER
+                && crate::regions::pool_range_of(desc[10] as usize | (desc[11] as usize) << 32).is_some()
+            {
+                host.remake(slot, handle, host::By::Write);
+            }
+        }
+    }
+    went
+}
+
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)

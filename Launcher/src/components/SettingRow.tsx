@@ -1,5 +1,6 @@
 import { createContext, useContext } from "react";
 import { onOff } from "../lib/options";
+import { HeavyNote } from "./CardFit";
 
 const SettingName = createContext("");
 
@@ -26,6 +27,7 @@ export function Row({ title, hint, rec, tag, blocked, note, children }: { title:
         </strong>
         {hint && <p>{hint}</p>}
         {blocked && <p className="row-reason">{blocked}</p>}
+        <HeavyNote title={title} />
         {note && <p className="row-reason" role="status">{note.text}{note.act && <button type="button" className="text-button" onClick={note.act}>{note.label}</button>}</p>}
       </div>
       <SettingName.Provider value={title}><span className="row-control" inert={Boolean(blocked)}>{children}</span></SettingName.Provider>

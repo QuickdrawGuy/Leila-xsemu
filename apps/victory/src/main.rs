@@ -10,12 +10,14 @@ mod xsemu;
 mod bundled_assets;
 
 fn main() {
+    own_dlls_only();
     let result =
-        xsemu::game_dir(std::env::args_os().skip(1).collect(), GAME_EXE).and_then(|game_dir| {
+        xsemu::game_dir(std::env::args_os().skip(1).collect(), config::GAME_EXE).and_then(|game_dir| {
             if let Some(game_dir) = game_dir {
                 // Initialize hardware presets BEFORE saving the game path:
                 // creating config.json first would bypass first_start().
                 first_start();
+                finish_start();
                 let mut cfg = Config::load();
                 cfg.game_dir = Some(game_dir);
                 cfg.save()?;

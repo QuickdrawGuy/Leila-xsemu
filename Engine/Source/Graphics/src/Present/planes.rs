@@ -218,11 +218,16 @@ fn small_plane_for(plane: &D3D12_RESOURCE_DESC, out: [u32; 2], hdr: bool, bars: 
 
 const WARP: &str = r#"
 Texture2D<float4> clean_scene : register(t1);
+Texture2D<float4> own_picture : register(t2);
 cbuffer Rotation : register(b1) {
     float4 ray_x;
     float4 ray_y;
     float4 ray_z;
 };
+bool interface_at(float2 uv) {
+    float3 diff = abs(own_picture.Sample(stretch, uv).rgb - clean_scene.Sample(stretch, uv).rgb);
+    return max(diff.r, max(diff.g, diff.b)) > 1.0 / 255.0;
+}
 float4 warped(Corner c) : SV_Target {
     float3 p = float3(c.uv * float2(2, -2) + float2(-1, 1), 1);
     float2 xy = float2(dot(ray_x.xyz, p), dot(ray_y.xyz, p));
@@ -241,6 +246,14 @@ float4 warped(Corner c) : SV_Target {
             return present_colour(original);
         }
         return present_colour(clean_scene.Sample(stretch, warped_uv));
+    }
+    if ((flags & 16u) != 0u) {
+        if (interface_at(c.uv)) {
+            return present_colour(plane.Sample(stretch, c.uv));
+        }
+        if (interface_at(warped_uv)) {
+            return present_colour(clean_scene.Sample(stretch, warped_uv));
+        }
     }
     return present_colour(plane.Sample(stretch, warped_uv));
 }
@@ -273,6 +286,7 @@ pub fn exposure_status() -> String {
 }
 
 const VIEWS: u32 = 64;
+const WARP_INPUTS: u32 = 3;
 
 struct Pass {
     warp: bool,
@@ -337,7 +351,7 @@ impl SmallPass {
 impl Pass {
     fn new(device: &ID3D12Device, warp: bool) -> windows::core::Result<Pass> {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        let inputs = if warp { 2 } else { 1 };
+        let inputs = if warp { WARP_INPUTS } else { 1 };
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
             NumDescriptors: inputs,
@@ -591,11 +605,13 @@ pub(crate) struct Warp {
     slot: u32,
     matrix: crate::frame_warp::Matrix,
     hudless: Option<ID3D12Resource>,
+    own: Option<ID3D12Resource>,
 }
 
 impl Warp {
-    pub(crate) fn keep_hud(&mut self, scene: Option<&ID3D12Resource>) {
+    pub(crate) fn keep_hud(&mut self, scene: Option<&ID3D12Resource>, own: Option<&ID3D12Resource>) {
         self.hudless = scene.cloned();
+        self.own = own.cloned();
     }
 }
 
@@ -628,7 +644,7 @@ pub(crate) fn warp(device: &ID3D12Device, format: DXGI_FORMAT, matrix: crate::fr
     let pass = PASS.get_or_init(|| Pass::new(device, true)
         .inspect_err(|e| tracing::warn!(error = %e, "frame warp: no presentation pass")).ok()).as_ref()?;
     let pipeline = pass.pipeline(device, format, false)?;
-    Some(Warp { pass, pipeline, slot: reserve(&BUSY)?, matrix, hudless: None })
+    Some(Warp { pass, pipeline, slot: reserve(&BUSY)?, matrix, hudless: None, own: None })
 }
 
 pub(crate) fn record(
@@ -658,13 +674,14 @@ pub(crate) fn record(
             Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
         },
     };
-    let offset = slot * pass.step * if warp.is_some() { 2 } else { 1 };
+    let offset = slot * pass.step * if warp.is_some() { WARP_INPUTS } else { 1 };
     let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + offset as usize };
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(offset) };
     let hudless = warp.and_then(|w| w.hudless.as_ref()).filter(|scene| {
         let (a, b) = unsafe { (plane.GetDesc(), scene.GetDesc()) };
         (a.Width, a.Height) == (b.Width, b.Height) && warp_readable(&b, viewed)
     });
+    let own = warp.and_then(|w| w.own.as_ref());
     let target = host.rtv(0, Some(back), None);
     unsafe {
         host.device.CreateShaderResourceView(plane, Some(&view), cpu);
@@ -680,6 +697,11 @@ pub(crate) fn record(
                 Some(&view),
                 D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + pass.step as usize },
             );
+            host.device.CreateShaderResourceView(
+                own.unwrap_or(plane),
+                Some(&view),
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + 2 * pass.step as usize },
+            );
         }
         list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         list.SetGraphicsRootSignature(&pass.root);
@@ -688,7 +710,8 @@ pub(crate) fn record(
         let hdr = crate::hdr::hdr_active();
         let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
         let paper_white = crate::hdr::paper_white();
-        let flags = plane_flags(hdr, blend, hudless.is_some(), crate::hdr::fixes());
+        let flags = plane_flags(hdr, blend, hudless.is_some() && own.is_none(), crate::hdr::fixes())
+            | u32::from(hudless.is_some() && own.is_some()) << 4;
         let window_viewport = aspect_viewport(size);
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
@@ -975,6 +998,176 @@ mod tests {
         }
         let ordinary = Pass::new(&device, false).expect("ordinary root signature");
         ordinary.make(&device, DXGI_FORMAT_R8G8B8A8_UNORM, true).expect("ordinary overlay");
+    }
+
+    #[test]
+    fn the_interface_stands_still_on_a_moved_generated_picture() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+
+        const W: usize = 256;
+        const H: usize = 64;
+        const BOX: std::ops::Range<usize> = 100..120;
+        let picture = |interface: bool| -> Vec<u8> {
+            (0..H)
+                .flat_map(|_| {
+                    (0..W).flat_map(move |x| [x as u8, 0, if interface && BOX.contains(&x) { 255 } else { 0 }, 255])
+                })
+                .collect()
+        };
+        let drawn = |flags: u32| -> windows::core::Result<Vec<u8>> {
+            let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            let made = [picture(true), picture(false), picture(true)];
+            unsafe {
+                let adapter: IDXGIAdapter = CreateDXGIFactory1::<IDXGIFactory4>()?.EnumWarpAdapter()?;
+                let mut device: Option<ID3D12Device> = None;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)?;
+                let device = device.unwrap();
+                let pass = Pass::new(&device, true)?;
+                let pipeline = pass.make(&device, format, false)?;
+                let heap = |kind| D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+                let buffer = |kind, state| {
+                    let desc = D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: (W * H * 4) as u64,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    };
+                    let mut out: Option<ID3D12Resource> = None;
+                    device
+                        .CreateCommittedResource(&heap(kind), D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut out)
+                        .map(|()| out.unwrap())
+                };
+                let texture = |state, flags| {
+                    let desc = D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: W as u64,
+                        Height: H as u32,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: format,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Flags: flags,
+                        ..Default::default()
+                    };
+                    let mut out: Option<ID3D12Resource> = None;
+                    device
+                        .CreateCommittedResource(
+                            &heap(D3D12_HEAP_TYPE_DEFAULT),
+                            D3D12_HEAP_FLAG_NONE,
+                            &desc,
+                            state,
+                            None,
+                            &mut out,
+                        )
+                        .map(|()| out.unwrap())
+                };
+                let subresource = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let rows = |buffer: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(buffer),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: format,
+                                Width: W as u32,
+                                Height: H as u32,
+                                Depth: 1,
+                                RowPitch: (W * 4) as u32,
+                            },
+                        },
+                    },
+                };
+                let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())?;
+                let memory: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList =
+                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &memory, None)?;
+                let mut kept = Vec::new();
+                for (i, bytes) in made.iter().enumerate() {
+                    let up = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+                    let mut at = std::ptr::null_mut();
+                    up.Map(0, None, Some(&mut at))?;
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), at.cast::<u8>(), bytes.len());
+                    up.Unmap(0, None);
+                    let plane = texture(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE)?;
+                    list.CopyTextureRegion(&subresource(&plane), 0, 0, 0, &rows(&up), None);
+                    let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                    list.ResourceBarrier(&[crate::host::transition(&plane, D3D12_RESOURCE_STATE_COPY_DEST, read)]);
+                    let view = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + i * pass.step as usize };
+                    device.CreateShaderResourceView(&plane, None, view);
+                    kept.push((up, plane));
+                }
+                let target = texture(D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)?;
+                let targets: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })?;
+                let rtv = targets.GetCPUDescriptorHandleForHeapStart();
+                device.CreateRenderTargetView(&target, None, rtv);
+                list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+                list.SetGraphicsRootSignature(&pass.root);
+                list.SetPipelineState(&pipeline);
+                list.SetGraphicsRootDescriptorTable(0, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu });
+                let constants = [1.0f32.to_bits(), 200.0f32.to_bits(), flags, 0];
+                list.SetGraphicsRoot32BitConstants(1, 4, constants.as_ptr().cast(), 0);
+                let matrix: crate::frame_warp::Matrix =
+                    [[1.0, 0.0, 0.0625, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+                list.SetGraphicsRoot32BitConstants(2, 12, matrix.as_ptr().cast(), 0);
+                list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                list.RSSetViewports(&[D3D12_VIEWPORT {
+                    TopLeftX: 0.0,
+                    TopLeftY: 0.0,
+                    Width: W as f32,
+                    Height: H as f32,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                }]);
+                list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: W as i32, bottom: H as i32 }]);
+                list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+                list.DrawInstanced(3, 1, 0, 0);
+                let (was, is) = (D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                list.ResourceBarrier(&[crate::host::transition(&target, was, is)]);
+                let back = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)?;
+                list.CopyTextureRegion(&rows(&back), 0, 0, 0, &subresource(&target), None);
+                list.Close()?;
+                queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list)?)]);
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+                queue.Signal(&fence, 1)?;
+                fence.SetEventOnCompletion(1, Default::default())?;
+                let mut at = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut at))?;
+                let row = std::slice::from_raw_parts(at.cast::<u8>().add(H / 2 * W * 4), W * 4).to_vec();
+                back.Unmap(0, None);
+                Ok(row)
+            }
+        };
+        let row = match drawn(16) {
+            Ok(row) => row,
+            Err(e) => {
+                eprintln!("software adapter unavailable: {e}");
+                return;
+            }
+        };
+        let at = |row: &[u8], x: usize| (row[x * 4], row[x * 4 + 2]);
+        for x in 40..200 {
+            let (place, interface) = at(&row, x);
+            let here = BOX.contains(&x);
+            assert_eq!(interface, if here { 255 } else { 0 }, "pixel {x}");
+            let from = if here { x } else { x + 8 };
+            assert!(usize::from(place).abs_diff(from) <= 1, "pixel {x} shows {place}, not {from}");
+        }
+        let moved = drawn(0).expect("the same draw again");
+        assert_eq!((at(&moved, 95).1, at(&moved, 118).1), (255, 0));
     }
 
     fn near(a: [f32; 4], b: [f32; 4]) -> bool {

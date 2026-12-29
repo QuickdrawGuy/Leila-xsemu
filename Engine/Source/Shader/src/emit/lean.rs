@@ -47,9 +47,15 @@ pub struct Pairs {
     pub row: u32,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct How {
+    pub ahead: bool,
+    pub counts: bool,
+}
+
 enum Lean {
     Pixel(Vec<Packed>),
-    Mesh(Vec<Read>, Pairs),
+    Mesh(Vec<Read>, Pairs, How),
 }
 
 thread_local! {
@@ -71,8 +77,16 @@ pub fn pixel<R>(packed: &[Packed], f: impl FnOnce() -> R) -> R {
     with(Lean::Pixel(packed.to_vec()), f)
 }
 
-pub fn mesh<R>(reads: &[Read], pairs: Pairs, f: impl FnOnce() -> R) -> R {
-    with(Lean::Mesh(reads.to_vec(), pairs), f)
+pub fn mesh<R>(reads: &[Read], pairs: Pairs, how: How, f: impl FnOnce() -> R) -> R {
+    with(Lean::Mesh(reads.to_vec(), pairs, how), f)
+}
+
+pub(super) fn reads_ahead() -> bool {
+    LEAN.with_borrow(|lean| matches!(lean, Some(Lean::Mesh(_, _, How { ahead: true, .. }))))
+}
+
+pub(super) fn own_counts() -> bool {
+    LEAN.with_borrow(|lean| matches!(lean, Some(Lean::Mesh(_, _, How { counts: true, .. }))))
 }
 
 pub fn reads(dxil: &[u8]) -> Result<Vec<Read>, ShaderError> {
@@ -115,21 +129,29 @@ pub fn agree(mesh: &[u8], pixel: &[u8]) -> bool {
 #[derive(Debug, Clone, Copy)]
 pub enum Form<'a> {
     Pixel(&'a [Packed]),
-    Mesh(&'a [Read], Pairs),
+    Mesh(&'a [Read], Pairs, How),
 }
 
 impl Form<'_> {
     pub fn run<R>(self, f: impl FnOnce() -> R) -> R {
         match self {
             Form::Pixel(packed) => pixel(packed, f),
-            Form::Mesh(reads, pairs) => mesh(reads, pairs, f),
+            Form::Mesh(reads, pairs, how) => mesh(reads, pairs, how, f),
         }
     }
 
     pub fn key(self) -> Vec<u8> {
         match self {
             Form::Pixel(packed) => pixel_key(packed),
-            Form::Mesh(reads, pairs) => mesh_key(reads, pairs),
+            Form::Mesh(reads, pairs, how) => {
+                let mut key = mesh_key(reads, pairs);
+                for (is, what) in [(how.ahead, "reads ahead 1"), (how.counts, "own counts 1")] {
+                    if is {
+                        key.extend(what.as_bytes());
+                    }
+                }
+                key
+            }
         }
     }
 }
@@ -165,7 +187,7 @@ pub fn would_declare(dxil: &[u8], reads: &[Read]) -> Option<u32> {
 
 pub const PROBE_MOST: u32 = 64;
 
-pub fn probe(values: u32, reads: u32) -> Vec<u8> {
+pub fn probe(values: u32, reads: u32, ahead: bool) -> Vec<u8> {
     let mut s = Shader::new(false);
     s.threads = Some([128, 1, 1]);
     s.mesh = Some(super::shader::Mesh { max_vertices: 128, max_primitives: 128, topology: 2 });
@@ -219,7 +241,12 @@ pub fn probe(values: u32, reads: u32) -> Vec<u8> {
     let (first, second) = (s.m.i32(1), s.m.i32(2));
     s.op(b, "emitIndices", Attr::NoUnwind, void, 169, &[lane, zero, first, second]);
     s.m.terminate(b, super::bitcode::Term::Ret);
-    s.finish()
+    let taken = |e: &SigElement| {
+        let (name, mode) = (e.name.clone(), e.interp as u8);
+        Some(Read { name, index: e.index, row: e.row?, col: e.col, cols: e.cols, mode })
+    };
+    let all: Vec<Read> = s.outputs.iter().filter_map(taken).collect();
+    mesh(&all, Pairs::default(), How { ahead, counts: false }, || s.finish())
 }
 
 pub fn declared(dxil: &[u8]) -> Option<(u32, u32)> {
@@ -263,7 +290,7 @@ pub(super) fn cut_outputs(s: &mut Shader) {
         return;
     }
     LEAN.with_borrow(|lean| {
-        let Some(Lean::Mesh(reads, pairs)) = lean else { return };
+        let Some(Lean::Mesh(reads, pairs, _)) = lean else { return };
         let read = |e: &SigElement| {
             reads.iter().find(|r| r.index == e.index && r.name.eq_ignore_ascii_case(&e.name) && Some(r.row) == e.row)
         };
@@ -489,7 +516,7 @@ mod tests {
     #[test]
     fn the_setting_ends_with_the_call() {
         pixel(&[], || {
-            mesh(&[], Pairs::default(), || assert!(LEAN.with_borrow(|l| matches!(l, Some(Lean::Mesh(..))))));
+            mesh(&[], Pairs::default(), How::default(), || assert!(LEAN.with_borrow(|l| matches!(l, Some(Lean::Mesh(..))))));
             assert!(LEAN.with_borrow(|l| matches!(l, Some(Lean::Pixel(_)))));
         });
         assert!(LEAN.with_borrow(|l| l.is_none()));
@@ -538,7 +565,7 @@ mod tests {
         let mut lean_pixel = pixel(&[], pair).1;
         let taken = reads(&lean_pixel).unwrap();
         assert_eq!(taken, [Read { name: "A".into(), index: 0, row: 1, col: 1, cols: 1, mode: 2 }]);
-        let mut lean_mesh = mesh(&taken, Pairs::default(), pair).0;
+        let mut lean_mesh = mesh(&taken, Pairs::default(), How::default(), pair).0;
         assert_eq!(declared(&lean_mesh), Some((128, 5)));
         let handed = elements(&lean_mesh, FourCC::OSG1).unwrap();
         assert_eq!((handed[1].row, handed[1].col, handed[1].cols), (Some(1), 1, 1));
@@ -618,7 +645,7 @@ mod tests {
     fn pairs_are_as_many_as_asked_for_and_the_two_agree() {
         let read = reads(&pixel(&[], halves).1).unwrap();
         for (pairs, values, left) in [(0, 10, 2), (1, 9, 2), (2, 8, 2), (9, 8, 2)] {
-            let mut m = mesh(&read, Pairs { most: pairs, row: 0 }, halves).0;
+            let mut m = mesh(&read, Pairs { most: pairs, row: 0 }, How::default(), halves).0;
             let two = packed(&m).unwrap();
             assert_eq!((declared(&m), two.len() as u32), (Some((3, values)), 10 - values));
             let mut p = pixel(&two, halves).1;
@@ -628,11 +655,11 @@ mod tests {
             assert!(kept <= left);
             valid(&mut [&mut m, &mut p]);
         }
-        let all = packed(&mesh(&read, Pairs { most: 9, row: 3 }, halves).0).unwrap();
+        let all = packed(&mesh(&read, Pairs { most: 9, row: 3 }, How::default(), halves).0).unwrap();
         assert_eq!(all[0].of, [(1, 3), (1, 2)], "from an element's end");
         assert_eq!(all[1].of, [(1, 1), (2, 1)]);
         assert_eq!(all[0].row, 3, "in a register of its own");
-        let on = packed(&mesh(&read, Pairs { most: 1, row: 7 }, halves).0).unwrap();
+        let on = packed(&mesh(&read, Pairs { most: 1, row: 7 }, How::default(), halves).0).unwrap();
         assert_eq!(on[0].row, 7, "behind the pixel program's own");
         assert_eq!(free_row(&halves().1).unwrap(), 3);
         assert_eq!(would_declare(&halves().0, &read[..1]), Some(8));
@@ -641,16 +668,34 @@ mod tests {
     #[test]
     fn what_stays_is_the_plain_programs_code() {
         let (whole, _) = pair();
-        let same = mesh(&reads(&pair().1).unwrap(), Pairs::default(), pair).0;
+        let same = mesh(&reads(&pair().1).unwrap(), Pairs::default(), How::default(), pair).0;
         assert_eq!(same, whole, "nothing to take out: the same program");
     }
 
     #[test]
     fn the_probe_is_valid_and_declares_what_it_says() {
         for values in [4, 5, 24, 47, 64] {
-            let mut p = probe(values, 8);
+            let mut p = probe(values, 8, false);
             assert_eq!(declared(&p), Some((128, values)));
             valid(&mut [&mut p]);
         }
+    }
+
+    #[test]
+    fn the_probe_reads_ahead_where_waves_are_of_32_lanes() {
+        use super::super::lower::TEST_HOST_WAVE32;
+        struct Reset(Option<bool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_HOST_WAVE32.set(self.0);
+            }
+        }
+        let _reset = Reset(TEST_HOST_WAVE32.replace(Some(true)));
+        let (mut after, mut ahead) = (probe(24, 8, false), probe(24, 8, true));
+        assert_ne!(after, ahead);
+        assert_eq!([&after, &ahead].map(|p| declared(p)), [Some((128, 24)); 2]);
+        valid(&mut [&mut after, &mut ahead]);
+        TEST_HOST_WAVE32.set(Some(false));
+        assert_eq!(probe(24, 8, false), probe(24, 8, true), "waves of 64 stay as they are");
     }
 }

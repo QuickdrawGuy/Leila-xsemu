@@ -4,8 +4,20 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{CreateEventW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE};
 use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, MessageBoxW, ASFW_ANY, IDYES, MB_ICONERROR, MB_SETFOREGROUND, MB_YESNO};
 
-fn event_name(product: &str) -> HSTRING {
-    HSTRING::from(format!("Local\\{product} show window"))
+const PLAY: &str = "--play";
+const SHOW: &str = "show window";
+const START: &str = "start game";
+
+fn event_name(product: &str, what: &str) -> HSTRING {
+    HSTRING::from(format!("Local\\{product} {what}"))
+}
+
+fn plays(args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    args.skip(1).any(|a| a == PLAY)
+}
+
+pub fn asked_to_play() -> bool {
+    plays(std::env::args_os())
 }
 
 pub const NO_WINDOW: &str = "Leila could not open its window.\n\nRestart Windows, then try again. If it happens again, install the newest graphics driver.";
@@ -50,9 +62,9 @@ pub fn show(app: &AppHandle) {
     }
 }
 
-fn ask(product: &str) -> bool {
+fn ask(product: &str, what: &str) -> bool {
     unsafe {
-        let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, &event_name(product)) else { return false };
+        let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, &event_name(product, what)) else { return false };
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         let asked = SetEvent(event).is_ok();
         let _ = CloseHandle(event);
@@ -60,17 +72,18 @@ fn ask(product: &str) -> bool {
     }
 }
 
-pub fn ask_running() -> bool {
+pub fn ask_running(play: bool) -> bool {
+    let what = if play { START } else { SHOW };
     (0..15).any(|_| {
-        ask(crate::config::PRODUCT) || {
+        ask(crate::config::PRODUCT, what) || {
             std::thread::sleep(std::time::Duration::from_millis(200));
             false
         }
-    })
+    }) || play && ask(crate::config::PRODUCT, SHOW)
 }
 
-fn listen(product: &str, asked: impl Fn() + Send + 'static) -> bool {
-    let Ok(event) = (unsafe { CreateEventW(None, false, false, &event_name(product)) }) else { return false };
+fn listen(product: &str, what: &str, asked: impl Fn() + Send + 'static) -> bool {
+    let Ok(event) = (unsafe { CreateEventW(None, false, false, &event_name(product, what)) }) else { return false };
     let event = event.0 as usize;
     std::thread::spawn(move || {
         while unsafe { WaitForSingleObject(HANDLE(event as *mut _), INFINITE) } == WAIT_OBJECT_0 {
@@ -81,7 +94,12 @@ fn listen(product: &str, asked: impl Fn() + Send + 'static) -> bool {
 }
 
 pub fn answer(app: AppHandle) {
-    listen(crate::config::PRODUCT, move || {
+    let to_play = app.clone();
+    listen(crate::config::PRODUCT, START, move || {
+        let app = to_play.clone();
+        std::thread::spawn(move || crate::launch::play_now(app, false));
+    });
+    listen(crate::config::PRODUCT, SHOW, move || {
         app.state::<std::sync::Arc<crate::launch::Shared>>().leaving.store(false, std::sync::atomic::Ordering::SeqCst);
         show(&app)
     });
@@ -94,14 +112,21 @@ mod tests {
     #[test]
     fn a_second_start_reaches_the_first() {
         let product = format!("Leila test {}", std::process::id());
-        assert!(!ask(&product));
+        assert!(!ask(&product, SHOW) && !ask(&product, START));
         let (tell, told) = std::sync::mpsc::channel();
-        assert!(listen(&product, move || {
+        assert!(listen(&product, START, move || {
             let _ = tell.send(());
         }));
         for _ in 0..2 {
-            assert!(ask(&product));
+            assert!(ask(&product, START) && !ask(&product, SHOW));
             told.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         }
+    }
+
+    #[test]
+    fn only_one_word_is_read_from_the_command_line() {
+        let args = |list: &[&str]| plays(list.iter().map(std::ffi::OsString::from));
+        assert!(args(&["leila.exe", "--play"]) && args(&["leila.exe", "x", "--play"]));
+        assert!(!args(&["--play"]) && !args(&["leila.exe"]) && !args(&["leila.exe", "--play=1"]) && !args(&["leila.exe", "--PLAY"]));
     }
 }

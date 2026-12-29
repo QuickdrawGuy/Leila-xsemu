@@ -1189,6 +1189,34 @@ static RESETS: AtomicU64 = AtomicU64::new(0);
 static LATE: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static COPIED: AtomicU64 = AtomicU64::new(0);
+static NOT_CALM: AtomicU64 = AtomicU64::new(0);
+
+fn calm(frame: Option<(&Inputs, Option<&View>)>) -> bool {
+    static CALM: Mutex<Option<crate::fgwake::Calm>> = Mutex::new(None);
+    if !crate::fgwake::calm_start() {
+        return true;
+    }
+    let look = frame.filter(|(inputs, _)| !inputs.reset).map(|(_, view)| {
+        view.map_or(([0.0; 3], [0.0, 1.0, 0.0]), |view| {
+            let [_, _, forward, position] = view.axes();
+            (position, forward)
+        })
+    });
+    let mut calm = held(&CALM);
+    let calm = calm.get_or_insert_default();
+    let before = calm.settled();
+    let now = calm.frame(look, Instant::now());
+    if now && !before {
+        tracing::info!(
+            "frame generation: the scene is whole, pictures are generated; {} frames as they are for it so far",
+            NOT_CALM.load(Relaxed)
+        );
+    }
+    if !now && look.is_some() {
+        NOT_CALM.fetch_add(1, Relaxed);
+    }
+    now
+}
 static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 static FEATURES: [AtomicU64; Generator::COUNT] = [const { AtomicU64::new(0) }; Generator::COUNT];
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
@@ -2552,7 +2580,11 @@ impl Presenting {
         let (size, format) = self.window;
         let warp = self.warp[on_queue.map_or(0, |(_, set)| set)].as_ref().and_then(|frame| {
             let (pose, mut draw, nvidia) = frame.prepare(&host.device, format, shown.fraction(pictures.generated.len()))?;
-            if !nvidia && shown == Shown::Kept { draw.keep_hud(frame.hudless.as_ref()); }
+            if !nvidia && shown == Shown::Kept {
+                draw.keep_hud(frame.hudless.as_ref(), None);
+            } else if !nvidia && crate::frame_warp::still_interface() {
+                draw.keep_hud(frame.hudless.as_ref(), Some(&pictures.kept));
+            }
             Some((frame.clone(), pose, draw, nvidia))
         });
         let whole = warp.is_none() && [pictures.made_for.0, pictures.made_for.1] == size
@@ -2690,6 +2722,9 @@ impl Presenting {
                 if w.place == 0 {
                     side.first_sent = Some((w.frame, Instant::now()));
                 }
+                if w.of != 0 {
+                    crate::fgwake::shown(w.frame, (w.place, w.of), at, interval / (w.of + 1), now);
+                }
                 let _zone = leila_tracy::zone!("frame generation: show a waiting picture");
                 self.show_from(host, &w.pictures, w.shown, Some((w.made_by, w.set)));
                 Next::Again
@@ -2716,10 +2751,13 @@ impl Presenting {
         {
             turn.copy_to_back(&host.device, host, buffer, staging);
         }
-        if crate::host::presented(match &turn {
+        let called = Instant::now();
+        let shown = crate::host::presented(match &turn {
             Some(_) => unsafe { self.swap_chain.Present(0, crate::host::present_flags()) },
             None => host.present_swap_chain(&self.swap_chain),
-        }) {
+        });
+        crate::cardpace::shown(called.elapsed());
+        if shown {
             PRESENTED.fetch_add(1, Relaxed);
         }
         if let Some(turn) = turn {
@@ -3503,6 +3541,57 @@ fn forget_inputs() {
     copies.next = 0;
 }
 
+const SETTLE: Duration = Duration::from_millis(700);
+
+fn settled(target: (Generator, u32)) -> (Generator, u32) {
+    static NEXT: Mutex<Option<((Generator, u32), Instant)>> = Mutex::new(None);
+    let current = (running().unwrap_or(target.0), generated_each());
+    let failed = current.1 != 0 && !can(current.0);
+    if failed || stays(&mut held(&NEXT), current, target, Instant::now()) { target } else { current }
+}
+
+fn stays<T: Copy + PartialEq>(
+    next: &mut Option<((T, u32), Instant)>,
+    current: (T, u32),
+    target: (T, u32),
+    now: Instant,
+) -> bool {
+    if target == current || (target.1 == 0 && current.1 == 0) {
+        *next = None;
+        return true;
+    }
+    match *next {
+        Some((asked, since)) if asked == target => {
+            let ready = now.duration_since(since) >= SETTLE;
+            if ready {
+                *next = None;
+            }
+            ready
+        }
+        _ => {
+            *next = Some((target, now));
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_choice_is_taken_up_once_it_stays() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut next = None;
+    assert!(stays(&mut next, ("fsr", 1), ("fsr", 1), at(0)));
+    assert!(!stays(&mut next, ("fsr", 1), ("fsr", 3), at(0)));
+    assert!(!stays(&mut next, ("fsr", 1), ("fsr", 0), at(500)));
+    assert!(!stays(&mut next, ("fsr", 1), ("fsr", 3), at(1000)));
+    assert!(!stays(&mut next, ("fsr", 1), ("fsr", 3), at(1600)));
+    assert!(stays(&mut next, ("fsr", 1), ("fsr", 3), at(1700)));
+    assert!(!stays(&mut next, ("fsr", 3), ("dlss", 3), at(1800)));
+    assert!(stays(&mut next, ("fsr", 3), ("fsr", 3), at(1900)));
+    assert!(!stays(&mut next, ("fsr", 3), ("dlss", 3), at(2600)));
+}
+
 fn switch(
     presenting: &mut Option<Presenting>,
     host: &Host,
@@ -3605,7 +3694,7 @@ pub(crate) fn present(
     if let Some(frame) = warp.as_deref_mut().filter(|_| over.is_empty()) {
         frame.hudless = hudless.clone();
     }
-    let target = by_hand(wanted());
+    let target = settled(by_hand(wanted()));
     if target.1 == 0 && generated_each() == 0 {
         return false;
     }
@@ -3646,7 +3735,10 @@ pub(crate) fn present(
     if plain {
         return aside(p, &STEPPED_ASIDE);
     }
-    let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
+    let Some(inputs) = inputs else {
+        calm(None);
+        return aside(p, &NO_INPUTS);
+    };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -3659,8 +3751,12 @@ pub(crate) fn present(
                  are presented as they are (said once; counted)"
             );
         }
+        calm(None);
         return aside(p, &NO_CAMERA);
     };
+    if !calm(Some((&inputs, Some(&view)))) {
+        return aside(p, &AtomicU64::new(0));
+    }
     {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -3703,6 +3799,7 @@ pub(crate) fn present(
     }
     let set = p.on_queue.as_mut().map(|side| {
         side.frame += 1;
+        crate::fgwake::asked(side.frame, crate::reflex::tick_of(crate::reflex::presenting()), now);
         let set = side.set();
         if side.read[set] != 0 {
             host.graphics_waits_for(&side.fence, side.read[set]);
@@ -4178,9 +4275,29 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
     slot.saturating_sub(margin)
 }
 
+fn wait_till<'a>(
+    presenting: std::sync::MutexGuard<'a, Option<Presenting>>,
+    at: Instant,
+    waker: &crate::fgwake::Waker,
+) -> std::sync::MutexGuard<'a, Option<Presenting>> {
+    let left = at.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return presenting;
+    }
+    let fine = crate::fgwake::on() && waker.fine();
+    if fine && left <= crate::fgwake::FINE {
+        drop(presenting);
+        waker.until(at);
+        return held(&PRESENTING);
+    }
+    let left = if fine { left - crate::fgwake::FINE } else { left };
+    WAITING.wait_timeout(presenting, left).unwrap_or_else(|e| e.into_inner()).0
+}
+
 fn pacer() {
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
+    let mut waker = crate::fgwake::Waker::new();
     let mut presenting = held(&PRESENTING);
     loop {
         if let Some(p) = presenting.as_mut() {
@@ -4195,13 +4312,31 @@ fn pacer() {
                     presenting = WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner());
                 }
                 Next::At(at) => {
-                    let now = Instant::now();
-                    if at > now {
-                        presenting = WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0;
-                    }
+                    presenting = wait_till(presenting, at, &waker);
                 }
                 Next::Made(value, frame) => {
                     let fence = p.fence.clone();
+                    if crate::fgwake::on() {
+                        drop(presenting);
+                        let waited = waker.made(&fence, value);
+                        let made = unsafe { fence.GetCompletedValue() } >= value;
+                        let seen = Instant::now();
+                        presenting = held(&PRESENTING);
+                        let same = presenting.as_ref().is_some_and(|p| p.fence == fence);
+                        if !same {
+                            waker.forget();
+                        } else if made {
+                            crate::fgwake::made(frame, seen);
+                            if let Some(side) = presenting.as_mut().and_then(|p| p.on_queue.as_mut())
+                                && side.made.is_none_or(|(f, _)| f != frame)
+                            {
+                                side.made = Some((frame, seen));
+                            }
+                        }
+                        if waited || !same || made {
+                            continue;
+                        }
+                    }
                     presenting = WAITING
                         .wait_timeout(presenting, Duration::from_micros(500))
                         .unwrap_or_else(|e| e.into_inner())
@@ -4213,6 +4348,7 @@ fn pacer() {
                         && side.made.is_none_or(|(f, _)| f != frame)
                     {
                         side.made = Some((frame, seen));
+                        crate::fgwake::made(frame, seen);
                     }
                 }
             }
@@ -4245,7 +4381,7 @@ fn pacer() {
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                    wait_till(presenting, at, &waker)
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
@@ -4492,6 +4628,12 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
 
 pub(crate) fn frame_waits() -> bool {
     held(&SUBMITTED).is_some()
+}
+
+pub(crate) fn calm_for_makers() -> bool {
+    let waits = held(&SUBMITTED);
+    let view = waits.as_ref().and_then(|inputs| View::of(inputs.camera.as_ref()?, inputs));
+    calm(waits.as_ref().map(|inputs| (inputs, view.as_ref())))
 }
 
 fn streamline_frame(enabled: bool) -> Option<ForStreamline> {

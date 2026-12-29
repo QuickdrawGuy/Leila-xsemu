@@ -91,10 +91,7 @@ pub const EXTRAS: &[(&str, &[(&str, &str)])] = &[
     ("clear-particles", &[("LEILA_DLSS_REACTIVE", "1")]),
     ("menu-edges", &[("LEILA_HDR_FIXES", "1")]),
     ("single-bars", &[("LEILA_ULTRAWIDE_LETTERBOX", "1")]),
-    (
-        "memory-back",
-        &[("LEILA_EVICT_IDLE", "1"), ("LEILA_TEX_COMPACT", "1"), ("LEILA_CARD_ROOM", "1"), ("LEILA_DLSS_IDLE_FREE", "1"), ("LEILA_TRIM_V2", "1")],
-    ),
+    ("memory-back", &[]),
     ("memory-ease", &[("LEILA_STREAM_PRESSURE", "1")]),
     ("whole-world", &[("LEILA_GEOMETRY_WHOLE", "1")]),
     ("hair-shadows", &[("LEILA_HAIR_TILE_SHADOWS", "1")]),
@@ -143,6 +140,38 @@ pub const SERIES_S: &[(&str, &str)] = &[
     ("hair_gpu_memory_budget", CONSOLE),
     ("hair_simulation_quality", CONSOLE),
     ("lens_flares_screen_res_div_exponent", CONSOLE),
+];
+
+pub const MORE_FPS: &[(&str, &str)] = &[
+    ("rt_dynamic_shadows", "off"),
+    ("shadow_particle_shadows", "off"),
+    ("mirror_quality", "medium"),
+    ("water_lighting_quality", "medium"),
+    ("water_reflection_ssr", "off"),
+    ("volumetrics_quality", "medium"),
+    ("grass_lod", "0.5"),
+];
+
+pub const HIGH_FPS: &[(&str, &str)] = &[
+    ("directional_shadow_quality", "low"),
+    ("mirror_quality", "low"),
+    ("water_lighting_quality", "low"),
+    ("water_quality", "low"),
+    (WATER_SIZE, "256x128"),
+    ("volumetrics_quality", "low"),
+    ("ssro_sample_count", "1"),
+    ("alpha_transmission", "medium"),
+];
+
+pub const MAX_FPS: &[(&str, &str)] = &[
+    ("lighting_quality", "low"),
+    ("alpha_transmission", "low"),
+    ("grass_lod", "0.25"),
+    ("object_detail_distance", "0.75"),
+    ("small_cull_threshold", "2"),
+    ("decoration_texture_shift", "2"),
+    ("particle_quality", "low"),
+    ("fur_display_quality", "low"),
 ];
 
 pub const SERIES_X: &[(&str, &str)] = &[

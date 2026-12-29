@@ -864,7 +864,6 @@ impl Refusal {
         Refusal::Header,
     ];
 
-    #[cfg(feature = "diagnostics")]
     fn name(self) -> &'static str {
         match self {
             Refusal::VertexFormat => "vertex format",
@@ -1012,6 +1011,118 @@ fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
         BOTTOMS.fetch_add(1, Ordering::Relaxed);
     }
     old
+}
+
+static LOST_STANDING: AtomicU64 = AtomicU64::new(0);
+static KEPT_STANDING: AtomicU64 = AtomicU64::new(0);
+
+fn keep_refused_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leila_core::switch::on("LEILA_RT_KEEP_REFUSED"))
+}
+
+fn keeps_standing(on: bool, flags: u32, standing: (bool, bool)) -> bool {
+    on && flags & 0x20 != 0 && standing == (false, true)
+}
+
+fn refused_at(m: &mut BTreeMap<u64, Structure>, dest: u64, flags: u32) -> Option<Structure> {
+    let s = m.get(&dest)?;
+    if keeps_standing(keep_refused_on(), flags, (s.top, s.updatable)) {
+        KEPT_STANDING.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    LOST_STANDING.fetch_add(1, Ordering::Relaxed);
+    gone(m, dest)
+}
+
+fn refused_job_at(m: &mut BTreeMap<u64, Structure>, job: &Job) -> Option<Structure> {
+    let same = m.get(&job.dest).is_some_and(|s| {
+        update_compatible((s.top, s.updatable, s.build_flags, s.geom_sig), job.top, job.flags, job_geom_signature(job))
+    });
+    refused_at(m, job.dest, if same { job.flags } else { 0 })
+}
+
+const AT_ONCE: u32 = 40;
+const TURN: u32 = 60;
+
+pub(crate) fn line() {
+    static LAST: Mutex<(u64, u32, u32)> = Mutex::new((0, 0, 0));
+    if cfg!(feature = "diagnostics") {
+        return;
+    }
+    if C[C_CALL_BUILDS].load(Ordering::Relaxed) + C[C_CALL_REHYDRATES].load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let c = |i: usize| C[i].load(Ordering::Relaxed);
+    let mut why: Vec<(&str, u64)> =
+        Refusal::ALL.iter().enumerate().map(|(i, r)| (r.name(), c(C_REFUSED + i))).collect();
+    why.extend([
+        ("no buffer", c(C_NO_MEMORY)),
+        ("no list", c(C_NO_LIST)),
+        ("larger than its range", c(C_LARGER)),
+        ("no range", c(C_UNPLACED)),
+        ("scratch", c(C_SCRATCH_NONE) + c(C_SCRATCH_NOT_OWNED) + c(C_SCRATCH_SHORT) + c(C_SCRATCH_UNALIGNED)),
+        ("triangle copies", POS[X_REFUSED].load(Ordering::Relaxed)),
+        ("copy of none", c(C_COPY_WITHOUT)),
+        ("instance arrays", POS[X_ARRAYS_REFUSED].load(Ordering::Relaxed)),
+    ]);
+    let (lost, kept) = (LOST_STANDING.load(Ordering::Relaxed), KEPT_STANDING.load(Ordering::Relaxed));
+    let faults = lost + kept + why.iter().map(|w| w.1).sum::<u64>();
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        last.1 += 1;
+        let new = faults != last.0 && last.2 < AT_ONCE;
+        if !new && last.1 % TURN != 1 {
+            return;
+        }
+        last.2 += u32::from(new);
+        last.0 = faults;
+    }
+    let (mut bottoms, mut tops, mut bytes) = (0u32, 0u32, 0u64);
+    if let Some(m) = map_read().as_ref() {
+        for s in m.values() {
+            if s.top { tops += 1 } else { bottoms += 1 }
+            bytes += s.size;
+        }
+    }
+    tracing::info!(
+        "ray structures: {bottoms} bottom and {tops} top alive ({} MB); since the start: {} built, {} updated, {} \
+         prebuilt ({} over one that stood), {} ended with their memory; refused: {}; of those that stood {lost} lost, \
+         {kept} kept",
+        bytes >> 20,
+        c(C_BUILDS),
+        c(C_UPDATES),
+        c(C_REHYDRATES),
+        c(C_REHYDRATE_OVER),
+        c(C_ENDED_WITH_MEMORY),
+        refusals(&why),
+    );
+}
+
+fn refusals(why: &[(&str, u64)]) -> String {
+    let met: Vec<String> = why.iter().filter(|w| w.1 != 0).map(|(name, n)| format!("{name} {n}")).collect();
+    if met.is_empty() { "none".to_owned() } else { met.join(", ") }
+}
+
+#[cfg(test)]
+mod refused_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_refused_update_of_a_bottom_level_keeps_what_stood() {
+        let (update, full) = (0x20 | ALLOW_UPDATE, ALLOW_UPDATE);
+        assert!(keeps_standing(true, update, (false, true)));
+        assert!(!keeps_standing(false, update, (false, true)), "off");
+        assert!(!keeps_standing(true, full, (false, true)), "a full build may be another mesh");
+        assert!(!keeps_standing(true, update, (false, false)), "takes no updates");
+        assert!(!keeps_standing(true, update, (true, true)), "a top level");
+    }
+
+    #[test]
+    fn the_line_names_only_what_was_refused() {
+        assert_eq!(refusals(&[("a", 0), ("b", 0)]), "none");
+        assert_eq!(refusals(&[("a", 2), ("b", 0), ("c", 1)]), "a 2, c 1");
+    }
 }
 
 fn live_parts<'a, I, B, L, S, R, K>(
@@ -1630,7 +1741,7 @@ fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, O
         if let Some(why) = why {
             C[why].fetch_add(1, Ordering::Relaxed);
         }
-        if let Some(old) = map().as_mut().and_then(|m| gone(m, dest))
+        if let Some(old) = map().as_mut().and_then(|m| refused_at(m, dest, 0))
             && fence_publish()
         {
             crate::host::retire(old);
@@ -2130,7 +2241,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
         let posts = post_asks(d);
-        if let Some(mut job) = job(dest, d + 8) {
+        if let Some(mut job) = job(dest, d + 8, false) {
             job.posts = posts;
             size_job(ready, &mut job);
             let geom_sig = job_geom_signature(&job);
@@ -2151,7 +2262,8 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
             let Some((block, span)) = placed(dest, need, what) else { continue };
-            let Some(scratch) = title_scratch(dest, scratches[i as usize], &ordered_scratches) else { continue };
+            let update = if standing.is_some() { job.flags } else { 0 };
+            let Some(scratch) = title_scratch(dest, update, scratches[i as usize], &ordered_scratches) else { continue };
             job.block = Some(block);
             job.span = span.map(|s| (s, need));
             job.scratch = Some(scratch);
@@ -2175,10 +2287,10 @@ fn scratch_range(sorted: &[u64], at: u64, left: u64) -> u64 {
     sorted.get(after).map_or(left, |&next| (next - at).min(left))
 }
 
-fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
+fn title_scratch(dest: u64, flags: u32, at: u64, all: &[u64]) -> Option<(u64, u64)> {
     let refuse = |why: usize| {
         C[why].fetch_add(1, Ordering::Relaxed);
-        if let Some(old) = map().as_mut().and_then(|m| gone(m, dest))
+        if let Some(old) = map().as_mut().and_then(|m| refused_at(m, dest, flags))
             && fence_publish()
         {
             crate::host::retire(old);
@@ -2256,7 +2368,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     for (i, d, dest) in dests {
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
-        if let Some(mut job) = job(dest, d + 8) {
+        if let Some(mut job) = job(dest, d + 8, true) {
             job.flags &= !0x20;
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
@@ -2321,7 +2433,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     });
     let Some((compact, size, source_top, source_gpu)) = sized else {
         C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
-        if let Some(old) = map().as_mut().and_then(|m| gone(m, dest))
+        if let Some(old) = map().as_mut().and_then(|m| refused_at(m, dest, 0))
             && fence_publish()
         {
             crate::host::retire(old);
@@ -2336,7 +2448,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let m = m.get_or_insert_with(BTreeMap::new);
         let Some(from) = m.get(&source) else {
             C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
-            if let Some(old) = gone(m, dest)
+            if let Some(old) = refused_at(m, dest, 0)
                 && fence_publish()
             {
                 l.hold(Box::new(old));
@@ -2350,7 +2462,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             || compact.unwrap_or(from.size) != size
             || (compact.is_some() && (!from.compactable || from.compacted_size() != compact))
         {
-            if let Some(old) = gone(m, dest)
+            if let Some(old) = refused_at(m, dest, 0)
                 && fence_publish()
             {
                 l.hold(Box::new(old));
@@ -2370,7 +2482,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
         let from_indices = from.indices.clone();
         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
-            if let Some(old) = gone(m, dest)
+            if let Some(old) = refused_at(m, dest, 0)
                 && fence_publish()
             {
                 l.hold(Box::new(old));
@@ -2384,7 +2496,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             own.or_else(|| allocate(f.len, f.triangles, f.array))
         });
         if top && from_range.is_some() && range.is_none() {
-            if let Some(old) = gone(m, dest)
+            if let Some(old) = refused_at(m, dest, 0)
                 && fence_publish()
             {
                 l.hold(Box::new(old));
@@ -2399,7 +2511,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         structure_copy_wait(l, crate::barriers::Wait::StructureCopyBefore);
         let staging = if copy_disjoint() && overlaps(from_gpu, from_size, gpu, size) {
             let Some(lease) = Lease::take(size.max(from_size)) else {
-                if let Some(old) = gone(m, dest)
+                if let Some(old) = refused_at(m, dest, 0)
                     && fence_publish()
                 {
                     l.hold(Box::new(old));
@@ -2521,10 +2633,12 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     }
 }
 
-fn job(dest: u64, inputs: u64) -> Option<Job> {
-    let refuse = |r: Refusal| -> Option<Job> {
+fn job(dest: u64, inputs: u64, rehydrate: bool) -> Option<Job> {
+    let refuse = |r: Refusal, flags: u32| -> Option<Job> {
         r.count();
-        if let Some(old) = map().as_mut().and_then(|m| gone(m, dest))
+        let update = !rehydrate && matches!(r, Refusal::NoCopy | Refusal::Unreadable | Refusal::Header);
+        let flags = if update { flags } else { 0 };
+        if let Some(old) = map().as_mut().and_then(|m| refused_at(m, dest, flags))
             && fence_publish()
         {
             crate::host::retire(old);
@@ -2533,7 +2647,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     };
     let Header { top, flags, count, descs: at } = match header(inputs) {
         Ok(h) => h,
-        Err(r) => return refuse(r),
+        Err(r) => return refuse(r, 0),
     };
     let mut job = Job {
         dest,
@@ -2564,11 +2678,11 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     if top {
         let len = u64::from(count) * 64;
         let Some(copy) = crate::shadow::find(at, len).filter(|c| c.left(at) >= len) else {
-            return refuse(Refusal::NoCopy);
+            return refuse(Refusal::NoCopy, flags);
         };
         let gpu = copy.gpu(at);
         if gpu % 4 != 0 {
-            return refuse(Refusal::Alignment);
+            return refuse(Refusal::Alignment, flags);
         }
         job.instances = Some((gpu, (gpu & 15) as u32));
         #[cfg(feature = "diagnostics")]
@@ -2602,7 +2716,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
                 #[cfg(not(feature = "diagnostics"))]
                 let () = seen;
             }
-            Err(r) => return refuse(r),
+            Err(r) => return refuse(r, flags),
         }
     }
     COPIES.with(|c| c.borrow_mut().extend(copies));
@@ -3193,7 +3307,7 @@ fn place_transforms(l: &HostList, jobs: &mut Vec<Job>) {
             if j.transforms.is_empty() {
                 return true;
             }
-            if let Some(old) = m.as_mut().and_then(|m| gone(m, j.dest))
+            if let Some(old) = m.as_mut().and_then(|m| refused_job_at(m, j))
                 && fence_publish()
             {
                 l.hold(Box::new(old));
@@ -3421,7 +3535,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             if (!in_call(j) || j.decodes.is_empty()) && j.positions.is_empty() {
                 return true;
             }
-            if let Some(old) = map().as_mut().and_then(|m| gone(m, j.dest))
+            if let Some(old) = map().as_mut().and_then(|m| refused_job_at(m, j))
                 && fence_publish()
             {
                 displaced.push(old);
@@ -3612,7 +3726,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         for (k, job) in jobs.iter_mut().enumerate() {
             let instances = next_indexed(&tables, &mut table_cursor, k);
             if job.top && job.count > 0 && job.array.is_none() {
-                if let Some(old) = map().as_mut().and_then(|m| gone(m, job.dest))
+                if let Some(old) = map().as_mut().and_then(|m| refused_at(m, job.dest, 0))
                     && fence_publish()
                 {
                     displaced.push(old);
@@ -3621,7 +3735,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
             if job.top && job.count > 0 && instances.is_none() {
                 Refusal::NoCopy.count();
-                if let Some(old) = map().as_mut().and_then(|m| gone(m, job.dest))
+                if let Some(old) = map().as_mut().and_then(|m| refused_at(m, job.dest, 0))
                     && fence_publish()
                 {
                     displaced.push(old);
@@ -3683,7 +3797,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let mut m = map();
             let m = m.get_or_insert_with(BTreeMap::new);
             let Some((resource, gpu, lease)) = placed else {
-                if let Some(old) = gone(m, job.dest)
+                if let Some(old) = refused_at(m, job.dest, 0)
                     && fence_publish()
                 {
                     displaced.push(old);
@@ -3700,7 +3814,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                         && s.geom_sig == geom_sig
                 })
             {
-                if let Some(old) = gone(m, job.dest)
+                if let Some(old) = refused_at(m, job.dest, 0)
                     && fence_publish()
                 {
                     displaced.push(old);
@@ -3709,7 +3823,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
             if job.kept_taken && !updating {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
-                if let Some(old) = gone(m, job.dest)
+                if let Some(old) = refused_at(m, job.dest, 0)
                     && fence_publish()
                 {
                     displaced.push(old);
@@ -3722,7 +3836,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 let room = build_room(job.span.as_ref().map(|s| s.1), title_range);
                 if writes > room {
                     C[C_LARGER].fetch_add(1, Ordering::Relaxed);
-                    if let Some(old) = gone(m, job.dest)
+                    if let Some(old) = refused_at(m, job.dest, 0)
                         && fence_publish()
                     {
                         displaced.push(old);
@@ -3737,7 +3851,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                         Ok(at)
                     } else if updating {
                         C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
-                        if let Some(old) = gone(m, job.dest)
+                        if let Some(old) = refused_at(m, job.dest, job.flags)
                             && fence_publish()
                         {
                             displaced.push(old);
@@ -3908,7 +4022,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let Some(scratch) = temporary::scratch(l, scratch_len, "ray tracing scratch") else {
             let mut m = map();
             for (_, k, _, _) in &descs {
-                if let Some(old) = m.as_mut().and_then(|m| gone(m, jobs[*k].dest))
+                if let Some(old) = m.as_mut().and_then(|m| refused_at(m, jobs[*k].dest, 0))
                     && fence_publish()
                 {
                     l.hold(Box::new(old));
@@ -4213,7 +4327,7 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
             }
         }
         None => {
-            if let Some(old) = map().as_mut().and_then(|m| gone(m, job.dest))
+            if let Some(old) = map().as_mut().and_then(|m| refused_at(m, job.dest, 0))
                 && fence_publish()
             {
                 crate::host::retire(old);

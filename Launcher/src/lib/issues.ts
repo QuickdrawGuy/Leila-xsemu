@@ -5,8 +5,8 @@ export type Target =
   | { to: "settings"; tab: string; row?: string }
   | { to: "controls"; pad?: boolean; row?: string }
   | { to: "help"; topic?: string }
-  | { to: "play" | "library"; row?: string }
-  | { to: "check" | "driver" | "fixes" | "credits" | "theme" };
+  | { to: "play" | "library" | "workshop"; row?: string }
+  | { to: "check" | "driver" | "fixes" | "credits" | "theme" | "report" };
 
 export type Issue = { id: string; title: string; text: string; action: string; target: Target; shown?: (gpu?: Gpu | null) => boolean };
 export type NextStep = { text: string; action: string; target: Target };
@@ -82,7 +82,9 @@ export function issuesFor(gpu: Gpu | null | undefined, fixes: Fix[]) {
     (!shown || shown(gpu)) && (target.to !== "fix" || fixes.some(f => f.switch === target.id)));
 }
 
-export function nextStep({ code, playing }: Status, options: Options): NextStep | null {
+const REPORT = "Try once more. If it happens again, send us a report.";
+
+export function nextStep({ code, playing }: Pick<Status, "code" | "playing">, options: Options): NextStep | null {
   if (playing && options.fixes.LEILA_AMD_CUTSCENE_COMPUTE) {
     return { text: "The fix for black cutscenes is on, and it can crash the game. Try turning it off.", action: "Show fix", target: { to: "fix", id: "LEILA_AMD_CUTSCENE_COMPUTE" } };
   }
@@ -97,6 +99,19 @@ export function nextStep({ code, playing }: Status, options: Options): NextStep 
       return options.fixes.LEILA_ALLOW_NO_RT
         ? { text: "Install the newest graphics driver, then try again.", action: "Get driver", target: { to: "driver" } }
         : { text: "Update your graphics driver first. If that does not help, this switch may let the game start.", action: "Show fix", target: { to: "fix", id: "LEILA_ALLOW_NO_RT" } };
+    case "game-files":
+      return { text: "Add the missing files, then choose the folder again.", action: "Open Library", target: { to: "library" } };
+    case "waited":
+      return options.watchdogOff
+        ? { text: REPORT, action: "Report a problem", target: { to: "report" } }
+        : { text: "This switch lets the game wait longer for slow loads.", action: "Show setting", target: { to: "settings", tab: "engine", row: "Stay open on very slow loads" } };
+    case "mod":
+      return { text: "Turn the mod off, then try again.", action: "Open Workshop", target: { to: "workshop", row: "installed" } };
+    case "frames":
+      return { text: "Pick another kind of frame generation, or turn it off.", action: "Show setting", target: { to: "settings", tab: "upscale", row: "Frame generation" } };
+    case "ours":
+    case "closed":
+      return { text: REPORT, action: "Report a problem", target: { to: "report" } };
     case "running":
     case "other-running":
     case "old-card":

@@ -150,7 +150,189 @@ fn half_empty_heaps_are_emptied_and_every_texel_stays() {
     }
     let now = crate::texheap::bytes().unwrap()[0];
     println!("{} MB of heaps, card use {} MB", now >> 20, used() >> 20);
-    assert!(all - now >= (done[0] - 1) * crate::texheap::BLOCK, "the emptied heaps are gone");
-    assert!(card - used() >= (done[0] - 1) * crate::texheap::BLOCK, "and the card's use fell with them");
+    let block = if crate::cardpack::buffers() { crate::texheap::BLOCK / 2 } else { crate::texheap::BLOCK };
+    assert!(all - now >= (done[0] - 1) * block, "the emptied heaps are gone");
+    assert!(card - used() >= (done[0] - 1) * block, "and the card's use fell with them");
     unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
+}
+
+#[test]
+#[ignore = "requires a hardware D3D12 adapter and 3 GB of its memory; sets the budget and the frame, run alone, with and without LEILA_CARD_PACK=1"]
+fn a_drive_leaves_little_empty_space_and_every_moved_texel_stays() {
+    const MB: u64 = 1 << 20;
+    const FRAMES: u64 = 8 * 1200;
+    struct Shown {
+        handle: u64,
+        heap: usize,
+        bytes: u64,
+        sums: Option<[u64; 3]>,
+    }
+    fn sum(handle: u64) -> [u64; 3] {
+        use std::hash::Hasher;
+        [0, 1, 2].map(|l| {
+            let mut h = std::hash::DefaultHasher::new();
+            h.write(&level_image(handle, l).expect("a level").bytes);
+            h.finish()
+        })
+    }
+    let host = host().expect("D3D12 host");
+    run(host, |_| ());
+    HELD_IN_TEST.store(0, Relaxed);
+    let fast = std::env::var("TEST_FAST").is_ok_and(|v| v == "1");
+    let sizes = [128u32, 256, 512, 1024, 2048].map(|edge| (desc(edge), bytes_of(&desc(edge))));
+    let mut memory = noise(1, sizes[4].1);
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let mut part = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let start = host.video_memory().expect("figures")[1];
+    let mut live: std::collections::BTreeMap<u64, Vec<Shown>> = Default::default();
+    let (mut in_use, mut made, mut checked, mut free_sum, mut looks, mut most) = (0u64, 0usize, 0, 0, 0, 0);
+    let mut fresh: Vec<(u64, usize)> = Vec::new();
+    let mut frame_us = [0u64; 2];
+    for frame in 0..FRAMES {
+        for (end, at) in std::mem::take(&mut fresh) {
+            if let Some(t) = live.get_mut(&end).and_then(|all| all.get_mut(at)) {
+                t.sums = Some(sum(t.handle));
+                t.heap = shown(t.handle).heap();
+            }
+        }
+        for t in live.remove(&frame).unwrap_or_default() {
+            in_use -= t.bytes;
+            if let Some(sums) = t.sums.filter(|_| t.heap != 0 && shown(t.handle).heap() != t.heap) {
+                assert!(sum(t.handle) == sums, "a moved texture's texels");
+                checked += 1;
+            }
+            field_names(t.handle, false);
+        }
+        let want = 850.0 + 130.0 * (frame as f64 / 900.0).sin() + 60.0 * (frame as f64 / 170.0).sin();
+        for _ in 0..24 {
+            if in_use as f64 >= want * MB as f64 {
+                break;
+            }
+            let class = match part() {
+                p if p < 0.45 => 0,
+                p if p < 0.75 => 1,
+                p if p < 0.92 => 2,
+                p if p < 0.987 => 3,
+                _ => 4,
+            };
+            let mean = match part() {
+                p if p < 0.12 => 16_000.0,
+                p if p < 0.6 => 1_500.0,
+                _ => 300.0,
+            };
+            let life = (-mean * (1.0 - part()).ln()) as u64 + 5;
+            let (desc, size) = sizes[class];
+            made += 1;
+            for page in memory[..size].chunks_mut(4096) {
+                page[..8].copy_from_slice(&(made as u64).to_le_bytes());
+            }
+            let of = Loaded { texture: made, desc, memory: memory.as_ptr() as usize, size: size as u64, row_prefix_len: 0 };
+            let handle = hand_out_loaded(&of);
+            field_names(handle, true);
+            in_use += size as u64;
+            let all = live.entry(frame + life).or_default();
+            all.push(Shown { handle, heap: 0, bytes: size as u64, sums: None });
+            fresh.push((frame + life, all.len() - 1));
+        }
+        if frame == 600 {
+            let now = host.video_memory().expect("figures")[1];
+            crate::cardmem::ask(Some(now + 300 * MB));
+        }
+        if fast {
+            assert!(crate::cardpack::textures(), "set LEILA_CARD_PACK=1");
+            crate::cardpack::ask_fast();
+        }
+        let began = std::time::Instant::now();
+        run(host, |_| ());
+        frame_us[0] += began.elapsed().as_micros() as u64;
+        frame_us[1] += 1;
+        if frame % 300 == 299 && frame > 1200 {
+            let [heaps, taken] = crate::texheap::bytes().unwrap();
+            let free = (heaps - taken) >> 20;
+            (free_sum, looks, most) = (free_sum + free, looks + 1, free.max(most));
+            if frame % 1200 == 1199 {
+                let card = host.video_memory().expect("figures")[1].saturating_sub(start) >> 20;
+                println!("{} min: heaps {} MB, free in them {free}, the card's use {card} MB", frame / 1200 + 1, heaps >> 20);
+            }
+        }
+    }
+    for t in live.into_values().flatten() {
+        if let Some(sums) = t.sums.filter(|_| t.heap != 0 && shown(t.handle).heap() != t.heap) {
+            assert!(sum(t.handle) == sums, "a moved texture's texels");
+            checked += 1;
+        }
+    }
+    let (done, no_room, stay) = with_mips(|m| (m.compact.done, m.compact.no_room, m.compact.stay));
+    let took = TOOK.each_ref().map(|t| t.load(Relaxed));
+    println!("{} of {} frames at the faster pace, the longest {} us", took[3], took[0], took[4]);
+    assert_eq!(took[3] > 1000, fast);
+    println!(
+        "free on average {} MB, {most} at most; {made} textures made; moved out of {} heaps, {} MB, stopped for want of room {no_room}, left alone {stay:?}; \
+         {checked} moved textures compared whole; {} us a frame on the processor, the longest {} us; {} us a submission",
+        free_sum / looks, done[0], done[1] >> 20, took[1] / took[0].max(1), took[2], frame_us[0] / frame_us[1]
+    );
+    if crate::cardpack::textures() {
+        assert!(checked > 100 && free_sum / looks < 300);
+    }
+    unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
+}
+
+#[test]
+#[ignore = "requires a hardware D3D12 adapter"]
+fn what_the_card_takes_to_copy_a_texture() {
+    let host = host().expect("D3D12 host");
+    run(host, |_| ());
+    for edge in [256u32, 1024, 2048] {
+        let desc = desc(edge);
+        let bytes = noise(7, bytes_of(&desc));
+        let of = Loaded { texture: edge as usize, desc, memory: bytes.as_ptr() as usize, size: bytes.len() as u64, row_prefix_len: 0 };
+        let handle = hand_out_loaded(&of);
+        field_names(handle, true);
+        run(host, |_| ());
+        run(host, |_| ());
+        assert!((0..50).any(|_| {
+            run(host, |_| ());
+            level_image(handle, 0).is_some() && shown(handle).made().is_some()
+        }));
+        let from = shown(handle);
+        let (a, rest) = (from.made().unwrap(), from.rest());
+        let mut b: Option<ID3D12Resource> = None;
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &a.GetDesc(), rest, None, &mut b) }.expect("a texture");
+        let b = &b.unwrap();
+        let time = |copies: usize| {
+            let list = host.new_list().expect("list");
+            let mut list = list;
+            unsafe {
+                list.list.ResourceBarrier(&[
+                    transition(a, rest, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(b, rest, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                for _ in 0..copies {
+                    list.list.CopyResource(b, a);
+                    list.list.ResourceBarrier(&[
+                        transition(b, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        transition(b, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                    ]);
+                }
+                list.list.ResourceBarrier(&[
+                    transition(a, D3D12_RESOURCE_STATE_COPY_SOURCE, rest),
+                    transition(b, D3D12_RESOURCE_STATE_COPY_DEST, rest),
+                ]);
+            }
+            list.close();
+            let began = std::time::Instant::now();
+            host.wait_for_test(&[&list]);
+            began.elapsed().as_secs_f64() * 1e3
+        };
+        time(1);
+        let n = 2048 / (edge as usize / 256);
+        let ms = (time(2 * n) - time(n)) / n as f64;
+        println!("{edge}: {:.2} MB, {ms:.4} ms a copy, {:.3} ms for 4 MB", bytes.len() as f64 / 1e6, ms * 4e6 / bytes.len() as f64);
+    }
 }

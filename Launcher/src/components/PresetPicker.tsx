@@ -1,6 +1,8 @@
 import { Check, Sparkles, TriangleAlert, Undo2 } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
+import { mine as own } from "../i18n/home";
 import { api, Options, PresetInfo, PresetStatus } from "../lib/api";
+import { Asked, MineButton, ReplaceOwn } from "./OwnSettings";
 
 const CUSTOM = "custom";
 
@@ -45,7 +47,8 @@ export function giveUp(p: PresetInfo) {
   return p.givesUp ? `Gives up: ${p.givesUp}` : "";
 }
 
-export function usePresetActions(flush: () => Promise<void>, options: Options, onApplied: (o: Options) => void) {
+export function usePresetActions(flush: () => Promise<void>, options: Options, onApplied: (o: Options) => void, status?: PresetStatus) {
+  const [asked, setAsked] = useState<Asked>();
   const [error, setError] = useState("");
   const [working, setWorking] = useState(false);
   const busy = useRef(false);
@@ -62,11 +65,19 @@ export function usePresetActions(flush: () => Promise<void>, options: Options, o
         setWorking(false);
       });
   };
+  const ask = (name: string, task: () => Promise<Options>, before?: () => void) => {
+    const go = () => { before?.(); run(task); };
+    if (status?.own) setAsked({ name, go });
+    else go();
+  };
   return {
     error,
     working,
     apply: run,
-    pick: (id: string) => run(() => api.presetsApply(id, options)),
+    ask,
+    question: <ReplaceOwn asked={asked} close={() => setAsked(undefined)} />,
+    pick: (p: PresetInfo) => ask(p.name, () => api.presetsApply(p.id, options)),
+    mine: () => run(() => api.presetsMine(options)),
     undo: () => run(() => api.presetsUndo()),
   };
 }
@@ -82,12 +93,13 @@ type Props = {
 
 export function PresetPicker({ options, saved, locked, flush, onApplied, onCustom }: Props) {
   const { list, status, find } = usePresets(options, saved);
-  const { error, working, pick, undo } = usePresetActions(flush, options, onApplied);
+  const { error, working, pick, undo, mine, question } = usePresetActions(flush, options, onApplied, status);
   const custom = status?.current === CUSTOM;
   const before = custom ? find(status?.chosen) : undefined;
 
   return (
     <section className="settings-card glass-card preset-card" data-row="Performance preset" tabIndex={-1}>
+      {question}
       <div className="enhancement-header">
         <h3>Performance preset</h3>
         {status?.canUndo && (
@@ -114,7 +126,7 @@ export function PresetPicker({ options, saved, locked, flush, onApplied, onCusto
               const active = status?.current === p.id;
               const warning = status?.tooSmall?.[p.id];
               return (
-                <button key={p.id} data-row={`preset:${p.id}`} className="preset-item" aria-pressed={active} disabled={locked} aria-disabled={working} onClick={() => pick(p.id)}>
+                <button key={p.id} data-row={`preset:${p.id}`} className="preset-item" aria-pressed={active} disabled={locked} aria-disabled={working} onClick={() => pick(p)}>
                   <span className="preset-head">
                     <strong>{p.name}</strong>
                     {active && <Check size={14} className="preset-check" />}
@@ -142,6 +154,12 @@ export function PresetPicker({ options, saved, locked, flush, onApplied, onCusto
             <span className="preset-text">Opens the settings, where you can change anything you want.</span>
             <span className="preset-for">{custom ? (status?.best && before ? `Leila fitted these settings to this PC, starting from ${before.name}.` : before ? `You are on your own setup, started from ${before.name}.` : "You are on your own setup now.") : "Starts from the preset you have now. Leila shows Custom as soon as you change how the game looks."}</span>
           </button>
+          {status?.mine && (
+            <button data-row="preset:mine" className="preset-item" aria-pressed={false} disabled={locked} aria-disabled={working} onClick={mine}>
+              <span className="preset-head"><strong>{own.title}</strong></span>
+              <span className="preset-text">{own.hint}</span>
+            </button>
+          )}
         </div>
       </div>
     </section>
@@ -150,7 +168,7 @@ export function PresetPicker({ options, saved, locked, flush, onApplied, onCusto
 
 export function PresetQuick({ options, saved, locked, flush, onApplied, onCustom }: Props) {
   const { list, status, find } = usePresets(options, saved);
-  const { error, working, pick, undo } = usePresetActions(flush, options, onApplied);
+  const { error, working, pick, undo, mine, question } = usePresetActions(flush, options, onApplied, status);
   const [over, setOver] = useState("");
   const [focused, setFocused] = useState("");
   const looking = over || focused;
@@ -159,6 +177,7 @@ export function PresetQuick({ options, saved, locked, flush, onApplied, onCustom
   const warning = shown && status?.tooSmall?.[shown.id];
   return (
     <div className="quick-preset" role="group" aria-label="Preset">
+      {question}
       <div className="quick-preset-head">
         <span className="quick-label">
           <Sparkles size={13} />
@@ -176,7 +195,7 @@ export function PresetQuick({ options, saved, locked, flush, onApplied, onCustom
           <div className="quick-preset-list">
             {g.presets.map((p) => (
               <button key={p.id} aria-pressed={status?.current === p.id} disabled={locked} aria-disabled={working} aria-describedby={looking === p.id ? noteId : undefined}
-                onClick={() => pick(p.id)} onMouseEnter={() => setOver(p.id)} onMouseLeave={() => setOver("")}
+                onClick={() => pick(p)} onMouseEnter={() => setOver(p.id)} onMouseLeave={() => setOver("")}
                 onFocus={() => { setFocused(p.id); setOver(""); }} onBlur={() => setFocused("")}>
                 {p.name}
                 {status?.recommended === p.id && <i>Suggested</i>}
@@ -190,6 +209,7 @@ export function PresetQuick({ options, saved, locked, flush, onApplied, onCustom
         <small>Your own setup</small>
         <div className="quick-preset-list">
           <button aria-pressed={status?.current === CUSTOM} disabled={locked} onClick={onCustom} title="Open the settings and change anything you want.">Custom</button>
+          <MineButton status={status} disabled={locked || working} onPick={mine} className="" />
         </div>
       </div>
       <small className="quick-preset-note" id={noteId}>

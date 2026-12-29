@@ -61,6 +61,12 @@ fn not_kept(key: &str) -> bool {
             | "cores_fit"
             | "card_uploads"
             | "upload_order"
+            | "card_pack"
+            | "pc_memory"
+            | "reset_clean"
+            | "save_beside"
+            | "warp_smooth"
+            | "fg_wake"
             | "storage_held"
             | "lists_ahead"
             | "late_unmap"
@@ -80,6 +86,13 @@ fn not_kept(key: &str) -> bool {
             | "long_loads"
             | "effect_wait"
             | "processor"
+            | "texture_scale"
+            | "shadow_detail"
+            | "card_pace"
+            | "menu_rate"
+            | "volume"
+            | "mute_background"
+            | "sound_device"
     )
 }
 
@@ -946,7 +959,7 @@ mod tests {
             assert!(!excluded(def.key), "{} would never be exported", def.key);
         }
         for st in STARTS {
-            assert_eq!(excluded(st.key), matches!(st.key, "stream_budget" | "card_budget"), "{}", st.key);
+            assert_eq!(excluded(st.key), matches!(st.key, "stream_budget" | "card_budget" | "sound_device"), "{}", st.key);
         }
         for m in mouse::CONTROLS {
             assert!(!excluded(m.key), "{} would never be exported", m.key);
@@ -989,7 +1002,7 @@ mod tests {
             file: super::super::file::File::parse(&super::super::file::default_text()),
             opts: SETTINGS
                 .iter()
-                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None, host: None })
+                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, kept: false, title: None, env: None, host: None })
                 .collect(),
             menu: Default::default(),
             manager: None,

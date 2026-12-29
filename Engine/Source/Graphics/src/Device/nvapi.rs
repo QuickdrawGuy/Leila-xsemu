@@ -73,11 +73,9 @@ fn parse_env_bool(value: &str) -> Option<bool> {
 }
 
 pub(crate) fn small_bar_most() -> u64 {
-    static MOST: OnceLock<u64> = OnceLock::new();
-    *MOST.get_or_init(|| match std::env::var("LEILA_CVV_SMALL").ok() {
-        None => crate::cardwindow::small_share(),
-        text => small_bar_bytes(text.as_deref()),
-    })
+    static MOST: OnceLock<Option<u64>> = OnceLock::new();
+    let asked = *MOST.get_or_init(|| std::env::var("LEILA_CVV_SMALL").ok().map(|text| small_bar_bytes(Some(&text))));
+    asked.unwrap_or_else(crate::cardwindow::small_share)
 }
 
 const SMALL_BAR_BYTES: u64 = 64 << 20;

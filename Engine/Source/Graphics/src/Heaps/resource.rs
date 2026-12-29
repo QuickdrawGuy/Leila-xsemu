@@ -1112,6 +1112,7 @@ pub(crate) struct HostTexture {
     cast_viewed: std::sync::atomic::AtomicBool,
     rest: Option<u32>,
     home: Option<crate::evict::Home>,
+    idle: Option<std::sync::Arc<crate::residency::Idle>>,
 }
 
 const NO_LAYOUT: u32 = u32::MAX - 1;
@@ -1522,6 +1523,14 @@ fn hosted_ref_with_twin<'a>(this: This, make: bool, need_twin: bool) -> Option<&
         }
         let mut host = HostTexture::new(texture, layout);
         host.filled = fills(&r.desc);
+        if r.desc.flags & 3 != 0
+            && !host.filled
+            && let Some(pageable) = &pageable
+            && let Some(of) = crate::host::host_if_initialized()
+        {
+            crate::residency::rank_target(&of.device, pageable);
+            host.idle = crate::residency::Idle::of(&of.device, pageable, host.bytes);
+        }
         host.home = pageable.filter(|_| !host.filled).map(|p| crate::evict::Home::new(p, host.bytes));
         if !casts.is_empty() {
             use crate::formatviews::{N, add};
@@ -1827,6 +1836,7 @@ impl HostTexture {
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
             home: None,
+            idle: None,
         }
     }
 
@@ -1878,6 +1888,9 @@ impl HostTexture {
     pub(crate) fn awake(&self) {
         if let Some(home) = &self.home {
             home.awake();
+        }
+        if let Some(idle) = &self.idle {
+            idle.touched();
         }
     }
 
@@ -2282,6 +2295,7 @@ fn host_texture(
             match (made, texture.take()) {
                 (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap) => {
                     pooled.set(true);
+                    crate::poolheap::note(&t);
                     return Ok(Some(t));
                 }
                 (made, _) => {
@@ -2307,7 +2321,12 @@ fn host_texture(
                 return Ok(Some(p.texture));
             }
         }
+        if let Some(placed) = crate::texheap::small::texture(host, device, &plain, &desc1, state, casts) {
+            pooled.set(true);
+            return Ok(Some(placed));
+        }
         let _zone = leila_tracy::zone!("host texture: CreateCommittedResource3");
+        let began = std::time::Instant::now();
         let made = unsafe {
             device.CreateCommittedResource3(
                 &heap,
@@ -2320,6 +2339,7 @@ fn host_texture(
                 &mut texture,
             )
         };
+        note_slow_make(began.elapsed(), &d, texture.as_ref());
         made.map(|()| texture)
     };
     let mut made = make(&casts);
@@ -2364,6 +2384,38 @@ fn host_texture(
             None
         }
     }
+}
+
+const SLOW_MAKE: std::time::Duration = std::time::Duration::from_millis(3);
+
+fn note_slow_make(took: std::time::Duration, d: &ResourceDesc, texture: Option<&windows::Win32::Graphics::Direct3D12::ID3D12Resource>) {
+    static SLOW: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+    if took < SLOW_MAKE {
+        return;
+    }
+    let us = took.as_micros() as u64;
+    let all = SLOW[1].fetch_add(us, std::sync::atomic::Ordering::Relaxed) + us;
+    let count = SLOW[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if count > 200 && !count.is_multiple_of(64) {
+        return;
+    }
+    let bytes = texture.zip(crate::host::host_if_initialized()).map_or(0, |(t, host)| {
+        unsafe { host.device.GetResourceAllocationInfo(0, &[t.GetDesc()]).SizeInBytes }
+    });
+    let thread = std::thread::current();
+    tracing::info!(
+        "host texture: a creation call of its own took {:.1} ms on thread \"{}\": {}x{} f{} flags {:#x}, {} KiB; {count} over {} ms \
+         since the start, {} ms in all",
+        us as f64 / 1e3,
+        thread.name().unwrap_or("of the title"),
+        d.width,
+        d.height,
+        d.format,
+        d.flags,
+        bytes >> 10,
+        SLOW_MAKE.as_millis(),
+        all / 1000,
+    );
 }
 
 type HostMade = (
@@ -2517,6 +2569,12 @@ impl Drop for Resource {
         }
         if let Some(made) = made {
             let twin = made.twin();
+            if !fills(&self.desc) {
+                crate::afterreset::released(&made.copy.texture);
+                if let Some(twin) = &twin {
+                    crate::afterreset::released(&twin.colour.texture);
+                }
+            }
             crate::host::retire(made.copy);
             if let Some(twin) = twin {
                 crate::host::retire(twin);

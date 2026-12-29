@@ -19,6 +19,7 @@ const HIDDEN = hidden as Record<string, string>;
 const PLACES: Entry[] = [
   { title: "Play", kind: "Page", path: ["Play"], words: "home start page launch run game", target: { to: "play" } },
   { title: "Ready for your PC", kind: "Page", path: ["Play"], hint: "One click for the settings that fit this PC, and what needs a look.", words: "best for this pc best settings optimal recommended auto detect smoother balanced better picture best picture first question too slow how did it run make game faster make it run better", target: { to: "play", row: "Ready for your PC" } },
+  { title: "Fits your card", kind: "Page", path: ["Play"], hint: "Shows whether the settings you picked should fit into your graphics card's memory.", words: "vram video memory light too much out of memory 6 gb 8 gb heavy settings slow 3 fps", target: { to: "play", row: "Fits your card" } },
   { title: "Quick settings", kind: "Page", path: ["Play"], hint: "The most used settings on the first page.", target: { to: "play", row: "Quick settings" } },
   { title: "On now", kind: "Page", path: ["Play"], hint: "What the game starts with.", words: "active current status", target: { to: "play", row: "On now" } },
   { title: "Common issues", kind: "Page", path: ["Play"], hint: "The problems players ask about most.", words: "problem bug error trouble", target: { to: "play", row: "Common issues" } },
@@ -26,8 +27,20 @@ const PLACES: Entry[] = [
   { title: "Add or change your build", kind: "Page", path: ["Library"], hint: "The folder with the game files.", words: "game folder path exe locate install my game directory", target: { to: "library", row: "build" } },
   { title: "Install directory", kind: "Page", path: ["Library"], hint: "Where Leila keeps its files, saves and logs.", words: "folder move drive location", target: { to: "library", row: "Install directory" } },
   { title: "Check this PC", kind: "Page", path: ["Library", "Prerequisites"], hint: "Looks at the runtime, memory, page file and storage.", words: "requirements prerequisites system specs can i run test runtime vcredist visual c++ directx ssd ram", target: { to: "check" } },
+  { title: "Start without this window", kind: "Page", path: ["Library"], hint: "Starts the game straight away, with your settings, save backup and checks.", words: "shortcut desktop steam launch option direct start skip launcher", target: { to: "library", row: "Start without this window" } },
   { title: "Community", kind: "Page", path: ["Library"], hint: "News, help and bug reports.", words: "discord github twitter x news support report bug contact update download", target: { to: "library", row: "Community" } },
   { title: "Credits and licences", kind: "Page", path: ["Library", "Community"], hint: "Who made Leila, and the licence of Intel XeSS.", words: "credits team founder developers authors about license legal intel xess gpl", target: { to: "credits" } },
+  { title: "Workshop", kind: "Page", path: ["Workshop"], hint: "Mods, menus, saves and settings from players, added with one click.", words: "mods saves menus download trainer community store addons install mod", target: { to: "workshop" } },
+  { title: "Download mods", kind: "Page", path: ["Workshop", "Mods"], words: "mod modding asi dll script addon install", target: { to: "workshop", row: "mod" } },
+  { title: "Download mod menus", kind: "Page", path: ["Workshop", "Mod menus"], words: "trainer cheats menu install", target: { to: "workshop", row: "menu" } },
+  { title: "Download saves", kind: "Page", path: ["Workshop", "Saves"], words: "saved game savegame progress completed 100 percent", target: { to: "workshop", row: "save" } },
+  { title: "Download settings", kind: "Page", path: ["Workshop", "Settings"], words: "preset config from players", target: { to: "workshop", row: "preset" } },
+  { title: "Download controls", kind: "Page", path: ["Workshop", "Controls"], words: "layout bindings from players", target: { to: "workshop", row: "controls" } },
+  { title: "Installed mods", kind: "Page", path: ["Workshop"], hint: "Turn them on or off, or delete them.", words: "my mods remove delete disable uninstall mod", target: { to: "workshop", row: "installed" } },
+  { title: "Liked in the Workshop", kind: "Page", path: ["Workshop"], words: "favourites favorites hearts saved for later", target: { to: "workshop", row: "liked" } },
+  { title: "Add your own", kind: "Page", path: ["Workshop"], hint: "A mod or a save from this PC.", words: "upload submit send share publish own custom discord file import zip asi dll load mod save", target: { to: "workshop", row: "own-file" } },
+  { title: "Get yours in the launcher", kind: "Page", path: ["Workshop"], hint: "Post your mod, save or preset on our Discord.", words: "upload submit send share publish own custom discord forum leila-workshop mod save preset", target: { to: "workshop", row: "get-yours" } },
+  { title: "All mods", kind: "Page", path: ["Workshop"], hint: "Off starts the game without any mod.", words: "disable every mod vanilla safe mode turn off mods", target: { to: "workshop", row: "All mods" } },
   { title: "Settings", kind: "Page", path: ["Settings"], words: "options configuration", target: { to: "settings", tab: "preset" } },
   { title: "Controls", kind: "Page", path: ["Controls"], hint: "Change any key or button.", words: "keybinds key bindings keybindings remap rebind binds hotkeys keyboard mouse controller gamepad buttons layout", target: { to: "controls" } },
   { title: "Swap or invert the sticks", kind: "Page", path: ["Controls", "Controller"], words: "swap sticks invert left right stick axis southpaw lefty inverted look controller", target: { to: "controls", pad: true, row: "sticks" } },
@@ -45,7 +58,7 @@ const FIRST: Record<string, string[]> = {
   raytracing: ["Higher ray tracing quality", "Full-detail reflections (max ray tracing)", "DLSS Ray Reconstruction"],
   smoother: ["Ready for your PC", "Performance preset", "Frame generation"],
   "more fps": ["Performance preset", "Ready for your PC"],
-  volume: ["Controller speaker volume", "Room echo"],
+  volume: ["Volume", "Controller speaker volume", "Room echo"],
 };
 
 const TAB_WORDS: Record<string, string> = {
@@ -92,6 +105,7 @@ export function buildIndex({ presets, fixes, gpu }: { presets: PresetInfo[]; fix
     ...settings(),
     ...presets.map((p): Entry => ({ title: p.name, kind: "Preset", path: ["Settings", tabName("preset")], hint: p.description, text: `${p.forWhom} ${p.givesUp}`, words: "preset", target: { to: "settings", tab: "preset", row: `preset:${p.id}` } })),
     { title: "Custom", kind: "Preset", path: ["Settings", tabName("preset")], words: "preset own setup", target: { to: "settings", tab: "preset", row: "preset:custom" } },
+    { title: "My settings", kind: "Preset", path: ["Settings", tabName("preset")], hint: "Brings back the last settings you made yourself.", words: "own old settings back restore lost undo preset custom", target: { to: "settings", tab: "preset", row: "preset:custom" } },
     ...FIX_GROUPS.flatMap((g) => Object.entries(g.fixes).filter(([id]) => fixes.some((f) => f.switch === id)).map(([id, f]): Entry => ({
       title: f.title, kind: "Fix", path: ["Fixes", g.name], hint: f.text, text: f.cost, words: "fix", target: { to: "fix", id },
     }))),

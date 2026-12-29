@@ -89,10 +89,98 @@ pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
     wrap_with(mode, dll, name, address)
 }
 
+fn film_black() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !leila_core::switch::off("LEILA_FILM_BLACK");
+        tracing::info!(on, "Bink movies: new pictures start black (LEILA_FILM_BLACK)");
+        on
+    })
+}
+
+const REGISTER: &str = "BinkRegisterFrameBuffers";
+static REGISTER_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Plane {
+    at: *mut u8,
+    allocate: u32,
+    pitch: u32,
+}
+
+#[repr(C)]
+struct Pictures {
+    count: u32,
+    luma_width: u32,
+    luma_height: u32,
+    chroma_width: u32,
+    chroma_height: u32,
+    now: u32,
+    sets: [[Plane; 5]; 3],
+}
+const _: () = assert!(std::mem::offset_of!(Pictures, sets) == 24 && size_of::<Pictures>() == 24 + 3 * 80);
+
+fn black_planes(p: &Pictures) -> Vec<(*mut u8, usize, u8)> {
+    let sides = [p.luma_width, p.luma_height, p.chroma_width, p.chroma_height];
+    let sets = p.sets.iter().take(p.count as usize);
+    if p.count as usize > p.sets.len()
+        || sides.iter().any(|&s| s == 0 || s > 8192)
+        || sets.clone().any(|set| set[4].allocate != 0)
+    {
+        return Vec::new();
+    }
+    let kinds = [
+        (p.luma_width, p.luma_height, 16),
+        (p.chroma_width, p.chroma_height, 128),
+        (p.chroma_width, p.chroma_height, 128),
+        (p.luma_width, p.luma_height, 255),
+    ];
+    sets.flat_map(|set| set.iter().zip(kinds))
+        .filter(|(plane, (width, ..))| {
+            plane.allocate != 0 && !plane.at.is_null() && (*width..=4 * 8192).contains(&plane.pitch)
+        })
+        .map(|(plane, (width, height, byte))| {
+            (plane.at, plane.pitch as usize * (height as usize - 1) + width as usize, byte)
+        })
+        .collect()
+}
+
+fn writable(at: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery};
+    let end = at.saturating_add(len);
+    let mut from = at;
+    while from < end {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        let known = unsafe { VirtualQuery(from as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
+        if !known || info.State != MEM_COMMIT || info.Protect & 0x1ff & !0x400 != PAGE_READWRITE || info.RegionSize == 0 {
+            return false;
+        }
+        from = info.BaseAddress as usize + info.RegionSize;
+    }
+    true
+}
+
+extern "system" fn register(movie: *mut Movie, pictures: usize, b: usize, c: usize) -> usize {
+    if let Some(p) = unsafe { (pictures as *const Pictures).as_ref() } {
+        for (at, len, byte) in black_planes(p) {
+            if writable(at as usize, len) {
+                unsafe { std::ptr::write_bytes(at, byte, len) };
+            }
+        }
+    }
+    let original: Export = unsafe { std::mem::transmute(REGISTER_ORIGINAL.load(Ordering::Acquire)) };
+    original(movie, pictures, b, c)
+}
+
 fn wrap_with(mode: Mode, dll: &str, name: &str, address: usize) -> usize {
     let is_bink = dll
         .get(..4)
         .is_some_and(|start| start.eq_ignore_ascii_case("bink"));
+    if is_bink && name == REGISTER && address != 0 && film_black() {
+        let first = REGISTER_ORIGINAL.compare_exchange(0, address, Ordering::AcqRel, Ordering::Acquire);
+        return if first.is_ok() || first == Err(address) { register as *const () as usize } else { address };
+    }
     if mode == Mode::Off || !is_bink || address == 0 {
         return address;
     }
@@ -218,6 +306,42 @@ mod tests {
         assert_eq!(mode("all"), Mode::All);
         assert_eq!(mode(" ALL "), Mode::All);
         assert_eq!(mode("yes"), Mode::Off);
+    }
+
+    #[test]
+    fn new_pictures_are_filled_with_video_black_line_by_line() {
+        let mut memory = vec![7u8; 4096];
+        let at = memory.as_mut_ptr();
+        let none = Plane { at: std::ptr::null_mut(), allocate: 0, pitch: 0 };
+        let plane = |from: usize, pitch| Plane { at: unsafe { at.add(from) }, allocate: 1, pitch };
+        let mut p = Pictures {
+            count: 1,
+            luma_width: 32,
+            luma_height: 4,
+            chroma_width: 16,
+            chroma_height: 2,
+            now: 0,
+            sets: [[plane(0, 64), plane(256, 16), plane(512, 16), plane(1024, 64), none], [none; 5], [none; 5]],
+        };
+        extern "system" fn dll(_: *mut Movie, _: usize, _: usize, _: usize) -> usize {
+            5
+        }
+        REGISTER_ORIGINAL.store(dll as *const () as usize, Ordering::Release);
+        assert_eq!(register(std::ptr::null_mut(), &p as *const _ as usize, 0, 0), 5);
+        assert_eq!(register(std::ptr::null_mut(), 0, 0, 0), 5, "no pictures: the DLL's to answer");
+        for (from, len, byte) in [(0, 3 * 64 + 32, 16), (256, 32, 128), (512, 32, 128), (1024, 224, 255)] {
+            assert!(memory[from..from + len].iter().all(|&b| b == byte), "{from}");
+            assert_eq!(memory[from + len], 7, "nothing past the picture's last line");
+        }
+
+        p.sets[0][4] = p.sets[0][0];
+        assert!(black_planes(&p).is_empty());
+        p.sets[0][4] = none;
+        p.count = 4;
+        assert!(black_planes(&p).is_empty());
+        p.count = 1;
+        p.sets[0][0].pitch = 8;
+        assert_eq!(black_planes(&p).len(), 3);
     }
 
     static CALLS: AtomicUsize = AtomicUsize::new(0);

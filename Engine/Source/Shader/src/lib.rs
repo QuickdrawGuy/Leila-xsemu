@@ -66,6 +66,7 @@ pub fn sources() -> &'static [&'static str] {
         "emit/bitcode/opt/waterfall.rs",
         "emit/bitcode/opt/waterfall/register.rs",
         "emit/bitcode/opt/place.rs",
+        "emit/bitcode/ahead.rs",
         "emit/by_hash.rs",
         "emit/container.rs",
         "emit/halves.rs",

@@ -8,6 +8,8 @@ pub mod cardpick;
 pub mod compare;
 #[path = "Memory/carduploads.rs"]
 mod carduploads;
+#[path = "Memory/cardhome.rs"]
+mod cardhome;
 #[path = "Memory/cardwindow.rs"]
 mod cardwindow;
 #[path = "Submission/submitahead.rs"]
@@ -64,14 +66,24 @@ mod made;
 mod heaps;
 #[path = "Heaps/sparse.rs"]
 mod sparse;
-#[path = "Memory/cardmem.rs"]
+#[path = "Memory/cardmem/cardmem.rs"]
 pub mod cardmem;
+#[path = "Memory/cardpace.rs"]
+pub mod cardpace;
+#[path = "Memory/cardpack.rs"]
+mod cardpack;
+#[path = "Memory/cardrest.rs"]
+mod cardrest;
 #[path = "Memory/cardroom.rs"]
 mod cardroom;
+#[path = "Memory/cardslow.rs"]
+mod cardslow;
 #[path = "Memory/hostmem.rs"]
 mod hostmem;
 #[path = "Heaps/poolheap.rs"]
 mod poolheap;
+#[path = "Device/afterreset.rs"]
+pub mod afterreset;
 #[path = "Heaps/placedrt.rs"]
 mod placedrt;
 #[path = "Heaps/ownedslab.rs"]
@@ -132,6 +144,8 @@ pub mod mfg;
 mod mip_bias;
 #[path = "FrameGeneration/slfg/slfg.rs"]
 pub mod slfg;
+#[path = "RayTracing/smooth_reflections/smooth_reflections.rs"]
+pub mod smooth_reflections;
 #[path = "Upscaling/ffx.rs"]
 pub mod ffx;
 #[path = "Upscaling/fsr.rs"]
@@ -140,6 +154,8 @@ pub mod fsr;
 pub mod xess;
 #[path = "FrameGeneration/xefg/xefg.rs"]
 mod xefg;
+#[path = "FrameGeneration/fgwake.rs"]
+mod fgwake;
 #[path = "FrameGeneration/fsrfg.rs"]
 mod fsrfg;
 #[path = "FrameGeneration/fsrmulti.rs"]
@@ -237,6 +253,8 @@ mod primitive;
 pub mod query;
 #[path = "Submission/queue.rs"]
 pub mod queue;
+#[path = "Submission/rank.rs"]
+pub mod rank;
 #[path = "Submission/queues.rs"]
 mod queues;
 #[path = "Pacing/reflex.rs"]
@@ -304,10 +322,14 @@ mod texlevels;
 mod tdr;
 #[path = "Profiling/traffic.rs"]
 mod traffic;
+#[path = "Submission/lightwaits.rs"]
+mod lightwaits;
 #[path = "Submission/listahead.rs"]
 mod listahead;
 #[path = "Draw/nativedraws.rs"]
 pub mod nativedraws;
+#[path = "Submission/nativerecord.rs"]
+mod nativerecord;
 #[path = "Submission/listbinds.rs"]
 mod listbinds;
 #[path = "Draw/meshlean/meshlean.rs"]
@@ -350,7 +372,7 @@ pub use host::{
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use pipeline::host::shadow_coverage_offered;
 pub use cardwindow::hint as card_way_hint;
-pub use host::{card_writes_offered, full_window_helps, nvidia_card, radeon_card};
+pub use host::{card_writes_offered, full_window_helps, nvidia_card, radeon_card, whole_card_written};
 pub use latewarp::file_found as frame_warp_file;
 pub use sparse::geometry_whole_offered;
 pub use rt::{allow_no_ray_tracing, host_inline_rt, inline_rt_switched_off, turn_off_inline_rt};

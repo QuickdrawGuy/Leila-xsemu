@@ -214,6 +214,7 @@ pub(crate) fn line(frames: f64) {
     let frames = frames.max(1.0);
     let s = STATS.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames);
     crate::waits::line(frames);
+    crate::host::joined::line(frames);
     if clock_log() {
         let ended: Vec<String> = SENTS
             .iter()

@@ -55,7 +55,7 @@ pub(super) fn serve(request: &Request, into: Option<&super::Destination>) -> Res
         if there {
             return Ok(size);
         }
-        let wrote = decode(request, out)?;
+        let wrote = leila_gpu::rank::low(|| decode(request, out))?;
         whole = wrote == size;
         Ok(wrote)
     })?;

@@ -8,6 +8,7 @@ import { Credits } from "./components/Credits";
 import { PcPicker } from "./components/PcPicker";
 import { Dialog, Problem } from "./components/Dialog";
 import { Prerequisites } from "./components/Prerequisites";
+import { ReportDialog } from "./components/ReportDialog";
 import { SearchBar } from "./components/SearchBar";
 import { Screen, SideRail } from "./components/SideRail";
 import { TitleBar } from "./components/TitleBar";
@@ -24,6 +25,7 @@ import type { Target } from "./lib/issues";
 import { Jump, useJump } from "./lib/reveal";
 
 const Controls = lazy(() => import("./screens/Controls"));
+const Workshop = lazy(() => import("./screens/Workshop"));
 
 export default function App() {
   const [selectedTheme, setTheme] = useState<Theme>();
@@ -56,6 +58,7 @@ export default function App() {
   const [prereqs, setPrereqs] = useState(false);
   const [tips, setTips] = useState(0);
   const [credits, setCredits] = useState(false);
+  const [reporting, setReporting] = useState(false);
   const [closing, setClosing] = useState<"stop" | "close" | null>(null);
   const [ending, setEnding] = useState(false);
   const [asking, setAsking] = useState<"question" | "waiting" | null>(null);
@@ -82,7 +85,15 @@ export default function App() {
     });
   };
 
-  const refresh = useCallback(() => api.state().then(setView), []);
+  const refresh = useCallback(() => {
+    const before = revision.current;
+    return api.state().then((next) => setView((now) => (now && before !== revision.current ? { ...next, config: { ...next.config, options: now.config.options } } : next)));
+  }, []);
+
+  const workshopChanged = useCallback(() => {
+    revision.current++;
+    saving.current = saving.current.catch(() => {}).then(refresh).catch(() => {});
+  }, [refresh]);
 
   const countTips = useCallback((checks: Check[]) => setTips(checks.filter(c => !c.ok && !c.required && !["dlss", "ram-advice"].includes(c.id)).length), []);
   useEffect(() => {
@@ -90,12 +101,9 @@ export default function App() {
   }, [prereqs, countTips, view?.config.gameDir, view?.config.installDir]);
 
   useEffect(() => {
-    refresh();
-    api.report().then(setReport);
-    const offs = [
-      onProgress(setProgress),
-      onMode((mode) => setView((v) => v && { ...v, mode })),
-      onStatus((s) => {
+    let heard = false;
+    const hear = (s: Status) => {
+        heard = true;
         if (s.code === "permission") {
           setAsking("question");
           setStatus({ state: "preparing", message: "Waiting for your answer" });
@@ -108,7 +116,16 @@ export default function App() {
           refresh();
           api.report().then(setReport);
         }
-      }),
+    };
+    api.state().then((next) => {
+      setView(next);
+      if (next.status && next.status.state !== "idle" && !heard) hear(next.status);
+    });
+    api.report().then(setReport);
+    const offs = [
+      onProgress(setProgress),
+      onMode((mode) => setView((v) => v && { ...v, mode })),
+      onStatus(hear),
     ];
     const block = (e: MouseEvent) => e.preventDefault();
     document.addEventListener("contextmenu", block, true);
@@ -164,9 +181,10 @@ export default function App() {
     const dir = await open({ directory: true, title: "Choose the folder with the game files and the exe" });
     if (typeof dir !== "string") return;
     try {
-      setView(await api.setGameDir(dir));
+      const [next, found] = await api.setGameDir(dir);
+      setView(next);
       setAddBuild(false);
-      setNotice("Build added. You're ready to launch.");
+      setNotice(found ? `The game is in ${found}, so Leila uses that folder.` : "Build added. You're ready to launch.");
     } catch (e) {
       setBuildError(String(e));
     }
@@ -343,12 +361,14 @@ export default function App() {
       case "settings": return setScreen("settings", target.tab, target.row);
       case "help": return setScreen("help", undefined, target.topic);
       case "play":
-      case "library": return setScreen(target.to, undefined, target.row);
+      case "library":
+      case "workshop": return setScreen(target.to, undefined, target.row);
       case "controls": return setScreen("controls", undefined, target.row, target.pad);
       case "fixes": return setScreen("fixes");
       case "theme": return setJump({ ...jump, row: "Launcher theme" });
       case "credits": return setCredits(true);
       case "check": return setPrereqs(true);
+      case "report": return setReporting(true);
       case "driver": return void api.fix("driver").catch(e => setProblem(String(e)));
     }
   };
@@ -390,7 +410,7 @@ export default function App() {
       await saving.current;
       presetApplied(await api.presetsReset());
       await saving.current;
-      setNotice("Options reset for this PC. Undo under Preset brings most of the old ones back.");
+      setNotice("Options reset for this PC. If you had made your own, they are kept as My settings under Preset.");
     } catch (e) {
       setProblem(String(e));
     }
@@ -448,7 +468,13 @@ export default function App() {
                       onReset={() => void resetFixes()}
                     />
                   ) : screen === "help" ? (
-                    <Help onOpen={() => openFolder("logs")} onCopy={() => void diagnostics()} onCheck={() => setPrereqs(true)} />
+                    <Help onOpen={() => openFolder("logs")} onCopy={() => void diagnostics()} onCheck={() => setPrereqs(true)} onReport={() => setReporting(true)} />
+                  ) : screen === "workshop" ? (
+                    <Suspense fallback={<p className="page muted">Loading the Workshop…</p>}>
+                      <Workshop jump={jump} locked={status.state === "running" || status.state === "preparing"} onNotice={setNotice} onProblem={setProblem} flush={flush} onChanged={workshopChanged}
+                        told={view.config.dismissed.includes("workshop-own-file")}
+                        onTold={() => setView((v) => v && { ...v, config: { ...v.config, dismissed: [...v.config.dismissed, "workshop-own-file"] } })} />
+                    </Suspense>
                   ) : screen === "library" ? (
                     <Library
                       view={view}
@@ -462,6 +488,8 @@ export default function App() {
                       onPrerequisites={() => setPrereqs(true)}
                       onCredits={() => setCredits(true)}
                       onOpen={openFolder}
+                      onNotice={setNotice}
+                      onProblem={setProblem}
                     />
                   ) : (
                     <Settings
@@ -481,6 +509,7 @@ export default function App() {
                       flush={flush}
                       locked={status.state === "running" || status.state === "preparing"}
                       onCopy={() => void diagnostics()}
+                      onReport={() => setReporting(true)}
                       onOpen={openFolder}
                       onCredits={() => setCredits(true)}
                       onDirectory={() => void pickDirectory()}
@@ -557,6 +586,7 @@ export default function App() {
             </div>
           </Dialog>
         )}
+        {reporting && <ReportDialog onClose={() => setReporting(false)} />}
         {credits && <Credits onClose={() => setCredits(false)} />}
         {moveTo && (
           <Dialog title="Change install folder" onClose={() => !moving && setMoveTo(null)}>

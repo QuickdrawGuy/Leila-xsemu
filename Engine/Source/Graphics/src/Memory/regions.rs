@@ -1021,7 +1021,7 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
     let end = base.saturating_add(len);
     let mut changed = false;
     if (kind, flags, protect) == POOL {
-        POOL_PLACEMENTS.fetch_add(1, Relaxed);
+        crate::afterreset::placed(POOL_PLACEMENTS.fetch_add(1, Relaxed) + 1);
         let held = owned.map.range(..=base).next_back().is_some_and(|(_, v)| end <= v.0);
         if !held {
             let gone: Vec<(usize, usize)> =

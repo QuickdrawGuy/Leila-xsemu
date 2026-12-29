@@ -22,6 +22,11 @@ pub(crate) fn image_size(base: usize) -> usize {
     }
 }
 
+pub fn title_stack(id: u32) -> Vec<String> {
+    let title = main_image().map_or(0..0, |base| base..base + image_size(base));
+    leila_loader::stack_of(id, title)
+}
+
 static IMAGE_PATHS: Mutex<Vec<(usize, PathBuf)>> = Mutex::new(Vec::new());
 
 pub fn set_image_path(base: usize, path: &Path) {

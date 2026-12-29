@@ -158,6 +158,7 @@ fn localize_start_reason(why: &str) -> &str {
         "none of DLSS, FSR, DittoSR or XeSS is there, or no hook of the title's frame reset" => {
             "setting.start_reason.no_upscaler_or_reset"
         }
+        super::NO_ROOM => "setting.start_reason.no_room",
         "the title's reflections are set up once, at the start" => "setting.start_reason.raw_reflections",
         _ => return why,
     };

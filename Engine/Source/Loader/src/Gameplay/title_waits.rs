@@ -111,7 +111,7 @@ pub(crate) unsafe fn answer(info: *mut EXCEPTION_POINTERS) -> bool {
 }
 
 pub unsafe fn wait_at_title_breaks(known: bool, base: usize) {
-    if !known || !leila_core::switch::on("LEILA_TITLE_WAITS") {
+    if !known || leila_core::switch::off("LEILA_TITLE_WAITS") {
         return;
     }
     for (rva, code) in [POOL_BREAK, POOL_READ, CONTEXT_BREAK, CONTEXT_READ] {

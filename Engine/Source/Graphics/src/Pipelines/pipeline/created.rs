@@ -148,6 +148,7 @@ pub(crate) fn note_drawn(key: &str) {
     let noted = noted.get_or_insert_with(Noted::default);
     if noted.drawn.insert(key.to_owned()) {
         noted.fresh_drawn.push(key.to_owned());
+        crate::cardroom::pipeline_used();
     }
 }
 
@@ -168,6 +169,7 @@ pub(crate) fn note_dispatched(key: &str) {
     let noted = noted.get_or_insert_with(Noted::default);
     if noted.dispatched.insert(key.to_owned()) {
         noted.fresh_dispatched.push(key.to_owned());
+        crate::cardroom::pipeline_used();
     }
 }
 

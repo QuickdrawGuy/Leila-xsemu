@@ -5,6 +5,7 @@ import { api, CardState, Check, EnhancementPanel, Options, Progress, Report, Vie
 import { barText } from "../lib/bar";
 import type { Target } from "../lib/issues";
 import { BestForPc } from "./BestForPc";
+import { CardFitLine } from "./CardFit";
 import { FastChoices } from "./FastChoices";
 
 type Act = { label: string; go?: Target; fix?: string };
@@ -45,6 +46,7 @@ export function Important({ onPresetApplied, onRated, progress, children, ...sha
     <section className="important panel" aria-labelledby="important-title" data-row={t.title} tabIndex={-1}>
       <h2 id="important-title">{t.title}</h2>
       <BestForPc view={view} locked={locked} flush={flush} onApplied={onPresetApplied} onRated={onRated} onGo={onGo} />
+      <CardFitLine view={view} locked={locked} flush={flush} onApplied={onPresetApplied} />
       <FastChoices {...shared} />
       {!locked && <Checks view={view} vendor={shared.report?.specs.gpu?.vendor} progress={progress} flush={flush} onGo={onGo}>{children}</Checks>}
     </section>

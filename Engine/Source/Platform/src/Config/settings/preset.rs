@@ -105,7 +105,7 @@ mod tests {
     use leila_game::settings::{SETTINGS, Setting};
 
     fn opt(def: &'static Setting) -> Opt {
-        Opt { def, wanted: None, running: None, queued: None, title: None, host: None, env: None }
+        Opt { def, wanted: None, running: None, queued: None, kept: false, title: None, host: None, env: None }
     }
 
     fn opts() -> Vec<Opt> {

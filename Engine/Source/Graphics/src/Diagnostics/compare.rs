@@ -236,7 +236,10 @@ pub(crate) fn line(arm: Option<usize>, ms: f64, draws: f64, idle: Option<f64>, n
         tracing::info!("compare (LEILA_COMPARE={}): the part does nothing on this PC", part.word);
         Status::Nothing
     } else {
-        let configured = !part.switch.is_empty() && leila_core::switch::on(part.switch);
+        let configured = match part.word {
+            "uploads" => crate::carduploads::configured(),
+            _ => !part.switch.is_empty() && leila_core::switch::on(part.switch),
+        };
         let r = state.tally.result(part, configured);
         let idle = (!state.tally.idle.is_empty()).then(|| mean_of(&state.tally.idle).0);
         let line = said(part, r, state.tally.counted(), idle, &pc());

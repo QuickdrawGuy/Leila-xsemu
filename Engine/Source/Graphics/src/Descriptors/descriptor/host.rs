@@ -461,6 +461,12 @@ impl HostHeap {
             u64::from(step),
             sampler,
         ));
+        let beside = (!sampler && null != 0)
+            .then(|| {
+                crate::cardwindow::reserve(host);
+                crate::cardrest::tables(host, size)
+            })
+            .flatten();
         let mut small_bar = Vec::new();
         let mut table = |what: &'static str| {
             (!sampler)
@@ -485,16 +491,20 @@ impl HostHeap {
                 })
                 .flatten()
         };
-        let strides = table("element strides by view heap slot");
-        let shifts = table("raw view shifts by view heap slot");
+        let apart = beside.is_none();
+        let (strides, shifts) = match beside {
+            Some([strides, shifts]) => (Some(strides), Some(shifts)),
+            None => (table("element strides by view heap slot"), table("raw view shifts by view heap slot")),
+        };
         let up = |table: &Option<(ID3D12Resource, u64, usize)>, what: &str| {
             let bytes = u64::from(leila_shader::emit::SLOT_STRIDES_COUNT) * 4;
-            table.as_ref().and_then(|(source, ..)| crate::cardtable::make(host, source, bytes, what))
+            table.as_ref().filter(|_| apart).and_then(|(source, ..)| crate::cardtable::make(host, source, bytes, what))
         };
         let strides_up = up(&strides, "element strides by view heap slot");
         let shifts_up = up(&shifts, "raw view shifts by view heap slot");
         let shifts = shifts.map(|(buffer, gpu, data)| {
-            let mut shifts = Shifts::new(data as *mut u32);
+            let slots = if apart { leila_shader::emit::SLOT_STRIDES_COUNT } else { size };
+            let mut shifts = Shifts::new(data as *mut u32, slots);
             shifts.up = shifts_up;
             (buffer, gpu, std::sync::Arc::new(shifts))
         });
@@ -1118,6 +1128,17 @@ impl HostHeap {
         self.count
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_store(&self, which: usize, value: u32) -> u32 {
+        let strides = self.strides.as_ref().expect("a table").2 as *mut u32;
+        let table = [strides, self.shifts.as_ref().expect("a table").2.card][which];
+        let last = leila_shader::emit::view_heap_limit();
+        for slot in [0, 777, last] {
+            unsafe { table.add(slot as usize).write_volatile(value + which as u32) };
+        }
+        last
+    }
+
     pub(crate) fn strides_gpu(&self) -> Option<u64> {
         self.strides_up.as_ref().map(|t| unsafe { t.card.GetGPUVirtualAddress() }).or(self.strides.as_ref().map(|s| s.1))
     }
@@ -1199,6 +1220,29 @@ impl HostHeap {
         }
         self.unmake(index);
         true
+    }
+
+    pub(crate) fn let_go_ended(&self, ended: &dyn Fn(&ID3D12Resource) -> bool) -> Vec<u32> {
+        use windows::core::Interface;
+        let title = (self.count as usize).min(self.kept.len()).min(self.dynamic_base as usize);
+        let kept = |index: usize| self.kept[index].lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut gone = Vec::new();
+        for index in 0..title {
+            let Some(shown) = kept(index).filter(|t| ended(t)) else { continue };
+            let slot = index as u32;
+            let _stripe = self.made_locks[self.stripes.at(slot)].0.lock().unwrap_or_else(|e| e.into_inner());
+            if kept(index).is_none_or(|t| t.as_raw() != shown.as_raw()) {
+                continue;
+            }
+            self.unmake(slot);
+            if self.keeps(slot) {
+                null_view(self.cpu(slot));
+                self.null_kind[index].store(NULL_KIND_DEFAULT_SRV, std::sync::atomic::Ordering::Relaxed);
+                self.keep(slot, None);
+            }
+            gone.push(slot);
+        }
+        gone
     }
 
     pub(crate) fn keeps(&self, index: u32) -> bool {
@@ -2232,8 +2276,8 @@ unsafe impl Sync for Shifts {}
 static SHIFTS_SET: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 impl Shifts {
-    fn new(card: *mut u32) -> Self {
-        let held = (0..leila_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
+    fn new(card: *mut u32, slots: u32) -> Self {
+        let held = (0..slots).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
         Self { card, held, up: None }
     }
 }
@@ -4831,6 +4875,29 @@ mod tests {
             assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 16, 0, true, 4096, uav));
             assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 0, 16, 16, false, 4096, uav));
         }
+    }
+
+    #[test]
+    fn slots_let_go_of_what_is_over_and_of_nothing_else() {
+        use windows::core::Interface;
+        let Some(host) = host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        let heap = HostHeap::new(false, 64).expect("a host view heap");
+        let buffer = || host.owned_title_buffer(1 << 16, None).expect("a buffer");
+        let (old, live) = (buffer(), buffer());
+        heap.keep(3, Some(old.clone()));
+        heap.keep(9, Some(old.clone()));
+        heap.keep(5, Some(live.clone()));
+        heap.made[3].store(7, std::sync::atomic::Ordering::Relaxed);
+        let before = crate::host::references(&old);
+        assert_eq!(heap.let_go_ended(&|t| t.as_raw() == old.as_raw()), [3, 9]);
+        assert!(!heap.keeps(3) && !heap.keeps(9) && heap.keeps(5));
+        assert_eq!(heap.made[3].load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(heap.let_go_ended(&|t| t.as_raw() == old.as_raw()).is_empty());
+        assert!(crate::host::references(&old) <= before);
+        drop(live);
     }
 
     #[test]

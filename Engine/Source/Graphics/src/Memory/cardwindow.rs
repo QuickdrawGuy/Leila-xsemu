@@ -83,19 +83,29 @@ pub(crate) fn on() -> bool {
     (asked() != Ask::Off) != crate::flip::on(crate::flip::CARD_WINDOW)
 }
 
+pub(crate) fn first() -> bool {
+    static FIRST: OnceLock<bool> = OnceLock::new();
+    wanted()
+        && *FIRST.get_or_init(|| {
+            !std::env::var("LEILA_CARD_WINDOW_FIRST").is_ok_and(|t| matches!(t.trim(), "0" | "off" | "false" | "no"))
+        })
+}
+
 const SMALL_SHARE: u64 = 24 << 20;
-const SMALL_SHARE_BESIDE: u64 = 0;
+const SMALL_SHARE_BESIDE: u64 = 8 << 20;
 
 pub(crate) fn small_share() -> u64 {
     match asked() {
         Ask::Off => 0,
-        _ if crate::carduploads::wanted() => SMALL_SHARE_BESIDE,
+        _ if crate::carduploads::in_window() => SMALL_SHARE_BESIDE,
+        _ if KEPT.load(Relaxed) => 0,
         _ => SMALL_SHARE,
     }
 }
 
 const SLOW_MOST: u32 = 3;
 const EVERY_MS: u64 = 10_000;
+const SOON_MS: u64 = 1_000;
 const LINK_LEAST: f64 = 4.0;
 const START_TRIES: usize = 3;
 const START_WAKES: std::time::Duration = std::time::Duration::from_millis(300);
@@ -126,6 +136,12 @@ pub(crate) struct Speeds {
     bus: f64,
 }
 
+impl Speeds {
+    pub(crate) fn said(&self) -> String {
+        format!("{:.0} GB/s, ordinary card memory at {:.0}, the PC's at {:.0}", self.window, self.own, self.bus)
+    }
+}
+
 fn speeds_of(stamps: &[u64; STAMPS], ticks: f64) -> Speeds {
     let mut best = [0f64; PLACES];
     for (i, pair) in stamps.windows(2).enumerate() {
@@ -138,7 +154,7 @@ fn speeds_of(stamps: &[u64; STAMPS], ticks: f64) -> Speeds {
     Speeds { window: best[..OWN].iter().copied().fold(f64::MAX, f64::min), own: best[OWN], bus: best[BUS] }
 }
 
-fn told(s: Speeds) -> Option<bool> {
+pub(crate) fn told(s: Speeds) -> Option<bool> {
     (s.bus > 0.0 && s.own >= 2.0 * s.bus).then(|| s.window * s.window >= s.own * s.bus)
 }
 
@@ -338,14 +354,14 @@ pub(crate) fn takes(device: &ID3D12Device, heap: &ID3D12Heap, bytes: u64) -> boo
         std::mem::forget((probe, heap.clone()));
         return false;
     };
-    let beside = format!("{:.0} GB/s, ordinary card memory at {:.0}, the PC's at {:.0}", s.window, s.own, s.bus);
+    let beside = s.said();
     let mib = bytes >> 20;
     match fits(s) {
         Fits::Yes => {
             tracing::info!("card window (LEILA_CARD_WINDOW): {mib} MiB of card memory the processor writes, read by the card at {beside}");
             store(s);
             *WATCH.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(Watch { probe, device: device.clone(), heap: heap.clone(), last: crate::host::now_ms(), waits: false, slow: 0 });
+                Some(Watch { probe, heap: heap.clone(), bytes, last: crate::host::now_ms(), since: crate::host::now_ms(), waits: false, slow: 0 });
             return true;
         }
         Fits::No => tracing::info!(
@@ -378,7 +394,8 @@ pub(crate) fn holds(device: &ID3D12Device, heap: &ID3D12Heap, bytes: u64) -> Res
     };
     let fits = fits(s);
     tracing::info!(
-        "card uploads (LEILA_CARD_UPLOADS): {} MiB read by the card at {:.0} GB/s, ordinary card memory at {:.0}, the PC's at {:.0}: {}",
+        "{}: {} MiB read by the card at {:.0} GB/s, ordinary card memory at {:.0}, the PC's at {:.0}: {}",
+        if crate::carduploads::in_window() { "card uploads (LEILA_CARD_UPLOADS)" } else { "card window (LEILA_CARD_WINDOW), beside the graphics heap" },
         bytes >> 20,
         s.window,
         s.own,
@@ -397,11 +414,54 @@ pub(crate) fn holds(device: &ID3D12Device, heap: &ID3D12Heap, bytes: u64) -> Res
     }
 }
 
+pub(crate) fn by_the_driver(host: &crate::host::Host) -> bool {
+    host.is_discrete_nvidia() && !host.is_uma() && !host.upload_heaps_supported()
+}
+
+const GRAPHICS_HEAP: u64 = 0xae0_0000 + (2 << 16);
+
+enum Reserve {
+    None,
+    Held(ID3D12Heap),
+    Refused,
+}
+
+static RESERVE: Mutex<Reserve> = Mutex::new(Reserve::None);
+static KEPT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn reserve(host: &crate::host::Host) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if !(first() || crate::carduploads::in_window()) || !by_the_driver(host) || !crate::heapfeed::window_wanted() {
+        return;
+    }
+    ONCE.call_once(|| {
+        let heap = host.window_heap(crate::hostmem::Pool::FedHeap, GRAPHICS_HEAP).filter(|h| takes(&host.device, h, GRAPHICS_HEAP));
+        KEPT.store(heap.is_some(), Relaxed);
+        *RESERVE.lock().unwrap_or_else(|e| e.into_inner()) = heap.map_or(Reserve::Refused, Reserve::Held);
+    });
+}
+
+pub(crate) fn reserved(bytes: u64) -> Option<Option<ID3D12Heap>> {
+    let had = std::mem::replace(&mut *RESERVE.lock().unwrap_or_else(|e| e.into_inner()), Reserve::None);
+    match had {
+        Reserve::None => None,
+        Reserve::Held(heap) if bytes == GRAPHICS_HEAP => Some(Some(heap)),
+        Reserve::Refused if bytes == GRAPHICS_HEAP => Some(None),
+        Reserve::Refused => None,
+        Reserve::Held(_) => {
+            tracing::info!(bytes, "card window (LEILA_CARD_WINDOW): the graphics heap has another size than the place kept for it");
+            *WATCH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            None
+        }
+    }
+}
+
 struct Watch {
     probe: Probe,
-    device: ID3D12Device,
     heap: ID3D12Heap,
+    bytes: u64,
     last: u64,
+    since: u64,
     waits: bool,
     slow: u32,
 }
@@ -409,6 +469,7 @@ struct Watch {
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
 static SPEED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static LOST: AtomicBool = AtomicBool::new(false);
+static CROWDED: AtomicBool = AtomicBool::new(false);
 
 fn store(s: Speeds) {
     SPEED[0].store(s.window as u64, Relaxed);
@@ -417,6 +478,14 @@ fn store(s: Speeds) {
 
 pub(crate) fn state() -> ([u64; 2], bool) {
     (SPEED.each_ref().map(|s| s.load(Relaxed)), LOST.load(Relaxed))
+}
+
+pub(crate) fn watched() -> Option<(ID3D12Heap, u64)> {
+    WATCH.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|w| (w.heap.clone(), w.bytes))
+}
+
+pub(crate) fn crowded() -> bool {
+    CROWDED.load(Relaxed)
 }
 
 fn judged(slow: u32, lost: bool, told: Option<bool>) -> (u32, Option<bool>) {
@@ -430,40 +499,85 @@ fn judged(slow: u32, lost: bool, told: Option<bool>) -> (u32, Option<bool>) {
     }
 }
 
+fn pause(slow: u32) -> u64 {
+    if slow == 0 || slow >= SLOW_MOST { EVERY_MS } else { SOON_MS }
+}
+
+pub(crate) fn left(left: bool, new: crate::cardhome::Trial, waited: std::time::Duration, all: std::time::Duration) {
+    use crate::cardhome::To;
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+    let (to, read, asks) = (new.to, new.speeds.said(), new.asks);
+    if left {
+        store(new.speeds);
+        LOST.store(false, Relaxed);
+        CROWDED.store(true, Relaxed);
+        let mut watch = WATCH.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = watch.as_ref().map_or(GRAPHICS_HEAP, |w| w.bytes);
+        let next = Watch { probe: new.probe, heap: new.heap, bytes, last: 0, since: crate::host::now_ms(), waits: false, slow: 0 };
+        if let Some(watch) = watch.replace(next)
+            && !watch.probe.done()
+        {
+            std::mem::forget(watch);
+        }
+    }
+    crate::cardhome::moved(to, left);
+    if left {
+        tracing::info!(
+            "card window (LEILA_CARD_WINDOW): the graphics heap left its place for {} in {:.1} ms, {:.1} of them waiting for the \
+             card; the card read the new place at {read} before ({asks} answers), and it is watched from here on; it is fed \
+             through the copy queue",
+            if to == To::Own { "ordinary card memory" } else { "a new heap of the window's kind" },
+            ms(all),
+            ms(waited)
+        );
+    } else {
+        tracing::warn!(
+            "card window (LEILA_CARD_WINDOW): the graphics heap could not leave its place ({:.1} ms, {:.1} of them waiting for \
+             the card); it stays where it lies",
+            ms(all),
+            ms(waited)
+        );
+    }
+}
+
 pub(crate) fn tick() {
     let Ok(mut watch) = WATCH.try_lock() else { return };
     let Some(w) = watch.as_mut() else { return };
-    if w.waits {
-        if !w.probe.done() {
-            return;
-        }
+    let mut news = None;
+    if w.waits && w.probe.done() {
         w.waits = false;
         let s = w.probe.speeds();
         store(s);
-        let (slow, news) = judged(w.slow, LOST.load(Relaxed), told(s));
-        w.slow = slow;
+        (w.slow, news) = judged(w.slow, LOST.load(Relaxed), told(s));
+        let window = !crate::cardhome::has_left();
+        if let Some(lost) = news {
+            LOST.store(lost, Relaxed);
+            if window {
+                CROWDED.store(lost, Relaxed);
+            }
+        }
         match news {
             Some(true) => {
-                LOST.store(true, Relaxed);
                 tracing::warn!(
-                    "card window (LEILA_CARD_WINDOW): the graphics heap was moved to the PC's memory ({:.0} GB/s, ordinary card memory \
-                     at {:.0}, the PC's at {:.0}): the card reads it slower, its bytes stay right; it is ranked with the targets now",
-                    s.window,
-                    s.own,
-                    s.bus
+                    "card window (LEILA_CARD_WINDOW): the graphics heap was moved to the PC's memory ({}): the card reads it slower, \
+                     its bytes stay right",
+                    s.said()
                 );
-                crate::residency::rank_with_targets(&w.device, &w.heap);
-                crate::nvapi::small_bar_full();
+                if window {
+                    crate::nvapi::small_bar_full();
+                }
             }
             Some(false) => {
-                LOST.store(false, Relaxed);
                 tracing::info!("card window (LEILA_CARD_WINDOW): the graphics heap is in the card's memory again ({:.0} GB/s)", s.window);
             }
             None => {}
         }
     }
     let now = crate::host::now_ms();
-    if now.saturating_sub(w.last) >= EVERY_MS {
+    let asked = matches!(crate::cardhome::asked(), crate::cardhome::Leave::After(ms) if now.saturating_sub(w.since) >= ms)
+        && !crate::cardhome::has_left();
+    crate::cardhome::second(now, w.bytes, news, asked);
+    if !w.waits && now.saturating_sub(w.last) >= pause(w.slow) {
         w.last = now;
         match w.probe.send() {
             Ok(()) => w.waits = true,
@@ -497,7 +611,10 @@ mod tests {
     #[test]
     fn what_was_measured_to_gain_is_the_default() {
         crate::host::alone_in_process::alone(module_path!(), "what_was_measured_to_gain_is_the_default", &[], || {
-            assert!(wanted() && on() && small_share() == SMALL_SHARE);
+            assert!(wanted() && on() && first() && small_share() == SMALL_SHARE);
+            KEPT.store(true, Relaxed);
+            assert!(small_share() == 0 && crate::nvapi::small_bar_most() == 0);
+            assert!(crate::cardhome::asked() == crate::cardhome::Leave::Lost && crate::cardhome::can());
             assert!(crate::heapfeed::window_wanted(), "the feed goes through its one lock");
             assert!(crate::heapfeed::in_place_wanted(), "large write-backs are left to the copy queue");
             assert!(crate::storagelean::on() && crate::listbinds::on() && crate::listbinds::ever());
@@ -513,10 +630,24 @@ mod tests {
             .collect();
         let off: Vec<_> = off.iter().map(|(name, value)| (name.as_str(), *value)).collect();
         crate::host::alone_in_process::alone(module_path!(), "each_of_them_goes_off_by_its_own_switch", &off, || {
-            assert!(!wanted() && !on() && small_share() == 0);
+            assert!(!wanted() && !on() && !first() && small_share() == 0);
             assert!(!crate::heapfeed::window_wanted() && !crate::heapfeed::in_place_wanted());
             assert!(!crate::storagelean::on() && !crate::listbinds::ever() && !crate::perf_flags::feed_lean_wanted());
         });
+    }
+
+    #[test]
+    fn the_tables_come_first_where_that_is_asked() {
+        let off = [("LEILA_CARD_WINDOW_FIRST", "0"), ("LEILA_CARD_WINDOW_LEAVE", "0")];
+        crate::host::alone_in_process::alone(module_path!(), "the_tables_come_first_where_that_is_asked", &off, || {
+            assert!(wanted() && !first() && small_share() == SMALL_SHARE);
+            assert_eq!(crate::cardhome::asked(), crate::cardhome::Leave::Never);
+        });
+    }
+
+    #[test]
+    fn a_first_slow_answer_is_asked_about_soon() {
+        assert_eq!([0, 1, 2, SLOW_MOST].map(pause), [EVERY_MS, SOON_MS, SOON_MS, EVERY_MS]);
     }
 
     #[test]
@@ -529,9 +660,10 @@ mod tests {
 
     #[test]
     fn the_pool_has_the_windows_rest() {
-        let on = [("LEILA_CARD_UPLOADS", "1")];
+        let on = [("LEILA_CARD_UPLOADS", "window")];
         crate::host::alone_in_process::alone(module_path!(), "the_pool_has_the_windows_rest", &on, || {
-            assert!(wanted() && crate::carduploads::wanted() && small_share() == 0 && crate::nvapi::small_bar_most() == 0);
+            assert!(wanted() && crate::carduploads::wanted() && small_share() == SMALL_SHARE_BESIDE);
+            assert_eq!(crate::nvapi::small_bar_most(), SMALL_SHARE_BESIDE);
         });
     }
 

@@ -14,8 +14,8 @@ use crate::reflection::{self, HIT_DWORD, Pass};
 
 const SOURCE: &str = include_str!("ray_regen.hlsl");
 
-const RADIANCE_DWORD: u32 = 64;
-const CAMERA_BYTES: usize = 480;
+pub(crate) const RADIANCE_DWORD: u32 = 64;
+pub(crate) const CAMERA_BYTES: usize = 480;
 
 const GBUFFER_PASS: [u32; 6] = [29, 28, 28, 28, 34, 28];
 const NORMALS_SLOT: usize = 1;
@@ -109,8 +109,7 @@ pub fn ask(on: bool) {
     ASKED.store(on, Relaxed);
     if !on {
         *CONTEXT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        GBUFFERS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        *VECTORS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let_go();
     }
 }
 
@@ -312,19 +311,19 @@ fn f0_of(stored: f32) -> f32 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Camera {
-    to_view: [[f32; 4]; 4],
-    to_world: [[f32; 4]; 4],
-    projection: [[f32; 4]; 4],
+pub(crate) struct Camera {
+    pub(crate) to_view: [[f32; 4]; 4],
+    pub(crate) to_world: [[f32; 4]; 4],
+    pub(crate) projection: [[f32; 4]; 4],
 }
 
 impl Camera {
-    fn position(&self) -> [f32; 3] {
+    pub(crate) fn position(&self) -> [f32; 3] {
         [self.to_world[3][0], self.to_world[3][1], self.to_world[3][2]]
     }
 }
 
-fn camera_of(words: &[u32]) -> Result<Camera, String> {
+pub(crate) fn camera_of(words: &[u32]) -> Result<Camera, String> {
     if words.len() < 51 {
         return Err(format!("the camera's constants are {} words", words.len()));
     }
@@ -388,18 +387,18 @@ fn camera_motion(now: &Camera, before: &Camera, uv: [f32; 2], z: f32) -> [f32; 3
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Shape {
+pub(crate) struct Shape {
     two_d: bool,
-    width: u64,
-    height: u32,
+    pub(crate) width: u64,
+    pub(crate) height: u32,
     layers: u16,
     samples: u32,
-    format: i32,
+    pub(crate) format: i32,
     unordered: bool,
 }
 
 impl Shape {
-    fn of(texture: &ID3D12Resource) -> Shape {
+    pub(crate) fn of(texture: &ID3D12Resource) -> Shape {
         let d = unsafe { texture.GetDesc() };
         Shape {
             two_d: d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -412,7 +411,7 @@ impl Shape {
         }
     }
 
-    fn plain(&self, what: &str) -> Result<[u32; 2], String> {
+    pub(crate) fn plain(&self, what: &str) -> Result<[u32; 2], String> {
         if !self.two_d || self.layers != 1 || self.samples != 1 {
             return Err(format!("the {what} is no single 2D texture"));
         }
@@ -424,7 +423,7 @@ impl Shape {
     }
 }
 
-fn check_signal(hit: Shape, radiance: Shape) -> Result<[u32; 2], String> {
+pub(crate) fn check_signal(hit: Shape, radiance: Shape) -> Result<[u32; 2], String> {
     let size = hit.plain("hit distance")?;
     if radiance.plain("radiance")? != size {
         return Err(format!(
@@ -444,7 +443,7 @@ fn check_signal(hit: Shape, radiance: Shape) -> Result<[u32; 2], String> {
     Ok(size)
 }
 
-fn check_gbuffer(signal: [u32; 2], normals: Shape, specular: Shape, depth: Shape) -> Result<[u32; 2], String> {
+pub(crate) fn check_gbuffer(signal: [u32; 2], normals: Shape, specular: Shape, depth: Shape) -> Result<[u32; 2], String> {
     let size = normals.plain("G-buffer's normals")?;
     for (shape, what) in [(specular, "G-buffer's specular"), (depth, "depth")] {
         if shape.plain(what)? != size {
@@ -469,7 +468,7 @@ fn check_gbuffer(signal: [u32; 2], normals: Shape, specular: Shape, depth: Shape
     Ok(size)
 }
 
-fn depth_view(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+pub(crate) fn depth_view(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     match format {
         DXGI_FORMAT_D32_FLOAT | DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_R32_FLOAT => Some(DXGI_FORMAT_R32_FLOAT),
         DXGI_FORMAT_D32_FLOAT_S8X24_UINT | DXGI_FORMAT_R32G8X24_TYPELESS => Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS),
@@ -479,22 +478,22 @@ fn depth_view(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     }
 }
 
-type Held = (usize, Arc<crate::resource::HostTexture>);
+pub(crate) type Held = (usize, Arc<crate::resource::HostTexture>);
 
 #[derive(Clone)]
-struct GBuffer {
+pub(crate) struct GBuffer {
     frame: u64,
     size: [u32; 2],
-    targets: Vec<Held>,
-    depth: Held,
+    pub(crate) targets: Vec<Held>,
+    pub(crate) depth: Held,
 }
 
 impl GBuffer {
-    fn normals(&self) -> &Held {
+    pub(crate) fn normals(&self) -> &Held {
         &self.targets[NORMALS_SLOT]
     }
 
-    fn specular(&self) -> &Held {
+    pub(crate) fn specular(&self) -> &Held {
         &self.targets[SPECULAR_SLOT]
     }
 }
@@ -510,7 +509,7 @@ fn fresh(frame: u64, now: u64) -> bool {
 }
 
 pub(crate) fn targets_set(targets: &[crate::descriptor::RtvRecord], depth: Option<This>) {
-    if targets.len() != GBUFFER_PASS.len() || !active() {
+    if targets.len() != GBUFFER_PASS.len() || !(active() || crate::smooth_reflections::active()) {
         return;
     }
     let Some(depth) = depth.and_then(|d| Some((d as usize, crate::resource::host_copy_made(d)?))) else { return };
@@ -534,7 +533,7 @@ pub(crate) fn targets_set(targets: &[crate::descriptor::RtvRecord], depth: Optio
     let first = all.is_empty();
     all.retain(|g| fresh(g.frame, now));
     if first {
-        tracing::info!(size = format_args!("{}x{}", size[0], size[1]), "FSR Ray Regeneration: the title's G-buffer pass found");
+        tracing::info!(size = format_args!("{}x{}", size[0], size[1]), "reflections: the title's G-buffer pass found");
     }
     match all.iter_mut().find(|g| g.size == size) {
         Some(g) => *g = noted,
@@ -549,7 +548,7 @@ pub(crate) fn targets_set(targets: &[crate::descriptor::RtvRecord], depth: Optio
     }
 }
 
-fn gbuffer_for(signal: [u32; 2], now: u64) -> Result<GBuffer, String> {
+pub(crate) fn gbuffer_for(signal: [u32; 2], now: u64) -> Result<GBuffer, String> {
     let mut all = GBUFFERS.lock().unwrap_or_else(|e| e.into_inner());
     let had = !all.is_empty();
     all.retain(|g| fresh(g.frame, now));
@@ -565,7 +564,7 @@ fn gbuffer_for(signal: [u32; 2], now: u64) -> Result<GBuffer, String> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Vectors {
+pub(crate) struct Vectors {
     this: usize,
     scale: [f32; 2],
     render: [u32; 2],
@@ -575,8 +574,19 @@ struct Vectors {
 
 static VECTORS: Mutex<Option<Vectors>> = Mutex::new(None);
 
+pub(crate) fn vectors_named() -> Option<Vectors> {
+    *VECTORS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn let_go() {
+    if !ASKED.load(Relaxed) && !crate::smooth_reflections::active() {
+        GBUFFERS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *VECTORS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 pub(crate) fn upscaler_named(d: &crate::dlssfg::Dispatched) {
-    if ASKED.load(Relaxed) {
+    if ASKED.load(Relaxed) || crate::smooth_reflections::active() {
         let v = Vectors {
             this: d.vectors as usize,
             scale: d.vectors_scale,
@@ -608,7 +618,7 @@ fn signal_jitter(jitter: [f32; 2], render: [u32; 2], signal: [u32; 2]) -> [f32; 
     [axis(0), axis(1)]
 }
 
-fn title_vectors(v: Option<Vectors>, targets: &[(usize, Shape)], full: [u32; 2]) -> Result<(usize, [f32; 2]), &'static str> {
+pub(crate) fn title_vectors(v: Option<Vectors>, targets: &[(usize, Shape)], full: [u32; 2]) -> Result<(usize, [f32; 2]), &'static str> {
     let v = v.ok_or("no upscaler of the layer's was handed the title's motion vectors")?;
     if v.at_output || v.render != full {
         return Err("the title's motion vectors are not at the G-buffer's size");
@@ -633,7 +643,7 @@ fn title_vectors(v: Option<Vectors>, targets: &[(usize, Shape)], full: [u32; 2])
 
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
 
-fn readable_here(list: &HostList, copy: &Arc<crate::resource::HostTexture>, what: &str) -> Result<(), String> {
+pub(crate) fn readable_here(list: &HostList, copy: &Arc<crate::resource::HostTexture>, what: &str) -> Result<(), String> {
     match list.layout_stated_here(copy, 0) {
         Some(layout)
             if list.compute
@@ -944,7 +954,7 @@ impl From<&str> for Left {
     }
 }
 
-fn shown_texture(view: Option<View>, what: &str) -> Result<(crate::resource::Held, Arc<crate::resource::HostTexture>, Option<[u32; 10]>), String> {
+pub(crate) fn shown_texture(view: Option<View>, what: &str) -> Result<(crate::resource::Held, Arc<crate::resource::HostTexture>, Option<[u32; 10]>), String> {
     let view = view.ok_or_else(|| format!("the {what}'s table entry holds no view"))?;
     let placed = crate::descriptor::host::placed_texture(&view);
     let view = placed.as_ref().unwrap_or(&view);
@@ -960,7 +970,7 @@ fn shown_texture(view: Option<View>, what: &str) -> Result<(crate::resource::Hel
     Ok((held, copy, *desc))
 }
 
-fn constants(view: Option<View>) -> Result<Vec<u32>, String> {
+pub(crate) fn constants(view: Option<View>) -> Result<Vec<u32>, String> {
     let Some(View::Constant(address, size)) = view else {
         return Err("the camera's table entry is no constant view".to_owned());
     };

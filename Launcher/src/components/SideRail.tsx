@@ -1,14 +1,15 @@
 import { art } from "../lib/art";
-import { Gamepad2, Keyboard, Library, Settings2, CircleHelp, Wrench } from "lucide-react";
+import { Gamepad2, Keyboard, Library, Settings2, CircleHelp, Store, Wrench } from "lucide-react";
 import { motion } from "motion/react";
 
-export type Screen = "play" | "library" | "settings" | "controls" | "fixes" | "help";
+export type Screen = "play" | "library" | "workshop" | "settings" | "controls" | "fixes" | "help";
 
-const icons = art.icon;
+const icons: Partial<Record<Screen, string>> = art.icon;
 
 const tabs = [
   { id: "play", label: "Play", icon: Gamepad2 },
   { id: "library", label: "Library", icon: Library },
+  { id: "workshop", label: "Workshop", icon: Store },
   { id: "settings", label: "Settings", icon: Settings2 },
   { id: "controls", label: "Controls", icon: Keyboard },
   { id: "fixes", label: "Fixes", icon: Wrench },

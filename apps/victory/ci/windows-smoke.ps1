@@ -46,7 +46,7 @@ try {
     }
     Close-Launcher
     $cfg = Get-Content $configPath -Raw | ConvertFrom-Json
-    if ($cfg.settingsVersion -ne 24 -or -not $cfg.askWish -or -not $cfg.options.preset) {
+    if ($cfg.settingsVersion -ne 25 -or -not $cfg.askWish -or -not $cfg.options.preset) {
         throw 'Original first-start hardware presets were bypassed'
     }
     Write-Host 'PASS: original first-start hardware presets and setup question initialized'
@@ -84,9 +84,9 @@ try {
     }
     $shaderFiles = @(Get-ChildItem (Join-Path $pack 'shader-replace') -File -Recurse)
     if ($shaderFiles.Count -ne 497 -or @($shaderFiles | Where-Object Extension -eq '.dxil').Count -ne 425) {
-        throw 'The original v2.4.0 replacement shader bundle is missing or incomplete'
+        throw 'The original v2.4.1 replacement shader bundle is missing or incomplete'
     }
-    Write-Host 'PASS: complete original v2.4.0 replacement shader bundle is packaged'
+    Write-Host 'PASS: complete original v2.4.1 replacement shader bundle is packaged'
     $native = Join-Path (Split-Path $pack) '..'
     $xessFiles = Get-Content (Join-Path $native 'xess.json') -Raw | ConvertFrom-Json
     foreach ($file in $xessFiles) {

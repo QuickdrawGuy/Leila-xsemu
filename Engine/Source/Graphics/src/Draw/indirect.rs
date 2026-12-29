@@ -414,11 +414,15 @@ pub(crate) enum Bound {
 
 const FULLRES_REFLECTIONS: &[&str] = &[
     "03e3e26783a5799b",
+    "0ffd3b911e35e7d0",
     "63381c3250b287fa",
+    "6547aeeef562cc81",
     "6d7fe7745ab9c6d8",
     "7168dd781ca7efb9",
+    "cdaa46da629ca631",
     "d2b169b82f67ec5b",
     "dd411d22d78b3625",
+    "edb8e66237fc38e6",
     "f22a76fcb967ee59",
     "ff6fdf23ce0b9048",
 ];
@@ -490,12 +494,22 @@ fn split_parts_for(kind: OverKind, width: u32, height: u32, most: u32) -> u32 {
 
 pub(crate) fn parts_for(hash: &str) -> Option<u32> {
     let most = split_parts();
-    if !smart_split_on() {
+    if smart_split_on() == crate::flip::on_more(crate::flip::SMART_SPLIT) {
         return Some(most);
     }
     let (width, height) = crate::host::output_size();
     let n = split_parts_for(over_kind(hash), width, height, most);
+    if n == 1 {
+        AS_MADE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     (n > 1).then_some(n)
+}
+
+static AS_MADE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn flip_idle(more: u64) -> Option<&'static str> {
+    (more & crate::flip::SMART_SPLIT != 0 && !AS_MADE.load(std::sync::atomic::Ordering::Relaxed))
+        .then_some("no dispatch of the split programs fits one part at this output size")
 }
 const BOUNDED: &[(&str, Bound)] = &[
     ("0184869d6e47e5fa", Bound::Writer),
@@ -1260,10 +1274,14 @@ mod bound_tests {
         }
         for h in [
             "03e3e26783a5799b",
+            "0ffd3b911e35e7d0",
+            "6547aeeef562cc81",
             "6d7fe7745ab9c6d8",
             "7168dd781ca7efb9",
+            "cdaa46da629ca631",
             "d2b169b82f67ec5b",
             "dd411d22d78b3625",
+            "edb8e66237fc38e6",
             "f22a76fcb967ee59",
         ] {
             assert_eq!(bounded_with(h, false), Some(Bound::Unread), "{h}");

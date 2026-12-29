@@ -1,11 +1,149 @@
 use crate::config;
+use crate::share::{move_patiently, PATIENCE};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const DATA: &str = "data";
-const PARTS: &[&str] = &[DATA, "engine", "engines", "cache", "caches", "state", "home", "logs", "nvidia", "nv-heap-asked", "mfg-unlocker", "controls.ini", "controller-remaps.ini"];
+const PARTS: &[&str] = &[DATA, "engine", "engines", "cache", "caches", "state", "home", "logs", "nvidia", "nv-heap-asked", "mfg-unlocker", "workshop", "controls.ini", "controller-remaps.ini"];
 const STAGED: &str = ".leila-moving";
 const SPARE: &str = "data-before-move";
+
+pub const GAME_FILES: [&str; 3] = [config::GAME_EXE, "appdata0.rpf", r"data\ttdb\graphics\ttdb_graphics.ttpf"];
+const LOOK: Duration = Duration::from_secs(2);
+const LOOK_MAX: usize = 2000;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Game {
+    Good,
+    Away,
+    Closed,
+    Missing(Vec<&'static str>),
+    Other,
+}
+
+impl Game {
+    pub fn text(&self) -> Option<String> {
+        match self {
+            Game::Good => None,
+            Game::Away => Some("This drive is not connected. Connect it, then try again.".into()),
+            Game::Closed => Some("Leila may not read this folder. Allow your Windows user to read it, or move the game to another folder.".into()),
+            Game::Missing(files) => Some(missing_text(files)),
+            Game::Other => Some("That is not the game folder. Pick the folder that holds the game's files.".into()),
+        }
+    }
+}
+
+pub fn missing_text(files: &[&str]) -> String {
+    format!("Some game files are missing: {}. Copy them into your game folder again.", files.join(", "))
+}
+
+enum Seen {
+    There,
+    Gone,
+    Closed,
+}
+
+fn seen(file: &Path) -> Seen {
+    match std::fs::File::open(file).and_then(|f| f.metadata()) {
+        Ok(m) if m.is_file() && m.len() > 0 => Seen::There,
+        Ok(_) => Seen::Gone,
+        Err(e) => match e.raw_os_error() {
+            Some(32 | 33) => Seen::There,
+            Some(5) if !file.is_dir() => Seen::Closed,
+            _ => Seen::Gone,
+        },
+    }
+}
+
+fn connected(dir: &Path) -> bool {
+    dir.ancestors().last().is_none_or(|root| match root.try_exists() {
+        Ok(there) => there,
+        Err(e) => e.raw_os_error() == Some(5),
+    })
+}
+
+pub fn game(dir: &Path) -> Game {
+    if !dir.is_absolute() {
+        return Game::Other;
+    }
+    if !connected(dir) {
+        return Game::Away;
+    }
+    if std::fs::read_dir(dir).is_err_and(|e| e.raw_os_error() == Some(5)) {
+        return Game::Closed;
+    }
+    let mut missing = Vec::new();
+    for name in GAME_FILES {
+        match seen(&dir.join(name)) {
+            Seen::There => {}
+            Seen::Gone => missing.push(name),
+            Seen::Closed => return Game::Closed,
+        }
+    }
+    match missing.len() {
+        0 => Game::Good,
+        n if n == GAME_FILES.len() => Game::Other,
+        _ => Game::Missing(missing),
+    }
+}
+
+pub fn missing_files(dir: &Path) -> Vec<&'static str> {
+    match game(dir) {
+        Game::Missing(files) => files,
+        _ => Vec::new(),
+    }
+}
+
+fn far(dir: &Path) -> bool {
+    let root = dir.ancestors().last().unwrap_or(dir);
+    let text = root.to_string_lossy().replace('/', "\\");
+    (text.starts_with(r"\\") && !text.starts_with(r"\\?\") && !text.starts_with(r"\\.\"))
+        || unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(&windows::core::HSTRING::from(root)) } == 4
+}
+
+fn near(dir: &Path) -> Option<PathBuf> {
+    let began = Instant::now();
+    let mut left = LOOK_MAX;
+    let mut inside = |dir: &Path| -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if left == 0 || began.elapsed() >= LOOK {
+                break;
+            }
+            left -= 1;
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                out.push(entry.path());
+            }
+        }
+        out
+    };
+    let one = |dirs: &[PathBuf]| -> Option<Option<PathBuf>> {
+        let hits: Vec<&PathBuf> = dirs.iter().filter(|d| began.elapsed() < LOOK && d.join(config::GAME_EXE).is_file() && game(d) == Game::Good).collect();
+        (!hits.is_empty()).then(|| (hits.len() == 1).then(|| hits[0].clone()))
+    };
+    let children = inside(dir);
+    let mut first = children.clone();
+    first.extend(dir.parent().map(Path::to_path_buf));
+    if let Some(found) = one(&first) {
+        return found;
+    }
+    let mut second: Vec<PathBuf> = children.iter().flat_map(|c| inside(c)).collect();
+    second.extend(dir.parent().map(&mut inside).unwrap_or_default().into_iter().filter(|p| p != dir));
+    one(&second).flatten()
+}
+
+pub fn find_game(dir: &Path) -> Option<PathBuf> {
+    if !dir.is_absolute() || !connected(dir) || far(dir) {
+        return None;
+    }
+    let (tell, told) = std::sync::mpsc::channel();
+    let dir = dir.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = tell.send(near(&dir));
+    });
+    told.recv_timeout(LOOK).ok().flatten()
+}
 
 pub fn resolve(picked: &Path) -> PathBuf {
     if picked.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(config::PRODUCT)) {
@@ -120,7 +258,7 @@ fn copy_part(src: &Path, dst: &Path, copied: &mut dyn FnMut(u64)) -> Result<(), 
         remove(&staged).map_err(|e| e.to_string())?;
     }
     let placed = if src.is_dir() { crate::saves::copy_tree_with(src, &staged, copied) } else { crate::paths::copy_file(src, &staged) };
-    placed.and_then(|_| std::fs::rename(&staged, dst).map_err(|e| e.to_string())).inspect_err(|_| {
+    placed.and_then(|_| move_patiently(&staged, dst, PATIENCE.ahead).map_err(|e| e.to_string())).inspect_err(|_| {
         let _ = remove(&staged);
     })
 }
@@ -129,7 +267,7 @@ fn set_aside(from: &Path) -> String {
     let data = from.join(DATA);
     let names = std::iter::once(SPARE.to_string()).chain((2..100).map(|n| format!("{SPARE}-{n}")));
     let spare = names.map(|n| from.join(n)).find(|p| !p.exists());
-    let kept = spare.filter(|p| std::fs::rename(&data, p).is_ok()).unwrap_or(data);
+    let kept = spare.filter(|p| move_patiently(&data, p, PATIENCE.ahead).is_ok()).unwrap_or(data);
     kept.to_string_lossy().into_owned()
 }
 
@@ -154,7 +292,7 @@ pub fn move_install(from: &Path, to: &Path, report: &mut dyn FnMut(u64, u64), sa
     let mut place = || -> Result<(), String> {
         for (p, bytes) in parts.iter().zip(&sizes) {
             let (src, dst) = (from.join(p), to.join(p));
-            if *p != DATA && std::fs::rename(&src, &dst).is_ok() {
+            if *p != DATA && move_patiently(&src, &dst, PATIENCE.ahead).is_ok() {
                 renamed.push(*p);
             } else {
                 let mut now = done;
@@ -175,7 +313,7 @@ pub fn move_install(from: &Path, to: &Path, report: &mut dyn FnMut(u64, u64), sa
         for p in &copied {
             let _ = remove(&to.join(p));
         }
-        let stuck = renamed.iter().filter(|p| std::fs::rename(to.join(p), from.join(p)).is_err()).count();
+        let stuck = renamed.iter().filter(|p| move_patiently(&to.join(p), &from.join(p), PATIENCE.back).is_err()).count();
         let rest = if stuck == 0 { String::new() } else { format!(" Some other files stayed in {}.", to.display()) };
         return Err(format!("{e} Leila still uses {}, and your saves are there.{rest}", from.display()));
     }
@@ -306,6 +444,58 @@ mod tests {
         if let Some(windows) = std::env::var_os("SystemRoot") {
             assert!(check_place(&PathBuf::from(windows).join("Logs")).is_err());
         }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn put_game(dir: &Path) {
+        for name in GAME_FILES {
+            let file = dir.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"x").unwrap();
+        }
+    }
+
+    #[test]
+    fn a_game_folder_is_checked_file_by_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = temp("game");
+        let dir = root.join("game");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(game(&dir), Game::Other);
+        assert_eq!(game(&root.join("nothing here")), Game::Other);
+        assert_eq!(game(Path::new("game")), Game::Other);
+        put_game(&dir);
+        assert_eq!(game(&dir), Game::Good);
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("appdata0.rpf")).unwrap();
+        assert_eq!(game(&dir), Game::Good, "a file in use is there");
+        drop(held);
+        std::fs::write(dir.join(GAME_FILES[2]), b"").unwrap();
+        std::fs::remove_file(dir.join("appdata0.rpf")).unwrap();
+        std::fs::create_dir(dir.join("appdata0.rpf")).unwrap();
+        assert_eq!(game(&dir), Game::Missing(vec![GAME_FILES[1], GAME_FILES[2]]));
+        assert_eq!(missing_files(&dir).len(), 2);
+        assert!(game(&dir).text().unwrap().starts_with("Some game files are missing: appdata0.rpf, data"));
+        let free = (b'D'..=b'Z').map(|c| PathBuf::from(format!("{}:\\", c as char))).find(|p| !p.exists());
+        if let Some(free) = free {
+            assert_eq!(game(&free.join("game")), Game::Away);
+            assert_eq!(find_game(&free.join("game")), None);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_folder_beside_the_right_one_leads_to_it() {
+        let root = temp("near");
+        let dir = root.join("Games").join("The game");
+        put_game(&dir);
+        std::fs::create_dir_all(root.join("Games/Other/inside")).unwrap();
+        for picked in [root.join("Games"), dir.join("data"), root.join("Games/Other"), root.clone()] {
+            assert_eq!(find_game(&picked), Some(dir.clone()), "{}", picked.display());
+        }
+        put_game(&root.join("Games").join("Second"));
+        assert_eq!(find_game(&root.join("Games")), None, "two of them are the player's choice");
+        assert_eq!(find_game(&dir.join("data")), Some(dir.clone()));
+        assert!(far(Path::new(r"\\server\share\game")) && !far(&root));
         let _ = std::fs::remove_dir_all(root);
     }
 }

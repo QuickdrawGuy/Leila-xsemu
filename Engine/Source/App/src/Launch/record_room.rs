@@ -1,7 +1,9 @@
 use leila_game::hooks::RecordRoom;
 use std::cell::UnsafeCell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+use crate::title_guards::{Code, all_or_none, as_known, counted};
 
 const RECORDS: usize = 40_000;
 
@@ -87,7 +89,123 @@ fn laid_out(_: usize, _: usize) {
     }
 }
 
+const ASK: Code = (0x247_8E22, &[0xE8, 0xD9, 0x70, 0x7E, 0x03, 0x84, 0xC0]);
+const ASK_FOR: usize = 0x5C5_FF00;
+const SECOND_PART: usize = 0xA94_3920;
+const LONGER: u64 = 4 << 20;
+const SIZE: Code = (
+    0x50C_EF10,
+    &[0x48, 0x8B, 0x05, 0xD9, 0xFF, 0xAE, 0x05, 0x89, 0xC9, 0x48, 0x8D, 0x15, 0x10, 0x19, 0x43, 0x01],
+);
+const SIZE_REST: Code = (
+    0x50C_EF20,
+    &[0x41, 0xB9, 1, 0, 0, 0, 0x44, 0x8B, 0x04, 0x8A, 0x48, 0x8B, 0x48, 0x08, 0x8B, 0x50, 0x10, 0xE9, 0x0A, 0, 0, 0],
+);
+const SETTINGS: usize = 0xABB_EEF0;
+const NAMES: usize = 0x650_0830;
+const SETTING: usize = 0x50C_EF40;
+const GIVE_BACK: Code = (0xB_44B0, &[0xB8, 1, 0, 0, 0, 0x4C, 0x8D, 0x0D, 0x74, 0xF8, 0xE6, 0x08]);
+const GIVE_BACK_REST: Code = (
+    0xB_44BC,
+    &[
+        0x0F, 0xB6, 0xC9, 0xC1, 0xE2, 0x08, 0xF0, 0x0F, 0xC1, 0x05, 0xAA, 0xBC, 0xF0, 0x08, 0x09, 0xCA, 0x44, 0x8B, 0x05, 0x9D, 0xBC,
+        0xF0, 0x08, 0x4D, 0x69, 0xC0, 0x08, 0x71, 0x02, 0x00, 0x4D, 0x01, 0xC1, 0x41, 0x89, 0x54, 0x81, 0x08, 0xC3,
+    ],
+);
+const GIVEN_BACK: usize = 0x8F2_3D30;
+const GIVEN_BACK_BYTES: usize = 0x2_7108;
+const GIVEN_BACK_NOW: usize = 0x8FC_0170;
+const GIVEN_BACK_COUNT: usize = 0x8FC_0174;
+const GIVEN_BACK_MOST: u32 = 40_000;
+const CARD_POOL: u32 = 9;
+const CARDS: u32 = 40_000;
+
+static BASE: AtomicUsize = AtomicUsize::new(0);
+static GOT_LONGER: AtomicBool = AtomicBool::new(false);
+static NOT_GIVEN_BACK: AtomicU64 = AtomicU64::new(0);
+
+fn ask_longer(length: &AtomicU64, ask: impl Fn() -> u8) -> (u8, bool) {
+    let own = length.fetch_add(LONGER, Ordering::Relaxed);
+    let answer = ask();
+    if answer != 0 {
+        return (answer, true);
+    }
+    length.store(own, Ordering::Relaxed);
+    (ask(), false)
+}
+
+extern "system" fn ask() -> u8 {
+    let base = BASE.load(Ordering::Relaxed);
+    let (answer, longer) = unsafe {
+        let title = std::mem::transmute::<usize, extern "system" fn() -> u8>(base + ASK_FOR);
+        ask_longer(AtomicU64::from_ptr((base + SECOND_PART) as *mut u64), || title())
+    };
+    GOT_LONGER.store(longer, Ordering::Release);
+    if longer {
+        tracing::info!("record pool: room for {CARDS} records of 32 bytes");
+    } else {
+        tracing::warn!("record pool: no longer memory to be had; the title's records of 32 bytes stay");
+    }
+    answer
+}
+
+extern "system" fn size(pool: u32) -> u32 {
+    let base = BASE.load(Ordering::Relaxed);
+    let own = unsafe {
+        let settings = ((base + SETTINGS) as *const usize).read_volatile();
+        let name = ((base + NAMES) as *const u32).add(pool as usize).read();
+        let (table, entries) = (((settings + 8) as *const usize).read(), ((settings + 0x10) as *const u32).read());
+        std::mem::transmute::<usize, extern "system" fn(usize, u32, u32, u32) -> u32>(base + SETTING)(table, entries, name, 1)
+    };
+    room_for_cards(pool, own, GOT_LONGER.load(Ordering::Acquire))
+}
+
+fn room_for_cards(pool: u32, own: u32, longer: bool) -> u32 {
+    if pool == CARD_POOL && longer { own.max(CARDS) } else { own }
+}
+
+fn place(count: &AtomicU32) -> Option<u32> {
+    count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < GIVEN_BACK_MOST).then_some(n + 1)).ok()
+}
+
+extern "system" fn give_back(pool: u8, index: u32) {
+    let base = BASE.load(Ordering::Relaxed);
+    unsafe {
+        let Some(at) = place(AtomicU32::from_ptr((base + GIVEN_BACK_COUNT) as *mut u32)) else {
+            if let Some(n) = counted(&NOT_GIVEN_BACK) {
+                tracing::warn!(count = n, "record pools: more given back in a frame than their list holds; left out");
+            }
+            return;
+        };
+        let now = AtomicU32::from_ptr((base + GIVEN_BACK_NOW) as *mut u32).load(Ordering::Acquire) as usize;
+        let list = base + GIVEN_BACK + now * GIVEN_BACK_BYTES;
+        ((list + 8) as *mut u32).add(at as usize).write_volatile(index << 8 | u32::from(pool));
+    }
+}
+
+unsafe fn cards(base: usize) -> bool {
+    if !unsafe { as_known("record pool", base, &[ASK, SIZE, SIZE_REST, GIVE_BACK, GIVE_BACK_REST]) } {
+        return false;
+    }
+    BASE.store(base, Ordering::Relaxed);
+    let places = [ASK, SIZE, GIVE_BACK];
+    let done = unsafe {
+        all_or_none(base, places, |i, at| match i {
+            0 => leila_loader::call_site(at, places[0].1[..5].try_into().expect("a call"), ask as *const () as usize),
+            1 => leila_loader::replace(at, places[1].1, size as *const () as usize),
+            _ => leila_loader::replace(at, places[2].1, give_back as *const () as usize),
+        })
+    };
+    if let Err(e) = &done {
+        tracing::warn!("record pool: the title's records of 32 bytes stay ({e})");
+    }
+    done.is_ok()
+}
+
 pub fn install(hash: &str, base: usize) {
+    if hash == crate::hooks::RETAIL_BUILD && !leila_core::switch::off("LEILA_RECORD_ROOM_32") {
+        unsafe { cards(base) };
+    }
     let Some(records) = asked(std::env::var("LEILA_RECORD_POOL").ok().as_deref()) else {
         return;
     };
@@ -202,5 +320,55 @@ mod tests {
         assert_eq!(asked(Some("0")), None);
         assert_eq!(asked(Some(" 30000 ")), Some(30_000));
         assert_eq!(asked(Some("many")), Some(RECORDS));
+    }
+
+    #[test]
+    fn a_longer_part_is_asked_for_and_the_titles_own_where_it_is_refused() {
+        let length = AtomicU64::new(0x123_0000);
+        assert_eq!(ask_longer(&length, || 1), (1, true));
+        assert_eq!(length.load(Ordering::Relaxed), 0x123_0000 + LONGER);
+        let length = AtomicU64::new(0x123_0000);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let small = |most: u64| {
+            asked.borrow_mut().push(length.load(Ordering::Relaxed));
+            u8::from(length.load(Ordering::Relaxed) <= most)
+        };
+        assert_eq!(ask_longer(&length, || small(0x123_0000)), (1, false));
+        assert_eq!(length.load(Ordering::Relaxed), 0x123_0000);
+        assert_eq!(ask_longer(&length, || small(0)), (0, false));
+        assert_eq!(asked.into_inner(), [0x123_0000 + LONGER, 0x123_0000, 0x123_0000 + LONGER, 0x123_0000]);
+        assert!(LONGER > 2 * 20_000 * 32);
+    }
+
+    #[test]
+    fn only_the_pool_of_the_cards_records_grows_and_only_with_the_memory() {
+        assert_eq!(room_for_cards(9, 20_000, true), 40_000);
+        assert_eq!(room_for_cards(9, 20_000, false), 20_000);
+        assert_eq!(room_for_cards(9, 50_000, true), 50_000);
+        assert_eq!(room_for_cards(8, 20_000, true), 20_000);
+    }
+
+    #[test]
+    fn the_list_of_those_given_back_ends_at_its_end() {
+        assert!(GIVEN_BACK_BYTES >= 8 + GIVEN_BACK_MOST as usize * 4);
+        let count = AtomicU32::new(0);
+        let places: usize = std::thread::scope(|s| {
+            let each: Vec<_> = (0..4).map(|_| s.spawn(|| (0..15_000).filter(|_| place(&count).is_some()).count())).collect();
+            each.into_iter().map(|t| t.join().unwrap()).sum()
+        });
+        assert_eq!((places, count.load(Ordering::Relaxed)), (40_000, 40_000));
+    }
+
+    #[test]
+    fn the_cards_pool_is_changed_in_all_its_places_or_none() {
+        crate::title_guards::copied::refuses_any_other_byte(&[ASK, SIZE, SIZE_REST, GIVE_BACK, GIVE_BACK_REST], cards);
+        let far = |rva: usize, code: &[u8]| (rva + 4).wrapping_add_signed(i32::from_le_bytes(code[..4].try_into().unwrap()) as isize);
+        assert_eq!(far(ASK.0 + 1, &ASK.1[1..]), ASK_FOR);
+        assert_eq!(far(SIZE.0 + 3, &SIZE.1[3..]), SETTINGS);
+        assert_eq!(far(SIZE.0 + 12, &SIZE.1[12..]), NAMES);
+        assert_eq!(far(SIZE_REST.0 + 18, &SIZE_REST.1[18..]), SETTING);
+        assert_eq!(far(GIVE_BACK.0 + 8, &GIVE_BACK.1[8..]), GIVEN_BACK);
+        assert_eq!(far(GIVE_BACK_REST.0 + 10, &GIVE_BACK_REST.1[10..]), GIVEN_BACK_COUNT);
+        assert_eq!(far(GIVE_BACK_REST.0 + 19, &GIVE_BACK_REST.1[19..]), GIVEN_BACK_NOW);
     }
 }

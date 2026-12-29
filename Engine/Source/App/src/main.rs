@@ -71,6 +71,32 @@ mod translate;
 mod vise;
 #[path = "Commands/ziplogs.rs"]
 mod ziplogs;
+#[path = "Hooks/first_move.rs"]
+mod first_move;
+#[path = "Tweaks/looks.rs"]
+mod looks;
+#[path = "Launch/one_game.rs"]
+mod one_game;
+#[path = "Tweaks/ray_scene.rs"]
+mod ray_scene;
+#[path = "Launch/save_clock.rs"]
+mod save_clock;
+#[path = "Hooks/small_repairs.rs"]
+mod small_repairs;
+#[path = "Hooks/step_lock.rs"]
+mod step_lock;
+#[path = "Tweaks/sun_maps.rs"]
+mod sun_maps;
+#[path = "Hooks/table_search.rs"]
+mod table_search;
+#[path = "Tweaks/tex_scale.rs"]
+mod tex_scale;
+#[path = "Hooks/title_guards.rs"]
+mod title_guards;
+#[path = "Hooks/title_lists.rs"]
+mod title_lists;
+#[path = "Tweaks/trees.rs"]
+mod trees;
 
 use std::path::PathBuf;
 

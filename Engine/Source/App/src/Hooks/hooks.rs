@@ -364,51 +364,6 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
     }
 }
 
-const TINT_STEP: u32 = 0x050E_B9D1;
-const TINT_CAVE: u32 = 0x055E_824D;
-const TINT_EXIT: u32 = 0x050E_B910;
-const TINT_LOOP: u32 = 0x050E_B80F;
-
-fn tint_lookup_patch() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
-    let rel = |from_end: usize, to: usize| ((to as i64 - from_end as i64) as i32).to_le_bytes();
-    let mut cave = vec![
-        0x4C, 0x8D, 0x1C, 0xC0,
-        0x49, 0xC1, 0xE3, 0x04,
-        0xC4, 0xA1, 0x7A, 0x6F, 0x0C, 0x1A,
-        0xC5, 0x79, 0xD7, 0xD9,
-        0x45, 0x85, 0xDB,
-        0x0F, 0x85,
-    ];
-    cave.extend(rel(TINT_CAVE as usize + cave.len() + 4, TINT_EXIT as usize));
-    cave.extend([0xFF, 0xC0, 0xE9]);
-    cave.extend(rel(TINT_CAVE as usize + cave.len() + 4, TINT_LOOP as usize));
-    let padding = vec![0xCC; cave.len()];
-    let mut step = vec![0xE9];
-    step.extend(rel(TINT_STEP as usize + 5, TINT_CAVE as usize));
-    step.extend([0x90, 0x90]);
-    let stock_step = vec![0xFF, 0xC0, 0xE9, 0x37, 0xFE, 0xFF, 0xFF];
-    (padding, cave, step, stock_step)
-}
-
-pub fn tint_lookup_exit(blake3_hex: &str, base: usize) {
-    if !leila_core::switch::on("LEILA_TINT_LOOKUP_EXIT") {
-        return;
-    }
-    if blake3_hex != RETAIL_BUILD {
-        tracing::warn!("hook: tint lookup not patched: unsupported build");
-        return;
-    }
-    let (padding, cave, step, stock_step) = tint_lookup_patch();
-    let placed = unsafe {
-        leila_loader::patch(base + TINT_CAVE as usize, &padding, &cave)
-            .and_then(|()| leila_loader::patch(base + TINT_STEP as usize, &stock_step, &step))
-    };
-    match placed {
-        Ok(()) => tracing::info!("hook: tint lookup returns on a missing key (LEILA_TINT_LOOKUP_EXIT)"),
-        Err(e) => tracing::warn!("hook: tint lookup not patched: {e}"),
-    }
-}
-
 #[cfg(test)]
 mod ui_pool_tests {
     use super::{SETTINGS_CAVE, settings_cave_bytes, ui_pool_bytes_for, ui_pool_bytes_for_layout};
@@ -1069,6 +1024,7 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
         leila_hle::modules::dstorage::destination_in_flight,
         budget,
     );
+    unsafe { leila_hle::pager::install_load_now(base) };
     for (name, f, hook) in replacements {
         match unsafe { leila_loader::replace(base + f.rva, f.entry, hook) } {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} replaced (stream pager)", f.rva),
@@ -2039,6 +1995,7 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
     original(fsr, width, height, out_width, out_height);
     let (w, h) = leila_hle::dlss::render_size(out_width, out_height);
     leila_gpu::vrs::render_size_is((w, h), (out_width, out_height));
+    crate::tex_scale::widths(w, out_width);
     unsafe {
         width.write(w);
         height.write(h);
@@ -2789,8 +2746,7 @@ pub fn speech(blake3_hex: &str, base: usize) {
 #[cfg(test)]
 mod tests {
     use super::{
-        ALIAS_PAGES_DEFAULT, TINT_CAVE, TINT_EXIT, TINT_LOOP, TINT_STEP, fence_reached, map_upscaler_mode,
-        parse_alias_pages, tint_lookup_patch,
+        ALIAS_PAGES_DEFAULT, fence_reached, map_upscaler_mode, parse_alias_pages,
     };
 
     #[test]
@@ -2807,28 +2763,6 @@ mod tests {
         let bytes = 0xFFFFu32.checked_mul(1 << 16).expect("the count fits the title's 32-bit bytes");
         assert_eq!((u64::from(bytes) + 0xFFFF) >> 16, 0xFFFF);
         assert!(u64::from(0xFFFFu32) << 16 >= 0x975D_0000);
-    }
-
-    #[test]
-    fn tint_lookup_patch_jumps_to_the_cave_and_back_to_the_loop() {
-        let (padding, cave, step, stock_step) = tint_lookup_patch();
-        assert_eq!(padding, vec![0xCC; 34], "the cave stays within the int3 padding");
-        assert_eq!(cave.len(), 34);
-        assert_eq!(padding.len(), cave.len());
-        assert_eq!(&cave[21..23], &[0x0F, 0x85]);
-        let jne = i32::from_le_bytes(cave[23..27].try_into().unwrap());
-        assert_eq!(TINT_CAVE as i64 + 27 + i64::from(jne), i64::from(TINT_EXIT));
-        assert_eq!(&cave[27..30], &[0xFF, 0xC0, 0xE9]);
-        let back = i32::from_le_bytes(cave[30..34].try_into().unwrap());
-        assert_eq!(TINT_CAVE as i64 + 34 + i64::from(back), i64::from(TINT_LOOP));
-        assert_eq!(step.len(), 7);
-        assert_eq!(&step[0..1], &[0xE9]);
-        assert_eq!(&step[5..7], &[0x90, 0x90]);
-        let to_cave = i32::from_le_bytes(step[1..5].try_into().unwrap());
-        assert_eq!(TINT_STEP as i64 + 5 + i64::from(to_cave), i64::from(TINT_CAVE));
-        assert_eq!(stock_step, vec![0xFF, 0xC0, 0xE9, 0x37, 0xFE, 0xFF, 0xFF]);
-        let stock_jump = i32::from_le_bytes(stock_step[3..7].try_into().unwrap());
-        assert_eq!(TINT_STEP as i64 + 7 + i64::from(stock_jump), i64::from(TINT_LOOP));
     }
 
     #[test]

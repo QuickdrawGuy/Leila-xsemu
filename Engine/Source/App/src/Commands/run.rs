@@ -78,6 +78,9 @@ pub fn run(
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     leila_hle::modules::files::mount_at('T', &temp);
     leila_hle::runtime::set_title(leila_hle::runtime::Title { storage, ..title });
+    if execute {
+        crate::one_game::only(&leila_hle::runtime::title().saves()).map_err(anyhow::Error::msg)?;
+    }
     let chosen = leila_hle::settings::chosen_console(&leila_hle::runtime::title().settings_file());
     leila_hle::settings::console_from_command_line(console.is_some());
     let console = console.unwrap_or(if chosen == Some(true) { Console::SeriesS } else { Console::SeriesX });
@@ -225,6 +228,7 @@ pub fn run(
     leila_hle::modules::kernel::report_host_aborts();
     leila_hle::runtime::use_console_timers();
     leila_hle::modules::d3d12x::stacks_at_stall(leila_loader::dump_stacks);
+    leila_gpu::hitch::look_with(leila_hle::runtime::title_stack);
     #[cfg(feature = "diagnostics")]
     diagnostics();
     crate::subrender::recording_threads(&hash, image.base());
@@ -234,7 +238,6 @@ pub fn run(
     leila_menu(&image, exe);
     crate::discord::start();
     crate::hooks::constant_uploads(&hash, image.base());
-    crate::hooks::tint_lookup_exit(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
@@ -246,7 +249,20 @@ pub fn run(
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hair::install(image.base(), image.info().size_of_image as usize);
     crate::record_room::install(&hash, image.base());
+    crate::title_lists::install(&hash, image.base());
+    crate::title_guards::install(&hash, image.base());
+    crate::table_search::install(&hash, image.base());
+    crate::save_clock::install(&hash, image.base());
+    crate::step_lock::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::seen_list::install(&hash, image.base());
+    crate::looks::install(&hash, image.base());
+    leila_hle::settings::looks_with(crate::looks::set);
+    crate::trees::install(&hash, image.base());
+    crate::sun_maps::install(&hash, image.base());
+    crate::ray_scene::install(&hash, image.base());
+    crate::tex_scale::install(&hash, image.base());
+    crate::first_move::install(&hash, image.base());
+    crate::small_repairs::install(&hash, image.base());
     let retail = hash.as_str() == crate::hooks::RETAIL_BUILD;
     unsafe { leila_loader::wait_at_title_breaks(retail, image.base()) };
     unsafe { leila_loader::answer_gone_objects(retail, image.base()) };
@@ -944,10 +960,7 @@ const PICTURE_VARS: &[MenuVar] = &[
     ("clear_particles", "LEILA_DLSS_REACTIVE", switched_on),
     ("menu_edges", "LEILA_HDR_FIXES", switched_on),
     ("single_bars", "LEILA_ULTRAWIDE_LETTERBOX", switched_on),
-    ("memory_back", "LEILA_EVICT_IDLE", switched_on),
-    ("memory_back", "LEILA_TEX_COMPACT", switched_on),
-    ("memory_back", "LEILA_DLSS_IDLE_FREE", switched_on),
-    ("memory_back", "LEILA_TRIM_V2", switched_on),
+    ("memory_back", "LEILA_CARD_ROOM", switched_off),
     ("memory_ease", "LEILA_STREAM_PRESSURE", switched_on),
     ("whole_world", "LEILA_GEOMETRY_WHOLE", switched_on),
     ("light_shapes", "LEILA_MESH_LEAN", switched_off),
@@ -957,8 +970,15 @@ const PICTURE_VARS: &[MenuVar] = &[
     ("fsr_multi", "LEILA_FSR_MULTI_BESIDE", switched_on),
     ("fg_even_steps", "LEILA_FG_EVEN_STEPS", switched_on),
     ("cores_fit", "LEILA_CORES_FIT", switched_on),
-    ("card_uploads", "LEILA_CARD_UPLOADS", switched_on),
+    ("card_uploads", "LEILA_CARD_UPLOADS", |v| (v == "1").then_some("bar")),
     ("upload_order", "LEILA_COPIES_BEFORE_TILES", switched_on),
+    ("card_pack", "LEILA_CARD_PACK", switched_off),
+    ("pc_memory", "LEILA_PC_HEAPS_SMALL", switched_on),
+    ("pc_memory", "LEILA_HOLD_PACK_KEEP", switched_on),
+    ("reset_clean", "LEILA_RESET_CLEAN", switched_on),
+    ("save_beside", "LEILA_SAVE_BESIDE", switched_on),
+    ("warp_smooth", "LEILA_FRAME_WARP_SMOOTH", switched_on),
+    ("fg_wake", "LEILA_FG_WAKE", switched_on),
     ("storage_held", "LEILA_STORAGE_HELD", switched_on),
     ("lists_ahead", "LEILA_LISTS_AHEAD", switched_on),
     ("late_unmap", "LEILA_LATE_UNMAP", switched_on),
@@ -996,6 +1016,26 @@ const PICTURE_VARS: &[MenuVar] = &[
     ("pad_lights", "LEILA_PAD_LIGHTS", switched_on),
     ("photo_pictures", "LEILA_PHOTO_FOLDER", switched_on),
     ("shader_bar", "LEILA_SHADER_BAR", switched_off),
+    ("clean_picture", "LEILA_CLEAN_PICTURE", switched_on),
+    ("dark_corners", "LEILA_DARK_CORNERS", switched_off),
+    ("dark_edges", "LEILA_DARK_EDGES", switched_off),
+    ("heat_haze", "LEILA_HEAT_HAZE", switched_off),
+    ("screen_overlay", "LEILA_SCREEN_OVERLAY", switched_off),
+    ("flares", "LEILA_FLARES", switched_off),
+    ("aim_dark", "LEILA_AIM_DARK", switched_off),
+    ("texture_scale", "LEILA_TEXTURE_SCALE", |v| match v {
+        "auto" => Some("auto"),
+        "always" => Some("always"),
+        _ => None,
+    }),
+    ("shadow_detail", "LEILA_SHADOW_DETAIL", |v| match v {
+        "lighter" => Some("lighter"),
+        "sharper" => Some("sharper"),
+        "highest" => Some("highest"),
+        _ => None,
+    }),
+    ("card_pace", "LEILA_CARD_PACE", |v| (v == "auto").then_some("auto")),
+    ("mute_background", "LEILA_MUTE_BACKGROUND", switched_on),
 ];
 
 const PICTURE_NUMBERS: &[(&str, &str, std::ops::RangeInclusive<u32>)] = &[
@@ -1003,6 +1043,9 @@ const PICTURE_NUMBERS: &[(&str, &str, std::ops::RangeInclusive<u32>)] = &[
     ("kept_textures", "LEILA_KEPT_MIPS_MB", 1..=4096),
     ("effect_wait", "LEILA_PIPELINE_WAIT_MS", 1..=16),
     ("ds_speaker_volume", "LEILA_DS_SPEAKER_VOLUME", 0..=100),
+    ("yellow", "LEILA_YELLOW", 0..=99),
+    ("volume", "LEILA_VOLUME", 0..=99),
+    ("menu_rate", "LEILA_MENU_RATE", 10..=1000),
 ];
 
 fn picture_choices(
@@ -1031,6 +1074,12 @@ fn picture_choices(
         && let Some(card) = value("graphics_card").map(|v| v.trim().to_owned()).filter(|v| card_numbers(v))
     {
         out.push((CARD, card));
+    }
+    const OUTPUT: &str = "LEILA_SOUND_DEVICE";
+    if !env(OUTPUT)
+        && let Some(name) = value("sound_device").map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+    {
+        out.push((OUTPUT, name));
     }
     out
 }
@@ -1271,6 +1320,14 @@ mod choice_tests {
         assert_eq!(set(&[("fsr_multi", "1"), ("fg_even_steps", "1")], &[]), ["LEILA_FSR_MULTI=1", "LEILA_FSR_MULTI_BESIDE=1", "LEILA_FG_EVEN_STEPS=1"]);
         assert!(set(&[("fsr_multi", "0"), ("window_fence", "0"), ("upload_order", "0")], &[]).is_empty());
         assert_eq!(set(&[("window_fence", "1"), ("upload_order", "1")], &[]), ["LEILA_WINDOW_FENCE=1", "LEILA_COPIES_BEFORE_TILES=1"]);
+        assert_eq!(set(&[("memory_back", "0"), ("card_pack", "0")], &[]), ["LEILA_CARD_ROOM=0", "LEILA_CARD_PACK=0"]);
+        assert!(set(&[("memory_back", "1"), ("card_pack", "1")], &[]).is_empty());
+        assert_eq!(set(&[("pc_memory", "1"), ("save_beside", "0")], &[]), ["LEILA_PC_HEAPS_SMALL=1", "LEILA_HOLD_PACK_KEEP=1"]);
+        assert_eq!(
+            set(&[("reset_clean", "1"), ("save_beside", "1"), ("warp_smooth", "1"), ("fg_wake", "1")], &[]),
+            ["LEILA_RESET_CLEAN=1", "LEILA_SAVE_BESIDE=1", "LEILA_FRAME_WARP_SMOOTH=1", "LEILA_FG_WAKE=1"]
+        );
+        assert_eq!(set(&[("card_uploads", "1"), ("join_starts", "1")], &[]), ["LEILA_CARD_UPLOADS=bar"]);
         assert_eq!(set(&[("graphics_card", "10de:1f06")], &[]), ["LEILA_GRAPHICS_CARD=10de:1f06"]);
         assert!(set(&[("graphics_card", "RTX"), ("cores_fit", "0")], &[]).is_empty());
         assert_eq!(set(&[("hdr", "1"), ("hdr_brightness", "210")], &[]), ["LEILA_HDR=1", "LEILA_HDR_PAPER_WHITE=210"]);
@@ -1284,6 +1341,20 @@ mod choice_tests {
         assert_eq!(set(&[("compare", "uploads")], &[]), ["LEILA_COMPARE=uploads", "LEILA_CARD_CLOCK_LOG=1"]);
         assert!(set(&[("compare", "0"), ("async_compute", "auto"), ("fg_own_queue", "auto"), ("card_uploads", "0")], &[]).is_empty());
         assert_eq!(set(&[("hair_shadows", "1"), ("small_text", "1")], &[]), ["LEILA_HAIR_TILE_SHADOWS=1", "LEILA_PLANE_AREA=1"]);
+        assert_eq!(set(&[("clean_picture", "1"), ("yellow", "50"), ("flares", "0")], &[]), ["LEILA_CLEAN_PICTURE=1", "LEILA_FLARES=0", "LEILA_YELLOW=50"]);
+        assert_eq!(
+            set(&[("texture_scale", "auto"), ("shadow_detail", "highest"), ("card_pace", "auto"), ("menu_rate", "60")], &[]),
+            ["LEILA_TEXTURE_SCALE=auto", "LEILA_SHADOW_DETAIL=highest", "LEILA_CARD_PACE=auto", "LEILA_MENU_RATE=60"]
+        );
+        assert_eq!(
+            set(&[("volume", "0"), ("mute_background", "1"), ("sound_device", "Speakers (USB)")], &[]),
+            ["LEILA_MUTE_BACKGROUND=1", "LEILA_VOLUME=0", "LEILA_SOUND_DEVICE=Speakers (USB)"]
+        );
+        let usual = [
+            ("clean_picture", "0"), ("yellow", "100"), ("dark_corners", "1"), ("texture_scale", "off"), ("shadow_detail", "off"),
+            ("card_pace", "0"), ("menu_rate", "0"), ("volume", "100"), ("mute_background", "0"), ("sound_device", ""),
+        ];
+        assert!(set(&usual, &[]).is_empty());
     }
 
     #[test]

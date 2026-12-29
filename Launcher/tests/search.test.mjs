@@ -113,7 +113,7 @@ const PLAYER_WORDS = {
   "sharper image": ["Upscaler sharpening", "Texture sharpness"],
   "undo": ["Reset launcher options"],
   "uninstall": ["Install folder"],
-  "volume": ["Controller speaker volume", "Room echo"],
+  "volume": ["Volume", "Controller speaker volume", "Room echo"],
   "ray tracing": ["Finer ray tracing", "Higher ray tracing quality", "Full-detail reflections (max ray tracing)", "Shape detail for ray tracing"],
   "path tracing": ["DLSS Ray Reconstruction", "Full-detail reflections (max ray tracing)", "Higher ray tracing quality"],
   "ultrawide": ["Aspect ratio", "Resolution"],
@@ -206,13 +206,14 @@ test("a translated name is found too", () => {
   assert.equal(lib.search(own, "全画").entries[0].title, "Fullscreen");
 });
 
-test("every place that is not a row of the settings has a mark on its page", () => {
-  const sources = ["screens/Play", "screens/Library", "screens/Help", "screens/Controls", "components/QuickSettings", "components/Important", "components/OnNow", "components/CommonIssues", "components/TitleBar"].map((f) => read(`src/${f}.tsx`)).join("");
+test("every place that is not a row of the settings has a mark on its page", async () => {
+  const kinds = (await server.ssrLoadModule("/src/lib/workshop.ts")).KINDS.map((k) => k.id);
+  const sources = ["screens/Play", "screens/Library", "screens/Help", "screens/Controls", "components/QuickSettings", "components/Important", "components/CardFit", "components/OnNow", "components/CommonIssues", "components/TitleBar", "screens/Workshop"].map((f) => read(`src/${f}.tsx`)).join("");
   for (const e of entries) {
     const row = e.target.row ?? (e.target.to === "help" ? e.target.topic : undefined);
     if (!row || ["settings", "fix"].includes(e.target.to) || e.kind === "Key") continue;
     if (e.target.to === "help" && help.some((h) => h.id === row)) continue;
-    assert.ok(sources.includes(`data-row="${row}"`) || (row === "Ready for your PC" && sources.includes("data-row={t.title}")), `${e.title}: ${row}`);
+    assert.ok(sources.includes(`data-row="${row}"`) || (row === "Ready for your PC" && sources.includes("data-row={t.title}")) || (e.target.to === "workshop" && kinds.includes(row) && sources.includes("data-row={id}")), `${e.title}: ${row}`);
   }
   assert.ok(sources.includes('data-row="Launcher theme"'));
 });

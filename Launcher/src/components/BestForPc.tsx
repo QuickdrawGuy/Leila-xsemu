@@ -5,6 +5,7 @@ import { api, Felt, Options, View, Wish } from "../lib/api";
 import { planOn, useBest } from "../lib/best";
 import { LOW_FPS, Target } from "../lib/issues";
 import { usePresetActions, usePresets } from "./PresetPicker";
+import { MineButton } from "./OwnSettings";
 import { WishButtons } from "./WishButtons";
 
 type Props = {
@@ -16,7 +17,7 @@ export function BestForPc({ view, locked, flush, onApplied, onRated, onGo }: Pro
   const o = view.config.options;
   const plans = useBest(o, view);
   const { status } = usePresets(o, view.presets);
-  const { error, working, apply, undo } = usePresetActions(flush, o, onApplied);
+  const { error, working, ask, undo, mine, question } = usePresetActions(flush, o, onApplied, status);
   const [rating, setRating] = useState(false);
   const [failed, setFailed] = useState("");
   const [picked, setPicked] = useState<{ wish: Wish; reason: string }>();
@@ -45,11 +46,13 @@ export function BestForPc({ view, locked, flush, onApplied, onRated, onGo }: Pro
       <div className="best-line">
         <strong>{t.title}</strong>
         {!changed && back}
+        <MineButton status={status} disabled={locked || busy} onPick={mine} />
+        {question}
       </div>
       <WishButtons label={t.title} on={on?.wish ?? null} disabled={locked || busy} reasons={plans} onPick={(wish) => {
         const plan = plans.find((p) => p.wish === wish);
-        setPicked(plan && { wish, reason: plan.reason });
-        void apply(() => api.bestApply(wish, o));
+        const name = t.wishes.find((w) => w.id === wish)?.label ?? "";
+        ask(name, () => api.bestApply(wish, o), () => setPicked(plan && { wish, reason: plan.reason }));
       }} />
       <small role={wrong ? "alert" : "status"} className={wrong ? "best-error" : undefined}>{wrong || (picked && picked.wish === on?.wish ? picked.reason : on?.reason) || t.own}</small>
       {changed && <div className="best-ran" role="status"><span><b>{t.ran.changed}:</b> {changed}</span>{back}</div>}

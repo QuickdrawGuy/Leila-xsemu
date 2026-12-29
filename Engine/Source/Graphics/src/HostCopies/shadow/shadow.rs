@@ -30,6 +30,7 @@ pub(crate) struct Shadow {
     window: bool,
     skip_taken: bool,
     mapped: bool,
+    refused: bool,
     owned: bool,
     taken: bool,
     pieces: bool,
@@ -51,11 +52,17 @@ pub(crate) struct Shadow {
 }
 
 struct Lines {
-    heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
     bytes: u64,
-    made: Mutex<Vec<(u64, ID3D12Resource)>>,
+    home: Mutex<Home>,
     mapped: usize,
     in_window: bool,
+}
+
+struct Home {
+    heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
+    made: Vec<(u64, ID3D12Resource)>,
+    written: Option<ID3D12Resource>,
+    movable: bool,
 }
 
 const LEAD: u64 = 2 << 16;
@@ -394,8 +401,8 @@ fn object_direct_written() -> bool {
     DIRECT_MADE.load(Ordering::Relaxed) != 0
 }
 
-fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-    let host = host()?;
+fn window_mapped_for(size: u64) -> Result<(ID3D12Resource, *mut u8), bool> {
+    let host = host().ok_or(false)?;
     let room = crate::cardmem::may_place(size);
     let most = window_mapped_most();
     if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > most {
@@ -403,7 +410,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
         MAPPED[2].fetch_add(1, Ordering::Relaxed);
-        return None;
+        return Err(!room);
     }
     let made = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true);
     if made.is_none() {
@@ -411,7 +418,62 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     } else {
         MAPPED[1].fetch_add(1, Ordering::Relaxed);
     }
-    made
+    made.ok_or(false)
+}
+
+static ASKED_AGAIN: AtomicU64 = AtomicU64::new(0);
+
+const AGAIN_ROOM: u64 = 384 << 20;
+
+fn asked_again(refused: impl Iterator<Item = ((u64, u64), u64)>, room: u64, most: u64) -> Vec<(u64, u64)> {
+    if room < AGAIN_ROOM {
+        return Vec::new();
+    }
+    let mut bytes = 0;
+    refused
+        .filter(|&(_, len)| {
+            let fits = bytes + len <= most;
+            bytes += if fits { len } else { 0 };
+            fits
+        })
+        .map(|(key, _)| key)
+        .collect()
+}
+
+fn ask_again() {
+    use crate::cardmem::back;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    if !back::on() || now < NEXT.load(Ordering::Relaxed) || !crate::cardhome::plays(now) {
+        return;
+    }
+    NEXT.store(now + back::LOOK_MS, Ordering::Relaxed);
+    let room = crate::cardmem::place_room();
+    if room < AGAIN_ROOM {
+        return;
+    }
+    let gone: Vec<Arc<Shadow>> = {
+        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let free = map.iter().filter(|(_, s)| {
+            s.refused
+                && !s.owned
+                && Arc::strong_count(s) == 1
+                && crate::host::long_ago(s.used.load(Ordering::Relaxed), 0, 4)
+                && crate::host::references(&s.buffer) == 1
+        });
+        let keys = asked_again(free.map(|(key, s)| (*key, s.len)), room, back::LOOK_BYTES);
+        keys.into_iter().filter_map(|key| map.remove(&key)).collect()
+    };
+    if gone.is_empty() {
+        return;
+    }
+    let count = ASKED_AGAIN.fetch_add(gone.len() as u64, Ordering::Relaxed) + gone.len() as u64;
+    if count.ilog2() != (count - gone.len() as u64).checked_ilog2().unwrap_or(u32::MAX) {
+        tracing::info!("host copy: {count} windows refused a place on the card were asked for again since the start (LEILA_CARD_RETURN)");
+    }
+    for shadow in gone {
+        crate::host::retire_release(shadow.len as usize, shadow);
+    }
 }
 
 fn note_carded_in<T>(carded: &Mutex<Vec<std::sync::Weak<T>>>, shadow: &Arc<T>) {
@@ -1856,6 +1918,7 @@ pub(crate) fn window_use() -> [u64; 7] {
 }
 
 pub(crate) fn let_go_idle() {
+    ask_again();
     const IDLE_FRAMES: u64 = 4;
     let gone: Vec<Arc<Shadow>> = {
         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1889,6 +1952,36 @@ pub(crate) fn let_go_idle() {
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
         crate::host::retire_release(shadow.len as usize, shadow);
     }
+}
+
+pub(crate) fn let_go_dead() -> usize {
+    const IDLE_MS: u64 = 500;
+    const IDLE_FRAMES: u64 = 4;
+    let gone: Vec<Arc<Shadow>> = {
+        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let dead: Vec<(u64, u64)> = map
+            .iter()
+            .filter(|(_, s)| {
+                s.owned()
+                    && s.window
+                    && !s.taken
+                    && !s.pieces
+                    && Arc::strong_count(s) == 1
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), IDLE_MS, IDLE_FRAMES)
+                    && !crate::regions::touches_owned(s.start as usize, s.len as usize)
+                    && crate::host::references(&s.buffer) == 1
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        dead.into_iter().filter_map(|key| map.remove(&key)).collect()
+    };
+    let went = gone.len();
+    for shadow in gone {
+        LET_GO[0].fetch_add(1, Ordering::Relaxed);
+        LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+        crate::host::retire_release(shadow.len as usize, shadow);
+    }
+    went
 }
 
 fn windows_held(windows: impl Iterator<Item = (usize, u64, usize, u32)>) -> [u64; 6] {
@@ -2168,6 +2261,7 @@ impl Shadow {
             window: false,
             skip_taken: true,
             mapped: false,
+            refused: false,
             owned: false,
             taken: false,
             pieces: false,
@@ -2221,8 +2315,9 @@ impl Shadow {
         } else {
             let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
                 let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
-                if buffer.is_none() {
-                    crate::poolheap::refused();
+                match &buffer {
+                    Some(buffer) => crate::poolheap::note(buffer),
+                    None => crate::poolheap::refused(),
                 }
                 buffer
             });
@@ -2286,8 +2381,19 @@ impl Shadow {
                 .then(|| host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size, LEAD))
                 .flatten()
         });
+        let mut written = None;
         let (buffer, heap, mapped) = match mapped {
-            Some((buffer, heap, data)) => (buffer, heap, data as usize),
+            Some((buffer, heap, data)) => {
+                let movable = in_window.then(|| crate::cardhome::movable(host, &heap, LEAD, size)).flatten();
+                let buffer = match movable {
+                    Some(movable) => {
+                        written = Some(buffer);
+                        movable
+                    }
+                    None => buffer,
+                };
+                (buffer, heap, data as usize)
+            }
             None => {
                 let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
                 (buffer, heap, 0)
@@ -2300,7 +2406,8 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
-        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()), mapped, in_window });
+        let movable = written.is_some();
+        shadow.lines = Some(Lines { bytes: size, home: Mutex::new(Home { heap, made: Vec::new(), written, movable }), mapped, in_window });
         Some(shadow)
     }
 
@@ -2331,11 +2438,16 @@ impl Shadow {
         }
         let bytes = end - from;
         let at = LEAD + offset - from;
-        let mut made = lines.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(buffer) = made.iter().find(|m| m.0 == from) {
+        let mut home = lines.home.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(buffer) = home.made.iter().find(|m| m.0 == from) {
             return Some((buffer.1.clone(), at, bytes));
         }
-        let buffer = host()?.uav_buffer_from(&lines.heap, from, bytes)?;
+        let host = host()?;
+        let movable = home.movable.then(|| crate::cardhome::movable(host, &home.heap, from, bytes)).flatten();
+        let buffer = match movable {
+            Some(buffer) => buffer,
+            None => host.uav_buffer_from(&home.heap, from, bytes)?,
+        };
         crate::host::name(&buffer, || {
             format!("the title's graphics heap fed in the card's memory from {from:#x}, for typed views on an element")
         });
@@ -2345,8 +2457,32 @@ impl Shadow {
             bytes >> 20,
             end >> 20
         );
-        made.push((from, buffer.clone()));
+        home.made.push((from, buffer.clone()));
         Some((buffer, at, bytes))
+    }
+
+    pub(crate) fn leaves_with(&self) -> Option<u64> {
+        let lines = self.lines.as_ref()?;
+        let movable = lines.home.lock().unwrap_or_else(|e| e.into_inner()).movable;
+        (movable && crate::cardhome::can()).then_some(LEAD + lines.bytes)
+    }
+
+    pub(crate) fn leave_window(&self, host: &crate::host::Host, heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap) -> bool {
+        let Some(lines) = &self.lines else { return false };
+        let mut home = lines.home.lock().unwrap_or_else(|e| e.into_inner());
+        if !home.movable || !crate::cardhome::can() {
+            return false;
+        }
+        let end = LEAD + lines.bytes;
+        let mut buffers = vec![(self.buffer.clone(), LEAD, lines.bytes)];
+        buffers.extend(home.made.iter().map(|(from, buffer)| (buffer.clone(), *from, end - from)));
+        if let Err(e) = crate::cardhome::turn(host, &home.heap, &heap, end, &buffers) {
+            tracing::warn!(error = %e, "card window (LEILA_CARD_WINDOW): the graphics heap could not leave it");
+            return false;
+        }
+        home.written = None;
+        home.heap = heap;
+        true
     }
 
     pub(crate) fn fed(&self) -> bool {
@@ -5392,10 +5528,11 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         }
     }
     let mapped = window_mapped_for(len);
-    let is_mapped = mapped.is_some();
+    let is_mapped = mapped.is_ok();
+    let refused = mapped.as_ref().is_err_and(|room| *room);
     let (buffer, data) = match mapped {
-        Some(made) => made,
-        None => host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?,
+        Ok(made) => made,
+        Err(_) => host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?,
     };
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -5412,6 +5549,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     shadow.window = true;
     shadow.skip_taken = !over_taken;
     shadow.mapped = is_mapped;
+    shadow.refused = refused;
     let shadow = shadow.into_arc();
     note(&shadow);
     map.insert((start, len), shadow.clone());
@@ -5451,6 +5589,16 @@ pub(crate) fn near(va: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn refused_windows_are_asked_for_again_a_little_at_a_time() {
+        const MB: u64 = 1 << 20;
+        let refused = || (0..40u64).map(|i| ((i, 4 * MB), 4 * MB));
+        assert!(super::asked_again(refused(), 383 * MB, 64 * MB).is_empty(), "no room, and none is made anew");
+        let first = super::asked_again(refused(), 384 * MB, 64 * MB);
+        assert_eq!(first.len(), 16);
+        assert_eq!(super::asked_again([((1, 1), 80 * MB), ((2, 2), 8 * MB)].into_iter(), 900 * MB, 64 * MB), [(2, 2)]);
+    }
+
     #[test]
     fn a_direct_first_upload_takes_the_lock_and_no_upload_memory() {
         let waiting = super::owned_sends_waiting();

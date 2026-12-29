@@ -226,6 +226,14 @@ fn sync_fg_enabled() -> bool {
     })
 }
 
+pub(crate) fn pictures_a_frame() -> u32 {
+    shown_per_frame()
+}
+
+pub(crate) fn limit_ms() -> f64 {
+    f64::from(limit_base_us()) / 1e3
+}
+
 fn effective_limit_us() -> u32 {
     interval_for_shown(limit_base_us(), shown_per_frame())
 }
@@ -484,10 +492,14 @@ fn sleep_enabled() -> bool {
 }
 
 pub fn tick_begin() {
+    let since = STEP_CLOCK.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    LAST_STEP.store(since + 1, Relaxed);
+    crate::hitch::stands(crate::hitch::Role::Update);
     crate::present_latency::frame_begin();
+    let paced = crate::cardpace::tick_begin();
     let Some(api) = api() else { return };
     let frame = number();
-    if api.intel || sleep_enabled() {
+    if api.intel || (sleep_enabled() && !paced) {
         let _zone = leila_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let refused = if api.streamline {
@@ -503,7 +515,23 @@ pub fn tick_begin() {
         slept(before.elapsed().as_micros() as u64);
     }
     TICK.store(frame, Relaxed);
+    TICKS.lock().unwrap_or_else(PoisonError::into_inner)[(frame % 8) as usize] = Some((frame, Instant::now()));
     mark(api, frame, Kind::SimulationStart);
+}
+
+static LAST_STEP: AtomicU64 = AtomicU64::new(0);
+static STEP_CLOCK: OnceLock<Instant> = OnceLock::new();
+
+pub fn stands_still() -> bool {
+    let last = LAST_STEP.load(Relaxed);
+    last == 0 || STEP_CLOCK.get().is_none_or(|c| c.elapsed().as_millis() as u64 + 1 >= last + 1_000)
+}
+
+static TICKS: Mutex<[Option<(u64, Instant)>; 8]> = Mutex::new([None; 8]);
+
+pub(crate) fn tick_of(frame: u64) -> Option<Instant> {
+    let ticks = TICKS.lock().unwrap_or_else(PoisonError::into_inner);
+    ticks[(frame % 8) as usize].filter(|(f, _)| *f == frame).map(|(_, at)| at)
 }
 
 fn slept(us: u64) {
@@ -513,6 +541,7 @@ fn slept(us: u64) {
 }
 
 pub fn tick_end() {
+    crate::cardpace::tick_end();
     let frame = TICK.swap(0, Relaxed);
     if frame != 0
         && let Some(api) = api()
@@ -522,13 +551,29 @@ pub fn tick_end() {
 }
 
 pub fn frame_built() {
+    crate::cardpace::frame_built();
     let frame = TICK.load(Relaxed);
-    if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
+    if frame == 0 {
+        if !active() || FLIPPED.load(Relaxed) == 0 {
+            crate::frame_warp::frame_built();
+        }
+        return;
+    }
+    if FLIPPED.swap(frame, Relaxed) == frame {
+        return;
+    }
+    crate::frame_warp::frame_built();
+    if BUILT.swap(frame, Relaxed) != 0 {
         NOT_BEGUN.fetch_add(1, Relaxed);
     }
 }
 
 pub fn frame_posted(token: u64) {
+    crate::hitch::stands(crate::hitch::Role::Render);
+    crate::cardpace::frame_posted(token == 0);
+    if token == 0 {
+        crate::frame_warp::frame_begun();
+    }
     let built = BUILT.swap(0, Relaxed);
     if token != 0 {
         NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
@@ -547,6 +592,7 @@ pub fn frame_posted(token: u64) {
 }
 
 pub(crate) fn submit_begin() {
+    crate::cardpace::submit_begin();
     let Some(api) = api() else { return };
     let frame = {
         let mut submitting = submitting();
@@ -577,6 +623,7 @@ pub(crate) fn presenting() -> u64 {
 }
 
 pub(crate) fn present_end(frame: u64) {
+    crate::cardpace::presented();
     if frame != 0
         && let Some(api) = api()
     {

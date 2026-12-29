@@ -121,7 +121,7 @@ fn key_value<'a>(entries: &'a Bindings, action: &KeyAction) -> Option<&'a String
     }
 }
 
-fn key_name(token: &str) -> Option<String> {
+pub(super) fn key_name(token: &str) -> Option<String> {
     static NAMES: std::sync::LazyLock<Bindings> = std::sync::LazyLock::new(|| {
         let table: BTreeMap<String, Vec<String>> = serde_json::from_str(include_str!("keys.json")).unwrap();
         let mut names = Bindings::new();
@@ -302,6 +302,16 @@ fn write(path: &Path, before: &str, after: &str) -> Result<(), String> {
         .and_then(|_| fs::write(&temp, after))
         .and_then(|_| fs::rename(&temp, path))
         .map_err(|e| format!("Could not save {}. {e}", path.display()))
+}
+
+pub(super) fn shared_ok(c: &Catalog, keys: Option<&str>, pads: Option<&str>) -> bool {
+    let known = |id: &String| {
+        id == "profile" || id == super::AIM_SPEED || c.actions.keyboard_actions.iter().any(|a| a.id == *id || a.aliases.contains(id))
+    };
+    let small = |text: &str| text.len() <= 256 * 1024 && !text.contains('\0');
+    (keys.is_some() || pads.is_some())
+        && keys.is_none_or(|t| small(t) && parse(t, false).get("").is_some_and(|b| b.keys().any(known)))
+        && pads.is_none_or(|t| small(t) && !parse(t, true).is_empty() && controller_warning(c, t).is_none())
 }
 
 pub(super) fn aim_speed(file: &Path) -> Option<String> {

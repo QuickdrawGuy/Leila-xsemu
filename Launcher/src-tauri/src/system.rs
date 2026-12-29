@@ -24,6 +24,56 @@ pub struct Gpu {
     pub integrated: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Driver {
+    pub number: String,
+    pub date: String,
+}
+
+impl Driver {
+    pub fn text(&self) -> String {
+        if self.date.is_empty() { self.number.clone() } else { format!("{} ({})", self.number, self.date) }
+    }
+}
+
+fn driver_number(vendor: &str, windows: &str) -> String {
+    let digits: String = windows.chars().filter(char::is_ascii_digit).collect();
+    if vendor == "NVIDIA" && windows.split('.').count() == 4 && digits.len() >= 6 {
+        let last = &digits[digits.len() - 5..];
+        return format!("{}.{}", &last[..3], &last[3..]);
+    }
+    windows.to_string()
+}
+
+fn driver_date(date: &str) -> String {
+    let parts: Vec<u32> = date.split(['-', '/']).filter_map(|p| p.parse().ok()).collect();
+    match parts[..] {
+        [month, day, year] if year > 1999 => format!("{year}-{month:02}-{day:02}"),
+        _ => String::new(),
+    }
+}
+
+pub fn driver(gpu: &Gpu) -> Option<Driver> {
+    let vendor = match gpu.vendor.as_str() {
+        "NVIDIA" => 0x10de,
+        "AMD" => 0x1002,
+        "Intel" => 0x8086,
+        _ => return None,
+    };
+    let card = format!("ven_{vendor:04x}&dev_{:04x}", gpu.device_id);
+    let class = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}").ok()?;
+    class.enum_keys().flatten().find_map(|name| {
+        let key = class.open_subkey(name).ok()?;
+        let id: String = key.get_value("MatchingDeviceId").ok()?;
+        if !id.to_ascii_lowercase().contains(&card) {
+            return None;
+        }
+        let windows: String = key.get_value("DriverVersion").ok()?;
+        let date: String = key.get_value("DriverDate").unwrap_or_default();
+        Some(Driver { number: driver_number(&gpu.vendor, &windows), date: driver_date(&date) })
+    })
+}
+
 const AMD_IGPU_IDS: [u32; 8] = [0x164E, 0x1638, 0x1636, 0x15BF, 0x15C8, 0x1681, 0x15D8, 0x163F];
 
 impl Gpu {
@@ -441,6 +491,7 @@ pub struct Report {
     pub xess_frames: bool,
     pub rtx: u32,
     pub cards: Vec<(String, String)>,
+    pub outputs: Vec<String>,
 }
 
 fn cpu_name() -> String {
@@ -1029,5 +1080,14 @@ mod tests {
         assert!(is_integrated_gpu("AMD", "AMD Radeon(TM) Graphics", 0x1638, 512));
         assert!(!is_integrated_gpu("AMD", "AMD Radeon RX 5600 XT", 0, 6144));
         assert!(!is_integrated_gpu("AMD", "AMD Radeon RX 5700 XT", 0, 8192));
+    }
+
+    #[test]
+    fn driver_numbers_are_written_as_their_makers_do() {
+        assert_eq!(driver_number("NVIDIA", "32.0.15.7216"), "572.16");
+        assert_eq!(driver_number("NVIDIA", "31.0.15.3623"), "536.23");
+        assert_eq!(driver_number("AMD", "32.0.12033.1030"), "32.0.12033.1030");
+        assert_eq!(driver_number("NVIDIA", "odd"), "odd");
+        assert_eq!((driver_date("9-30-2026"), driver_date("odd")), ("2026-09-30".into(), String::new()));
     }
 }

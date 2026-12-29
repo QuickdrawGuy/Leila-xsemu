@@ -15,6 +15,12 @@ static WIDTH: AtomicU32 = AtomicU32::new(AUTO);
 static TRANSITION: AtomicU32 = AtomicU32::new(AUTO);
 static EDGE: AtomicU32 = AtomicU32::new(EDGE_2X2);
 static SIZES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn sizes() -> ([u64; 2], [u64; 2]) {
+    let all = SIZES.load(Relaxed);
+    ([all >> 48, all >> 32 & 0xFFFF], [all >> 16 & 0xFFFF, all & 0xFFFF])
+}
+
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
 
 const AUTO: u32 = u32::MAX;

@@ -40,7 +40,7 @@ pub fn frame_begins() {
     let request = RESET_REQUEST.load(Ordering::Acquire);
     let Some(address) = stage_address() else { return };
     let Some((stage, _)) = requested_stage() else { return };
-    if request == 0 { return; }
+    if request == 0 || !leila_gpu::afterreset::rested() { return; }
     let desired = u64::from(stage.0) | u64::from(stage.1) << 32;
     unsafe {
         if (*(address as *const AtomicU64)).load(Ordering::Acquire) != desired {

@@ -50,11 +50,11 @@ pub fn agent() -> ureq::Agent {
         .into()
 }
 
-fn unreachable(e: ureq::Error) -> String {
+pub(crate) fn unreachable(e: ureq::Error) -> String {
     format!("Leila could not download this. Check your internet connection, then try again. ({e})")
 }
 
-fn broke_off(e: std::io::Error) -> std::io::Error {
+pub(crate) fn broke_off(e: std::io::Error) -> std::io::Error {
     std::io::Error::other(format!("The download stopped before it was done. Check your internet connection, then try again. ({e})"))
 }
 

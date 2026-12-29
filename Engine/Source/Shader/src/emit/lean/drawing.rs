@@ -15,7 +15,7 @@ pub fn programs(pairs: bool) -> Option<[Vec<u8>; 2]> {
     let plain = pixel_program();
     let taken = reads(&plain).ok()?;
     let most = Pairs { most: HALVES as u32 / 2, row: free_row(&plain).ok()? };
-    let made = mesh(&taken, most, mesh_program);
+    let made = mesh(&taken, most, How::default(), mesh_program);
     let two = packed(&made).ok().filter(|p| p.len() == HALVES / 2)?;
     let read = pixel(&two, pixel_program);
     agree(&made, &read).then_some([made, read])

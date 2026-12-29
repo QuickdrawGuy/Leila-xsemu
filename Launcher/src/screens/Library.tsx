@@ -1,11 +1,12 @@
 import { art } from "../lib/art";
-import { ArrowUpRight, FolderCog, FolderOpen, FolderPlus, HardDrive, ListChecks, MoreHorizontal, Play, Plus, Users } from "lucide-react";
+import { ArrowUpRight, FolderCog, FolderOpen, FolderPlus, HardDrive, ListChecks, MoreHorizontal, Play, Plus, Users, Zap } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useState } from "react";
 import poster from "../assets/card-art.jpg";
 import { GlowCard } from "../components/GlowCard";
 import { SocialLinks } from "../components/SocialLinks";
-import { Status, View } from "../lib/api";
+import { Dialog } from "../components/Dialog";
+import { api, Status, View } from "../lib/api";
 import { versionName } from "../lib/version";
 
 const cover = art.cover;
@@ -19,6 +20,8 @@ export function Library({
   onPrerequisites,
   onCredits,
   onOpen,
+  onNotice,
+  onProblem,
 }: {
   view: View;
   status: Status;
@@ -28,11 +31,16 @@ export function Library({
   onPrerequisites: () => void;
   onCredits: () => void;
   onOpen: (which: string) => void;
+  onNotice: (text: string) => void;
+  onProblem: (text: string) => void;
 }) {
   const hasBuild = Boolean(view.config.gameDir);
   const busy = status.state === "running" || status.state === "preparing";
   const name = view.config.gameDir?.split(/[\\/]/).filter(Boolean).pop() ?? "";
   const [menu, setMenu] = useState(false);
+  const [steam, setSteam] = useState<"copied" | "shown" | null>(null);
+  const shortcut = () => void api.addShortcut().then(() => onNotice("The shortcut is on your desktop. It starts the game without this window."), (e) => onProblem(String(e)));
+  const forSteam = () => void navigator.clipboard.writeText("--play").then(() => setSteam("copied"), () => setSteam("shown"));
   const act = (f: () => void) => {
     setMenu(false);
     f();
@@ -154,6 +162,16 @@ export function Library({
           </div>
         </section>
 
+        <section className="library-tile" data-row="Start without this window" tabIndex={-1}>
+          <Zap size={19} />
+          <h3>Start without this window</h3>
+          <p>Starts the game straight away, with your settings, save backup and checks. This window only opens if Leila has a question.</p>
+          <div className="library-tile-actions">
+            <button className="secondary-button" onClick={shortcut}>Add a desktop shortcut that starts the game</button>
+            <button className="secondary-button" onClick={forSteam}>Copy for Steam</button>
+          </div>
+        </section>
+
         <section className="library-tile" data-row="Community" tabIndex={-1}>
           <Users size={19} />
           <h3>Community</h3>
@@ -166,6 +184,18 @@ export function Library({
           </div>
         </section>
       </div>
+
+      {steam && (
+        <Dialog title="Start Leila from Steam" onClose={() => setSteam(null)}>
+          <div className="dialog-body">
+            <p>In Steam, open Games and choose Add a Non-Steam Game. Pick the Leila program you started.</p>
+            <p>Then right-click it in your Steam library, open Properties and put this into Launch Options:</p>
+            <div className="folder-guide select-text" translate="no">--play</div>
+            {steam === "copied" && <p className="muted">It is copied, so you can paste it with Ctrl+V.</p>}
+            <button className="primary-button" onClick={() => setSteam(null)}>Done</button>
+          </div>
+        </Dialog>
+      )}
 
       <p className="muted about-fineprint library-fineprint">
         Leila does not provide the game or any of its files. All trademarks belong to their owners. Leila is not affiliated with, endorsed by or connected to the makers of the game.

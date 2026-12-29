@@ -102,6 +102,11 @@ pub(crate) fn bulk() -> bool {
         && std::env::var("LEILA_HOLD_PACK_FULL").as_deref() == Ok("1"))
 }
 
+fn keep_pack() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| leila_core::switch::on("LEILA_HOLD_PACK_KEEP"))
+}
+
 struct State {
     full: bool,
     invalidated: bool,
@@ -248,6 +253,12 @@ impl State {
     fn reusable(&self) -> bool {
         self.full && !self.invalidated && self.answered > 0 && self.added <= self.served.len() / 100
     }
+
+    fn stands(&self) -> bool {
+        let same = self.kept.len().saturating_sub(self.added);
+        let changed = self.added + self.served.len().saturating_sub(same);
+        !self.full && !self.invalidated && same > 0 && changed <= self.served.len() / 20
+    }
 }
 
 fn keep(s: &mut State, path: &Path, bytes: Served) {
@@ -317,6 +328,15 @@ pub(crate) fn finish() {
         return;
     }
     let (answered, kept_count) = (s.answered, s.kept.len());
+    if keep_pack() && s.stands() {
+        tracing::info!(
+            answered_from_it = answered,
+            added = s.added,
+            unused = (s.served.len() + s.added).saturating_sub(kept_count),
+            "pipelines: the pack of the last hold stands, not written again (LEILA_HOLD_PACK_KEEP)"
+        );
+        return;
+    }
     let path = s.path.clone();
     let spawned = std::thread::Builder::new().name("leila-hold-pack".into()).spawn(move || {
         let began = Instant::now();
@@ -363,6 +383,26 @@ mod tests {
 
     fn temp_pack(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("leila-readpack-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn a_pack_that_hardly_changes_stands() {
+        let entry = |i: usize| (PathBuf::from(i.to_string()), Served::Owned(Arc::from(&b"x"[..])));
+        let state = |served: usize, used: usize, added: usize| State {
+            full: false,
+            invalidated: false,
+            added,
+            path: PathBuf::new(),
+            served: (0..served).map(entry).collect(),
+            kept: (0..used).chain(1_000_000..1_000_000 + added).map(entry).collect(),
+            kept_bytes: 0,
+            answered: used as u64,
+        };
+        assert!(state(1000, 1000, 0).stands() && state(1000, 980, 30).stands());
+        assert!(!state(1000, 980, 31).stands() && !state(1000, 900, 0).stands());
+        assert!(!state(0, 0, 0).stands() && !state(0, 0, 5).stands());
+        assert!(!State { invalidated: true, ..state(1000, 1000, 0) }.stands());
+        assert!(!State { full: true, ..state(1000, 1000, 0) }.stands());
     }
 
     #[cfg(windows)]

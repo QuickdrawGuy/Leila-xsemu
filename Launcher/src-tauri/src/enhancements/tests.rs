@@ -67,6 +67,8 @@ fn picture_toggles_write_one_menu_value_and_map_to_exact_play_flags() {
         (RawReflections, &nv, "raw_reflections", "LEILA_RR_RAW"),
         (FrameWarp, &nv, "frame_warp", "LEILA_FRAME_WARP"),
         (RayRegen, &amd, "fsr_ray_regeneration", "LEILA_FSR_RAY_REGEN"),
+        (SmoothReflections, &amd, "smooth_reflections", "LEILA_SMOOTH_REFLECTIONS"),
+        (SmoothReflections, &nv, "smooth_reflections", "LEILA_SMOOTH_REFLECTIONS"),
         (Foveation, &amd, "foveation", "LEILA_FOVEATION"),
     ] {
         let mut cfg = config("mapping");
@@ -215,7 +217,7 @@ fn presets_turn_picture_extras_off_and_undo_brings_them_back() {
     assert_eq!(look(&cfg), Selection::from([RtQuality, RayReconstruction]));
     assert_eq!(crate::presets::status(&cfg, &nv).current, crate::presets::CUSTOM);
     let (options, saved) = (cfg.options.clone(), cfg.presets.clone());
-    crate::presets::choose(&mut cfg, options, saved).unwrap();
+    crate::presets::choose(&mut cfg, options, saved, &crate::hardware::facts_of(&nv)).unwrap();
     assert!(look(&cfg).is_empty());
     assert_eq!(cfg.managed_picture, Selection::from([FrameWarp]));
     assert_eq!(crate::presets::status(&cfg, &nv).current, "console");

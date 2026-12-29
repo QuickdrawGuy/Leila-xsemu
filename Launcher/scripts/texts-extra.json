@@ -62,5 +62,20 @@
  "{0} tip",
  "{0} tips",
  "No. 01",
- "Choose from list for {0}"
+ "Choose from list for {0}",
+ "This picture is not there any more.",
+ "This picture could not be shown.",
+ "This is not added yet.",
+ "There is not enough free space on this drive. Free about {0} MB, then try again.",
+ "The file in the try folder does not match its list, so Leila did not use it.",
+ "The files could not be changed.",
+ "The download is not there any more. Try again.",
+ "You changed this since you added it. Delete it here, and Leila asks what you want to keep.",
+ "This is not added any more.",
+ "Choose a ZIP, ASI or DLL file.",
+ "Leila cannot open this file.",
+ "This file is empty or larger than 512 MB.",
+ "This needs something that is not in the Workshop right now. Look for new things, then try again.",
+ "Leila is already working on this one.",
+ "Leila's folder was moved meanwhile. Try again."
 ]

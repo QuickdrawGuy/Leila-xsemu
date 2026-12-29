@@ -11,6 +11,33 @@ pub(super) fn usable() -> bool {
     std::arch::is_x86_feature_detected!("bmi2")
 }
 
+fn without_pext() -> bool {
+    static PLAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PLAIN.get_or_init(|| {
+        let id = __cpuid(0);
+        let mut maker = [0; 12];
+        for (to, from) in maker.chunks_mut(4).zip([id.ebx, id.edx, id.ecx]) {
+            to.copy_from_slice(&from.to_le_bytes());
+        }
+        plain_for(&maker, family(__cpuid(1).eax), std::env::var("LEILA_UNPACK_FAST").ok().as_deref())
+    })
+}
+
+fn family(signature: u32) -> u32 {
+    match signature >> 8 & 15 {
+        15 => 15 + (signature >> 20 & 0xff),
+        low => low,
+    }
+}
+
+fn plain_for(maker: &[u8; 12], family: u32, asked: Option<&str>) -> bool {
+    match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("plain") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => (maker == b"AuthenticAMD" || maker == b"HygonGenuine") && family < 0x19,
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct History {
     ep: Bc7Ep,
@@ -245,7 +272,8 @@ pub(super) fn decode_block(
         }
     });
     history[i % HISTORY] = History { ep, ix };
-    block.copy_from_slice(&pack(control, &ep, ix));
+    let made = if without_pext() { pack_plain(control, &ep, ix) } else { pack(control, &ep, ix) };
+    block.copy_from_slice(&made);
     Ok(())
 }
 
@@ -301,9 +329,148 @@ fn pack(control: &Control, ep: &Bc7Ep, ix: [u64; 2]) -> [u8; 16] {
 }
 
 #[inline]
+fn gather(v: u64, field: u32, width: u32) -> u64 {
+    if width == 0 {
+        return 0;
+    }
+    const ONES: [u64; 5] = [0x1111_1111_1111_1111, 0x0101_0101_0101_0101, 0x0001_0001_0001_0001, 0x0000_0001_0000_0001, 1];
+    let mut kind = field.trailing_zeros() as usize - 2;
+    let apart = field - width;
+    let (mut width, mut apart_now) = (width, apart);
+    let mut v = v >> apart & ONES[kind].wrapping_mul((1 << width) - 1);
+    while kind < 4 {
+        kind += 1;
+        let even = ONES[kind].wrapping_mul((1 << width) - 1);
+        v = v & even | v >> apart_now & even << width;
+        (width, apart_now) = (2 * width, 2 * apart_now);
+    }
+    v
+}
+
+#[inline]
+fn pack_plain(control: &Control, ep: &Bc7Ep, ix: [u64; 2]) -> [u8; 16] {
+    let mut w = Bits {
+        v: control.prefix.v,
+        at: control.prefix.at,
+    };
+    let pair = |row: usize, ch: usize| {
+        u64::from(ep.rows[row][2 * ch]) | u64::from(ep.rows[row][2 * ch + 1]) << 16
+    };
+    let pair01 = |ch| pair(0, ch) | pair(1, ch) << 32;
+    let three = control.subsets == 3;
+
+    for ch in control.order {
+        let mask = control.fields[ch];
+        let width = (mask & 0xffff).count_ones();
+        let mut code = gather(pair01(ch) & mask, 16, width);
+        let mut n = control.field_bits[ch];
+        if three {
+            code |= gather(pair(2, ch) & mask & 0xffff_ffff, 16, width) << n;
+            n += 2 * width;
+        }
+        put(&mut w, code, n);
+    }
+    let mask = control.pbit_mask;
+    if mask != 0 {
+        let at = mask.trailing_zeros();
+        let close = |v: u64| {
+            let v = (v & mask) >> at;
+            if mask >> 16 & 0xffff == 0 { v | v >> 31 } else { v | v >> 15 | v >> 30 | v >> 45 }
+        };
+        let mut count = control.pbit_count;
+        let mut pbits = close(pair01(0)) & ((1 << count) - 1);
+        if three {
+            pbits |= (close(pair(2, 0) & 0xffff_ffff) & 3) << count;
+            count += count / 2;
+        }
+        put(&mut w, pbits, count);
+    }
+    for set in control.index_order {
+        let bits = u32::from(control.index_bits[set]);
+        if bits == 0 {
+            continue;
+        }
+        let mut v = gather(ix[set], 4, bits);
+        let mut anchors = control.index_live[set] & !control.index_masks[set];
+        let n = 16 * bits - anchors.count_ones();
+        while anchors != 0 {
+            let top = 63 - anchors.leading_zeros();
+            anchors ^= 1 << top;
+            let at = top / 4 * bits + bits - 1;
+            let below = (1u64 << at) - 1;
+            v = v & below | v >> 1 & !below;
+        }
+        put(&mut w, v, n);
+    }
+    w.v.to_le_bytes()
+}
+
+#[inline]
 fn put(w: &mut Bits, v: u64, n: u32) {
     if w.at < 128 {
         w.v |= u128::from(v) << w.at;
     }
     w.at += n;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_makers_with_a_slow_pext_go_without_it() {
+        let (amd, intel) = (b"AuthenticAMD", b"GenuineIntel");
+        assert_eq!((family(0x0087_0F10), family(0x00A2_0F10), family(0x000B_0671)), (0x17, 0x19, 6));
+        assert!(plain_for(amd, 0x17, None) && plain_for(b"HygonGenuine", 0x18, Some("1")));
+        assert!(!plain_for(amd, 0x19, None) && !plain_for(amd, 0x1a, None) && !plain_for(intel, 6, None));
+        assert!(!plain_for(amd, 0x17, Some("0")) && plain_for(intel, 6, Some(" plain ")));
+    }
+
+    #[test]
+    fn a_block_is_packed_alike_without_pext() {
+        if !usable() {
+            return;
+        }
+        let t = super::super::Tables::builtin().unwrap();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut seen = 0;
+        for control in t.ctrl7.iter().copied().filter(|&c| c != 0).map(Control::new) {
+            for round in 0..64 {
+                let mut ep = Bc7Ep { ctrl: control.ctrl, ..Default::default() };
+                for row in &mut ep.rows {
+                    for v in row {
+                        *v = if round == 0 { u16::MAX } else { next() as u16 };
+                    }
+                }
+                let ix = if round == 0 { [u64::MAX; 2] } else { [next(), next()] };
+                let want = unsafe { pack(&control, &ep, ix) };
+                assert_eq!(pack_plain(&control, &ep, ix), want, "control {:#x}", control.ctrl);
+                seen += 1;
+            }
+        }
+        assert!(seen > 10_000, "{seen}");
+    }
+
+    #[test]
+    #[ignore = "a timing"]
+    fn without_pext_timing() {
+        let t = super::super::Tables::builtin().unwrap();
+        let controls: Vec<Control> = t.ctrl7.iter().copied().filter(|&c| c != 0).map(Control::new).collect();
+        let ep = Bc7Ep { rows: [[0x5a5a; 8]; 3], ..Default::default() };
+        let ix = [0x1234_5678_9abc_def0; 2];
+        for plain in [false, true, false, true] {
+            let began = std::time::Instant::now();
+            for i in 0..2_000_000 {
+                let control = &controls[i % controls.len()];
+                std::hint::black_box(if plain { pack_plain(control, &ep, ix) } else { unsafe { pack(control, &ep, ix) } });
+            }
+            println!("plain {plain}: {:.1} ns a block", began.elapsed().as_secs_f64() * 1e9 / 2e6);
+        }
+    }
 }
