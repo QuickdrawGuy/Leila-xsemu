@@ -33,8 +33,9 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 fn fidelityfx(out: &Path) -> Result<()> {
-    // Same upstream URLs and pinned hashes as Leila's original build.ps1.
-    let base = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.1/Kits/FidelityFX";
+    // Retain the existing adapter's verified optional AMD runtime.
+    // The SDK version is independent of Leila's launcher version.
+    let base = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX";
     let dir = out.join("amd");
     fs::create_dir_all(&dir)?;
     for (name, expected) in [
