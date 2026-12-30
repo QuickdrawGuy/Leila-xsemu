@@ -103,6 +103,7 @@ extern "C" fn detach_all() {
 }
 
 fn end_process() {
+    crate::last_line("process exit: the title's images did not detach in time, the process ends now, code 1\n");
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(
             windows_sys::Win32::System::Threading::GetCurrentProcess(),

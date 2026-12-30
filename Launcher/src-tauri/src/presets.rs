@@ -37,10 +37,10 @@ pub static PRESETS: [Preset; 13] = [
         id: "max-fps",
         name: "Max FPS",
         group: "speed",
-        description: "Speed comes first: a softer picture, half the draw distance and quiet streets.",
-        gives_up: "a lot of sharpness, some texture detail, half of the draw distance, and more than half of the people and traffic.",
+        description: "Speed comes first: a softer picture, simple light, shadows and water, half the draw distance and quiet streets.",
+        gives_up: "a lot of sharpness, some texture detail, half of the draw distance, most of the grass, a lot of mirror and water detail, many shadows, and more than half of the people and traffic.",
         for_whom: "PCs that need the most speed, with 8 GB of video memory or more.",
-        detail: "series-s",
+        detail: "max-fps",
         console: "series-s",
         upscaling: "performance",
         texture_detail: 1,
@@ -55,10 +55,10 @@ pub static PRESETS: [Preset; 13] = [
         id: "performance",
         name: "High FPS",
         group: "speed",
-        description: "More speed, with full textures and the light and shadows of Quality.",
-        gives_up: "some sharpness, some draw distance, and half of the people and traffic.",
+        description: "More speed, with full textures and simpler shadows, mirrors, water and fog.",
+        gives_up: "some sharpness, some draw distance, some grass, a lot of mirror and water detail, some shadows and fog, and half of the people and traffic.",
         for_whom: "PCs that need more speed, with 8 GB of video memory or more.",
-        detail: "series-s",
+        detail: "high-fps",
         console: "series-s",
         upscaling: "balanced",
         texture_detail: 0,
@@ -73,10 +73,10 @@ pub static PRESETS: [Preset; 13] = [
         id: "balanced",
         name: "More FPS",
         group: "speed",
-        description: "As sharp as Quality, with a slightly shorter draw distance and fewer people and cars.",
-        gives_up: "a little draw distance, and a quarter of the people and traffic.",
+        description: "As sharp as Quality, with lighter shadows, mirrors and water, a slightly shorter draw distance, and fewer people and cars.",
+        gives_up: "a little draw distance, some grass, some mirror and water detail, some shadows, and a quarter of the people and traffic.",
         for_whom: "PCs that need a little more speed, with 8 GB of video memory or more.",
-        detail: "series-s",
+        detail: "more-fps",
         console: "series-s",
         upscaling: "quality",
         texture_detail: 0,
@@ -289,6 +289,7 @@ pub struct Saved {
     pub kept_frame_gen: Option<String>,
     pub kept_fps_cap: Option<u32>,
     pub undo: Option<Box<Undo>>,
+    pub mine: Option<Box<Undo>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -344,7 +345,20 @@ pub struct Status {
     pub reason: String,
     pub best: Option<Wish>,
     pub can_undo: bool,
+    pub own: bool,
+    pub mine: bool,
     pub too_small: BTreeMap<&'static str, String>,
+}
+
+fn is_faster(p: &Preset) -> bool {
+    ["more-fps", "high-fps", "max-fps"].contains(&p.detail)
+}
+
+fn lower_the_faster(o: &mut Options) {
+    let before = |p: &Preset| Preset { detail: "series-s", ..*p };
+    let Some(p) = PRESETS.iter().find(|p| is_faster(p) && matches(&before(p), o)) else { return };
+    o.graphics.levels = graphics(p).levels;
+    o.preset = p.detail.into();
 }
 
 pub fn graphics(p: &Preset) -> Graphics {
@@ -457,7 +471,7 @@ pub fn apply(p: &Preset, o: &mut Options, saved: &mut Saved) {
 pub fn reset(cfg: &mut Config, f: &Facts) -> Result<(), String> {
     let (mut next, mut saved) = (Config::first().options, Saved::default());
     start(&mut next, &mut saved, f);
-    choose(cfg, next, saved)
+    choose(cfg, next, saved, f)
 }
 
 pub fn start(o: &mut Options, saved: &mut Saved, f: &Facts) {
@@ -481,12 +495,18 @@ pub fn upgrade(cfg: &mut Config) {
     cfg.options = usable(cfg.options.clone(), &Options::default());
     if cfg.settings_version < 23 {
         same_frames(&mut cfg.options);
-        if let Some(undo) = &mut cfg.presets.undo {
-            same_frames(&mut undo.options);
+        for kept in [&mut cfg.presets.undo, &mut cfg.presets.mine].into_iter().flatten() {
+            same_frames(&mut kept.options);
         }
     }
     if cfg.settings_version < 24 {
         crate::launch::same_screen(&mut cfg.options, crate::system::screen());
+    }
+    if cfg.settings_version < 25 {
+        lower_the_faster(&mut cfg.options);
+        if let Some(kept) = &mut cfg.presets.undo {
+            lower_the_faster(&mut kept.options);
+        }
     }
     cfg.settings_version = cfg.settings_version.max(crate::config::SETTINGS_VERSION);
 }
@@ -521,11 +541,11 @@ fn line(label: &'static str, value: &str, lower: bool) -> Line {
 
 fn lines(p: &Preset) -> Vec<Line> {
     let detail = match p.detail {
-        "medium" => "A little lighter",
+        "medium" | "more-fps" => "A little lighter",
         "series-s" | "series-x" => "As on console",
         "maximum" => "Highest",
-        "low" => "Lower",
-        "max" => "Lowest",
+        "low" | "high-fps" => "Lower",
+        "max" | "max-fps" => "Lowest",
         _ => "Higher",
     };
     let upscaling = match p.upscaling {
@@ -557,7 +577,7 @@ fn lines(p: &Preset) -> Vec<Line> {
     let rate = p.fps_cap.map_or("Your choice".to_string(), |n| n.to_string());
     vec![
         line("Console profile", if p.console == "series-x" { "Series X" } else { "Series S" }, false),
-        line("World detail", detail, matches!(p.detail, "low" | "max" | "medium")),
+        line("World detail", detail, matches!(p.detail, "low" | "max" | "medium") || is_faster(p)),
         line("Draw distance", distance, p.draw.is_some() || p.detail == "low"),
         line("People and traffic", p.streets.unwrap_or("As in the game"), p.streets.is_some()),
         line("Upscaler mode", upscaling, matches!(p.upscaling, "balanced" | "performance" | "ultraperformance")),
@@ -594,7 +614,7 @@ pub fn status(cfg: &Config, specs: &Specs) -> Status {
     let best = [Wish::Balanced, Wish::Smoother, Wish::BestPicture, Wish::Lighter, Wish::Lightest].into_iter().find(|w| plans.iter().any(|p| p.on && p.wish == *w));
     let (recommended, reason) = recommend(&facts);
     let too_small = PRESETS.iter().filter_map(|p| Some((p.id, too_small(p, &facts)?))).collect();
-    Status { current: if plain { current(o) } else { CUSTOM }.into(), chosen: saved.chosen.clone(), recommended: recommended.id.into(), reason, best, can_undo: saved.undo.is_some(), too_small }
+    Status { current: if plain { current(o) } else { CUSTOM }.into(), chosen: saved.chosen.clone(), recommended: recommended.id.into(), reason, best, can_undo: saved.undo.is_some(), own: is_own(o, plain, &facts), mine: mine_waits(cfg), too_small }
 }
 
 #[tauri::command]
@@ -619,21 +639,100 @@ pub fn presets_apply(id: String, options: Options, shared: State<Arc<Shared>>) -
     let preset = find(&id).ok_or("That preset does not exist.")?;
     options.validate()?;
     let options = crate::launch::with_game_choices(options);
+    let facts = crate::hardware::facts_here(crate::specs());
     let cfg = Config::try_update(|cfg| {
         let before = Undo::of(&options, &cfg.presets);
         let (mut next, mut saved) = (options, cfg.presets.clone());
         apply(preset, &mut next, &mut saved);
         saved.undo = Some(Box::new(before));
-        choose(cfg, next, saved)
+        choose(cfg, next, saved, &facts)
     })?;
     let _ = crate::game_settings::apply(&cfg.data_dir(), &cfg.options);
     Ok(cfg.options)
 }
 
-pub fn choose(cfg: &mut Config, options: Options, mut saved: Saved) -> Result<(), String> {
+pub fn is_own(o: &Options, plain: bool, f: &Facts) -> bool {
+    !plain || current(o) == CUSTOM && !best::fitted(o, f)
+}
+
+fn with_picture_of(now: &Options, mine: &Options) -> Options {
+    let mut graphics = mine.graphics.clone();
+    graphics.gamma = now.graphics.gamma;
+    graphics.fsr_sharpness = now.graphics.fsr_sharpness;
+    let (theirs, now) = (mine.clone(), now.clone());
+    Options {
+        graphics,
+        preset: theirs.preset,
+        console: theirs.console,
+        resolution: theirs.resolution,
+        upscaler: theirs.upscaler,
+        dlss: theirs.dlss,
+        dlss_model: theirs.dlss_model,
+        sharpening: theirs.sharpening,
+        texture_detail: theirs.texture_detail,
+        texture_auto: theirs.texture_auto,
+        texture_near: theirs.texture_near,
+        rt_shadows: theirs.rt_shadows,
+        kept_mips_mb: theirs.kept_mips_mb,
+        stream_budget_mb: theirs.stream_budget_mb,
+        frame_gen: theirs.frame_gen,
+        frame_gen_x: theirs.frame_gen_x,
+        fsr_multi: theirs.fsr_multi,
+        even_steps: theirs.even_steps,
+        frame_pacing: theirs.frame_pacing,
+        hudless: theirs.hudless,
+        fps_cap: theirs.fps_cap,
+        ..now
+    }
+}
+
+fn mine_on(cfg: &Config) -> Option<(Options, Undo)> {
+    let mine = cfg.presets.mine.as_deref()?.clone();
+    Some((usable(with_picture_of(&cfg.options, &mine.options), &cfg.options), mine))
+}
+
+fn mine_waits(cfg: &Config) -> bool {
+    let text = |o: &Options| serde_json::to_value(o).ok();
+    mine_on(cfg).is_some_and(|(options, mine)| text(&options) != text(&cfg.options) || mine.look != enhancements::look(cfg))
+}
+
+pub fn remember(saved: &mut Saved, before: &Undo, f: &Facts) {
+    if is_own(&before.options, before.look.is_empty(), f) {
+        saved.mine = Some(Box::new(before.clone()));
+    }
+}
+
+pub fn seeks_mine(cfg: &Config) -> bool {
+    cfg.presets.mine.is_none() && cfg.presets.undo.is_some()
+}
+
+pub fn find_mine(cfg: &mut Config, f: &Facts) -> bool {
+    let Some(before) = cfg.presets.undo.clone().filter(|_| cfg.presets.mine.is_none()) else { return false };
+    remember(&mut cfg.presets, &before, f);
+    cfg.presets.mine.is_some()
+}
+
+pub fn take_mine(cfg: &mut Config, options: Options, f: &Facts) -> Result<(), String> {
+    cfg.options = options;
+    let (next, mine) = mine_on(cfg).ok_or("There are no settings of your own yet.")?;
+    let mut before = Undo::of(&cfg.options, &cfg.presets);
+    before.look = enhancements::look(cfg);
+    enhancements::set_look(cfg, &mine.look)?;
+    remember(&mut cfg.presets, &before, f);
+    cfg.presets.chosen = mine.chosen;
+    cfg.presets.kept_frame_gen = mine.kept_frame_gen;
+    cfg.presets.kept_fps_cap = mine.kept_fps_cap;
+    cfg.presets.undo = Some(Box::new(before));
+    cfg.options = next;
+    Ok(())
+}
+
+pub fn choose(cfg: &mut Config, options: Options, mut saved: Saved, f: &Facts) -> Result<(), String> {
     let mut before = saved.undo.take().unwrap_or_else(|| Box::new(Undo::of(&cfg.options, &cfg.presets)));
     before.look = enhancements::look(cfg);
     enhancements::set_look(cfg, &BTreeSet::new())?;
+    saved.mine = cfg.presets.mine.take();
+    remember(&mut saved, &before, f);
     saved.undo = Some(before);
     cfg.options = options;
     cfg.presets = saved;
@@ -648,7 +747,7 @@ pub fn go_back(cfg: &mut Config) -> Result<(), String> {
     Ok(())
 }
 
-fn usable(mut old: Options, now: &Options) -> Options {
+pub(crate) fn usable(mut old: Options, now: &Options) -> Options {
     crate::picture::drop_unknown(&mut old.graphics);
     if old.validate().is_ok() {
         return old;
@@ -703,6 +802,23 @@ pub fn presets_reset(shared: State<Arc<Shared>>) -> Result<Options, String> {
     let facts = crate::hardware::facts_here(crate::specs());
     reset_shared(&Config::load())?;
     let cfg = Config::try_update(|cfg| reset(cfg, &facts))?;
+    let _ = crate::game_settings::apply(&cfg.data_dir(), &cfg.options);
+    Ok(cfg.options)
+}
+
+#[tauri::command]
+pub fn presets_mine(options: Options, shared: State<Arc<Shared>>) -> Result<Options, String> {
+    let busy = shared.busy.lock().unwrap();
+    if *busy {
+        return Err(shared.busy_text("Close the game first, then change the setting."));
+    }
+    if crate::launch::game_running() {
+        return Err("Close the game first, then change the setting.".into());
+    }
+    options.validate()?;
+    let options = crate::launch::with_game_choices(options);
+    let facts = crate::hardware::facts_here(crate::specs());
+    let cfg = Config::try_update(|cfg| take_mine(cfg, options, &facts))?;
     let _ = crate::game_settings::apply(&cfg.data_dir(), &cfg.options);
     Ok(cfg.options)
 }
@@ -847,12 +963,22 @@ mod tests {
         assert_eq!(changed_by(&choices).lines().collect::<Vec<_>>(), before.lines().collect::<Vec<_>>());
     }
 
+    fn heap_stays() -> Option<String> {
+        crate::switches::heap_stays(&crate::engine::build()).map(|(k, v)| format!("{k} = {v}"))
+    }
+
     #[test]
     fn the_speed_floor_is_unchanged() {
         let newer = |l: &str| crate::switches::PLAIN_SPEED_OFF.iter().any(|k| l.starts_with(&format!("{k} = ")));
         let free = ["LEILA_SSR_WAVEWIDE = 1", "LEILA_WATER_CLEAR = 1", "LEILA_WATER_UNWRITTEN = 1"];
         let now = sent_by(&["default", "very-low-memory", "low-memory", "console", "slow-processor"]);
-        let (speed, now): (Vec<&str>, Vec<&str>) = now.lines().partition(|l| newer(l));
+        let memory = |l: &str| crate::switches::MEMORY_BACK.iter().any(|k| l == format!("{k} = 1"));
+        let (given_back, now): (Vec<&str>, Vec<&str>) = now.lines().partition(|l| memory(l));
+        assert_eq!(given_back.len(), 5 * 4 * 5);
+        let stays = heap_stays();
+        let (left_alone, now): (Vec<&str>, Vec<&str>) = now.into_iter().partition(|l| stays.as_deref() == Some(*l));
+        assert_eq!(left_alone.len(), if stays.is_some() { 5 * 4 } else { 0 });
+        let (speed, now): (Vec<&str>, Vec<&str>) = now.into_iter().partition(|l| newer(l));
         assert_eq!(speed.len(), 5 * 4 * 8);
         let (held, now): (Vec<&str>, Vec<&str>) = now.into_iter().partition(|l| *l == "LEILA_FRAME_CAP_PACE = 1");
         assert_eq!(held.len(), 4);
@@ -866,8 +992,9 @@ mod tests {
     fn ultra_and_maximum_send_what_they_always_sent() {
         let now = sent_by(&["console-sharp", "maximum"]);
         let before: Vec<&str> = include_str!("../testdata/strong-presets.txt").lines().collect();
-        let newer = |l: &&str| crate::switches::PLAIN_SPEED_OFF.iter().any(|k| l.starts_with(&format!("{k} = ")));
-        assert_eq!(by_pc(now.lines().filter(|l| !newer(l))), by_pc(before));
+        let newer = |l: &&str| crate::switches::PLAIN_SPEED_OFF.iter().any(|k| l.starts_with(&format!("{k} = "))) || crate::switches::MEMORY_BACK.iter().any(|k| **l == format!("{k} = 1"));
+        let stays = heap_stays();
+        assert_eq!(by_pc(now.lines().filter(|l| !newer(l) && stays.as_deref() != Some(*l))), by_pc(before));
     }
 
     #[test]
@@ -1141,15 +1268,63 @@ mod tests {
     #[test]
     fn the_faster_presets_change_only_what_their_text_says() {
         let full = sent(&applied("quality"));
-        for (id, scale, textures, draw, streets) in [("max-fps", "0.5", 1, "50%", "40%"), ("performance", "0.58", 0, "70%", "50%"), ("balanced", "0.667", 0, "80%", "75%")] {
+        for (id, scale, textures, draw, streets, lower) in [("max-fps", "0.5", 1, "50%", "40%", 19), ("performance", "0.58", 0, "70%", "50%", 13), ("balanced", "0.667", 0, "80%", "75%", 7)] {
             let o = applied(id);
             assert_eq!((crate::launch::render_scale(&o.dlss), o.texture_detail, o.console.as_str()), (scale, textures, "series-s"), "{id}");
             let mut wanted = full.clone();
+            let lowered: BTreeMap<_, _> = sent(&o).into_iter().filter(|(k, v)| !crate::picture::DIALS.contains(k) && full.get(k) != Some(v)).collect();
+            assert_eq!(lowered.len(), lower, "{id}");
+            wanted.extend(lowered);
             wanted.extend([("draw_scale", draw.to_string()), ("crowd_density", streets.to_string()), ("traffic_density", streets.to_string())]);
             assert_eq!(sent(&o), wanted, "{id}");
             let p = find(id).unwrap();
             let shown: Vec<_> = lines(p).into_iter().map(|l| (l.label, l.value)).collect();
             assert!(shown.contains(&("Draw distance", draw.into())) && shown.contains(&("People and traffic", streets.into())));
+        }
+    }
+
+    #[test]
+    fn each_faster_preset_is_lighter_than_the_one_before() {
+        let weight = |v: &str| match v {
+            "off" | "low" => 0.0,
+            "medium" => 1.0,
+            "high" => 2.0,
+            "default" | "on" => 9.0,
+            "256" | "128" => 0.0,
+            other => other.parse::<f32>().unwrap(),
+        };
+        let heavier_is_lower = ["small_cull_threshold", "decoration_texture_shift"];
+        let sets = ["quality", "balanced", "performance", "max-fps"].map(|id| sent(&applied(id)));
+        for pair in sets.windows(2) {
+            for (key, value) in pair[0].iter().filter(|(k, _)| !crate::picture::DIALS.contains(k) && **k != "gamma") {
+                let next = &pair[1][key];
+                if heavier_is_lower.contains(key) {
+                    assert!(value == "default" || next == value, "{key}");
+                } else {
+                    assert!(weight(next) <= weight(value), "{key}: {value} then {next}");
+                }
+            }
+            assert_ne!(pair[0], pair[1]);
+        }
+    }
+
+    #[test]
+    fn a_faster_preset_from_before_gets_the_lower_levels() {
+        for p in PRESETS.iter().filter(|p| is_faster(p)) {
+            let mut cfg = Config { install_dir: std::env::temp_dir().join("leila-faster-none"), settings_version: 24, ..Default::default() };
+            apply(&Preset { detail: "series-s", ..*p }, &mut cfg.options, &mut cfg.presets);
+            cfg.options.graphics.gamma = 20;
+            cfg.options.graphics.extras.insert("rain".into());
+            assert_eq!(current(&cfg.options), CUSTOM);
+            let mut changed = cfg.clone();
+            changed.options.graphics.levels.insert("mirror_quality".into(), "ultra".into());
+            upgrade(&mut cfg);
+            cfg.options.validate().unwrap();
+            assert_eq!((current(&cfg.options), cfg.options.graphics.gamma), (p.id, 20));
+            assert!(cfg.options.graphics.extras.contains("rain"));
+            let own = text(&changed.options);
+            upgrade(&mut changed);
+            assert_eq!(text(&changed.options), own, "{}", p.id);
         }
     }
 
@@ -1186,12 +1361,93 @@ mod tests {
                 let (mut next, mut saved) = (cfg.options.clone(), cfg.presets.clone());
                 apply(p, &mut next, &mut saved);
                 next.validate().unwrap();
-                choose(&mut cfg, next, saved).unwrap();
+                choose(&mut cfg, next, saved, &Facts::default()).unwrap();
                 assert_eq!(status(&cfg, &card(16_000)).current, p.id);
                 go_back(&mut cfg).unwrap();
                 assert_eq!((text(&cfg.options), &cfg.presets.chosen), (text(&from.options), &from.presets.chosen), "{}", p.id);
             }
         }
+    }
+
+    fn owner_class() -> Facts {
+        Facts { screen: (1920, 1080), ..crate::hardware::facts_of(&pc("Intel Core i5", 12, 16_000, "NVIDIA GeForce RTX 2060 SUPER", 8_006)) }
+    }
+
+    fn own_set(f: &Facts) -> Options {
+        let mut o = Options::default();
+        best::fit(f, Wish::Balanced, &mut o, &mut Saved::default());
+        o.frame_gen = "fsr".into();
+        o.frame_gen_x = 4;
+        o.fsr_multi = true;
+        o.graphics.motion_blur = false;
+        o.sharpening = 0.0;
+        o
+    }
+
+    #[test]
+    fn a_set_of_the_player_survives_every_preset_and_comes_back() {
+        let f = owner_class();
+        let mut cfg = Config { install_dir: std::env::temp_dir().join("leila-mine-none"), options: own_set(&f), ..Default::default() };
+        let own = cfg.options.clone();
+        assert!(is_own(&own, true, &f) && !mine_waits(&cfg));
+        for id in ["max-fps", "quality", "maximum", "console"] {
+            let (mut next, mut saved) = (cfg.options.clone(), cfg.presets.clone());
+            apply(find(id).unwrap(), &mut next, &mut saved);
+            choose(&mut cfg, next, saved, &f).unwrap();
+            assert!(!is_own(&cfg.options, true, &f), "{id}");
+            assert_eq!(text(&cfg.presets.mine.as_ref().unwrap().options), text(&own), "{id}");
+        }
+        let now = cfg.options.clone();
+        best::take(&mut cfg, &f, Wish::Smoother, now).unwrap();
+        cfg.options.graphics.gamma = 20;
+        cfg.options.invert_mouse = true;
+        cfg = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        cfg.install_dir = std::env::temp_dir().join("leila-mine-none");
+        upgrade(&mut cfg);
+        assert!(mine_waits(&cfg));
+        let now = cfg.options.clone();
+        take_mine(&mut cfg, now.clone(), &f).unwrap();
+        let mut wanted = own.clone();
+        wanted.graphics.gamma = 20;
+        wanted.invert_mouse = true;
+        assert_eq!(text(&cfg.options), text(&wanted));
+        assert!(!mine_waits(&cfg));
+        go_back(&mut cfg).unwrap();
+        assert_eq!(text(&cfg.options), text(&now));
+        assert!(mine_waits(&cfg));
+    }
+
+    #[test]
+    fn a_reset_and_a_newer_own_set_are_kept_too() {
+        let f = owner_class();
+        let mut cfg = Config { install_dir: std::env::temp_dir().join("leila-mine-none"), options: own_set(&f), ..Default::default() };
+        let first = text(&cfg.options);
+        reset(&mut cfg, &f).unwrap();
+        assert_eq!(text(&cfg.presets.mine.as_ref().unwrap().options), first);
+        cfg.options.graphics.levels.insert("mirror_quality".into(), "high".into());
+        let second = cfg.options.clone();
+        take_mine(&mut cfg, second.clone(), &f).unwrap();
+        assert_eq!(text(&cfg.presets.mine.as_ref().unwrap().options), text(&second));
+        let now = cfg.options.clone();
+        take_mine(&mut cfg, now, &f).unwrap();
+        assert_eq!(text(&cfg.options), text(&second));
+        let mut none = Config { install_dir: std::env::temp_dir().join("leila-mine-none"), ..Default::default() };
+        assert!(take_mine(&mut none, Options::default(), &f).is_err());
+    }
+
+    #[test]
+    fn an_own_set_of_the_version_before_is_found_in_its_undo() {
+        let f = owner_class();
+        let own = own_set(&f);
+        let mut cfg = Config::default();
+        cfg.presets.undo = Some(Box::new(Undo::of(&own, &Saved::default())));
+        assert!(find_mine(&mut cfg, &f) && !find_mine(&mut cfg, &f));
+        assert_eq!(text(&cfg.presets.mine.as_ref().unwrap().options), text(&own));
+        let mut o = Options::default();
+        apply(find("quality").unwrap(), &mut o, &mut Saved::default());
+        let mut plain = Config::default();
+        plain.presets.undo = Some(Box::new(Undo::of(&o, &Saved::default())));
+        assert!(!find_mine(&mut plain, &f));
     }
 
     #[test]
@@ -1222,7 +1478,7 @@ mod tests {
             assert_eq!(gives("draw distance"), p.draw.is_some() || own["object_detail_distance"] == "0.5", "{}", p.id);
             assert_eq!(gives("sharpness"), crate::launch::render_scale(p.upscaling) < crate::launch::render_scale("quality"), "{}", p.id);
             assert_eq!(gives("grass"), matches!(own["grass_lod"].as_str(), "0.25" | "0.5"), "{}", p.id);
-            assert_eq!(gives("mirror and water detail"), own["mirror_quality"] == "medium", "{}", p.id);
+            assert_eq!(gives("mirror and water detail"), matches!(own["mirror_quality"].as_str(), "low" | "medium"), "{}", p.id);
             assert_eq!(gives("shadows"), own["rt_dynamic_shadows"] == "off" && own["shadow_particle_shadows"] == "off", "{}", p.id);
             assert_eq!(p.gives_up.starts_with("nothing."), own == quality && p.id == START, "{}", p.id);
             if p.card_gb >= FULL_TEXTURES_GB {
@@ -1240,7 +1496,7 @@ mod tests {
             for id in ["low-memory", "cinematic", "quality"] {
                 let (mut next, mut saved) = (cfg.options.clone(), cfg.presets.clone());
                 apply(find(id).unwrap(), &mut next, &mut saved);
-                choose(&mut cfg, next, saved).unwrap();
+                choose(&mut cfg, next, saved, &Facts::default()).unwrap();
             }
             cfg.options.frame_gen = "dlss".into();
             let before = text(&cfg.options);

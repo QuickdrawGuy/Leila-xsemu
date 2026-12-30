@@ -201,6 +201,7 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
         host.adapter_memory(),
         crate::perf_flags::low_vram_alloc(),
     );
+    let block = if crate::cardpack::buffers() { block.min(BLOCK_LOW_VRAM) } else { block };
     BLOCK_BYTES.store(block, Relaxed);
     let split = select_split(std::env::var("LEILA_TEX_POOLS").ok().as_deref());
     let asked = tight_alignment_asked(std::env::var("LEILA_TIGHT_ALIGNMENT").ok().as_deref());
@@ -353,6 +354,287 @@ pub(crate) fn release_aged_spares() {
     }
     let Some(allocator) = ALLOCATOR.get() else { return };
     unsafe { leila_d3d12ma_release_aged(allocator.raw, SPARE_GRACE_MS) };
+}
+
+pub(crate) mod small {
+    use std::collections::VecDeque;
+    use std::ffi::c_void;
+    use std::sync::{Mutex, OnceLock};
+
+    use windows::Win32::Graphics::Direct3D::ID3DDestructionNotifier;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    use windows::core::Interface;
+
+    pub(crate) const MOST: u64 = 1 << 20;
+    const SLOT: u64 = 64 << 10;
+    const HEAP: u64 = 64 * SLOT;
+
+    fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = leila_core::switch::on("LEILA_SMALL_TEX_PLACED");
+            if on {
+                tracing::info!("host texture: small plain textures are placed in heaps they share (LEILA_SMALL_TEX_PLACED)");
+            }
+            on
+        })
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Piece {
+        heap: u64,
+        at: u32,
+        n: u32,
+    }
+
+    impl Piece {
+        fn bits(self) -> u64 {
+            (u64::MAX >> (64 - self.n)) << self.at
+        }
+    }
+
+    struct Places<H> {
+        heaps: Vec<(u64, H, u64)>,
+        next: u64,
+        waiting: VecDeque<(u64, Piece)>,
+    }
+
+    impl<H: Clone> Places<H> {
+        const fn new() -> Places<H> {
+            Places { heaps: Vec::new(), next: 0, waiting: VecDeque::new() }
+        }
+
+        fn settle(&mut self, finished: u64) {
+            let heaps = &mut self.heaps;
+            self.waiting.retain(|&(after, piece)| {
+                let waits = finished < after;
+                if !waits && let Some(heap) = heaps.iter_mut().find(|h| h.0 == piece.heap) {
+                    heap.2 &= !piece.bits();
+                }
+                waits
+            });
+            let mut spare = false;
+            self.heaps.retain(|h| h.2 != 0 || !std::mem::replace(&mut spare, true));
+        }
+
+        fn take(&mut self, n: u32) -> Option<(Piece, H)> {
+            debug_assert!(n > 0 && n <= 64);
+            self.heaps.iter_mut().find_map(|(number, heap, taken)| {
+                let piece = (0..=64 - n).map(|at| Piece { heap: *number, at, n }).find(|p| *taken & p.bits() == 0)?;
+                *taken |= piece.bits();
+                Some((piece, heap.clone()))
+            })
+        }
+
+        fn add(&mut self, heap: H) {
+            self.next += 1;
+            self.heaps.push((self.next, heap, 0));
+        }
+
+        fn let_go(&mut self, piece: Piece, after: u64) {
+            self.waiting.push_back((after, piece));
+        }
+    }
+
+    static PLACES: Mutex<Places<ID3D12Heap>> = Mutex::new(Places::new());
+
+    fn places() -> std::sync::MutexGuard<'static, Places<ID3D12Heap>> {
+        PLACES.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    unsafe extern "system" fn gone(data: *mut c_void) {
+        let piece = unsafe { *Box::from_raw(data.cast::<Piece>()) };
+        places().let_go(piece, crate::host::started());
+    }
+
+    fn watch(texture: &ID3D12Resource, piece: Piece) -> bool {
+        let Ok(notifier) = texture.cast::<ID3DDestructionNotifier>() else { return false };
+        let data = Box::into_raw(Box::new(piece));
+        let watched = unsafe { notifier.RegisterDestructionCallback(Some(gone), data.cast()) };
+        if watched.is_err() {
+            drop(unsafe { Box::from_raw(data) });
+        }
+        watched.is_ok()
+    }
+
+    fn plain(desc: &D3D12_RESOURCE_DESC) -> bool {
+        let written = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && desc.SampleDesc.Count == 1 && (desc.Flags & written).0 == 0
+    }
+
+    pub(crate) fn texture(
+        host: &crate::host::Host,
+        device: &ID3D12Device10,
+        plain_desc: &D3D12_RESOURCE_DESC,
+        desc: &D3D12_RESOURCE_DESC1,
+        layout: u32,
+        casts: &[u32],
+    ) -> Option<ID3D12Resource> {
+        if !on() || !plain(plain_desc) {
+            return None;
+        }
+        let (bytes, alignment) = crate::poolheap::castable_info(host, plain_desc, casts).or_else(|| {
+            let info = unsafe { host.device.GetResourceAllocationInfo(0, &[*plain_desc]) };
+            (info.SizeInBytes != u64::MAX).then_some((info.SizeInBytes, info.Alignment))
+        })?;
+        if bytes == 0 || bytes > MOST || alignment > SLOT {
+            return None;
+        }
+        let n = bytes.div_ceil(SLOT) as u32;
+        let took = {
+            let mut places = places();
+            places.settle(crate::host::finished());
+            places.take(n)
+        };
+        let (piece, heap) = match took {
+            Some(took) => took,
+            None => {
+                let heap = make_heap(host)?;
+                let mut places = places();
+                places.add(heap);
+                places.take(n)?
+            }
+        };
+        let formats: Vec<DXGI_FORMAT> = casts.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
+        let mut made: Option<ID3D12Resource> = None;
+        let result = unsafe {
+            device.CreatePlacedResource2(
+                &heap,
+                u64::from(piece.at) * SLOT,
+                desc,
+                D3D12_BARRIER_LAYOUT(layout as i32),
+                None,
+                (!formats.is_empty()).then_some(formats.as_slice()),
+                &mut made,
+            )
+        };
+        let texture = made.filter(|_| result.is_ok());
+        let Some(texture) = texture.filter(|t| crate::poolheap::hold(t, &heap) && watch(t, piece)) else {
+            places().let_go(piece, 0);
+            return None;
+        };
+        Some(texture)
+    }
+
+    fn make_heap(host: &crate::host::Host) -> Option<ID3D12Heap> {
+        if !crate::cardmem::may_grow(HEAP) {
+            return None;
+        }
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: HEAP,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        unsafe { host.device.CreateHeap(&desc, &mut heap) }.ok()?;
+        let heap = heap?;
+        crate::hostmem::heap(crate::hostmem::Pool::Textures, &heap);
+        crate::host::name(&heap, || "small textures, a heap of them".to_owned());
+        Some(heap)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_place_is_taken_again_only_after_the_mark() {
+            let mut places = Places::new();
+            places.add(());
+            let (first, ()) = places.take(40).expect("room");
+            let (second, ()) = places.take(24).expect("room");
+            assert_eq!(first.bits() & second.bits(), 0);
+            assert!(places.take(1).is_none(), "full");
+            places.let_go(first, 7);
+            places.settle(6);
+            assert!(places.take(1).is_none(), "the card may still read it");
+            places.settle(7);
+            assert_eq!(places.take(40), Some((first, ())));
+            assert!(places.take(1).is_none());
+        }
+
+        #[test]
+        fn one_empty_heap_stays_and_a_number_is_never_given_twice() {
+            let mut places = Places::new();
+            (0..3).for_each(|_| places.add(()));
+            let kept: Vec<Piece> = (0..3).map(|_| places.take(64).expect("room").0).collect();
+            kept.iter().for_each(|&p| places.let_go(p, 1));
+            places.settle(1);
+            assert_eq!(places.heaps.len(), 1);
+            places.add(());
+            assert_eq!(places.heaps.last().map(|h| h.0), Some(4));
+            places.take(64);
+            places.take(64);
+            places.let_go(kept[2], 1);
+            places.settle(1);
+            assert!(places.take(1).is_none());
+        }
+
+        #[test]
+        fn two_threads_never_share_a_place() {
+            let places = Mutex::new(Places::new());
+            let owners = Mutex::new(std::collections::HashMap::<(u64, u32), usize>::new());
+            std::thread::scope(|s| {
+                for thread in 0..2usize {
+                    let (places, owners) = (&places, &owners);
+                    s.spawn(move || {
+                        let mut mine: VecDeque<Piece> = VecDeque::new();
+                        for turn in 0..4000u64 {
+                            let n = (turn % 16 + 1) as u32;
+                            let piece = {
+                                let mut places = places.lock().unwrap();
+                                places.settle(turn);
+                                places.take(n).unwrap_or_else(|| {
+                                    places.add(());
+                                    places.take(n).expect("a new heap")
+                                })
+                            }
+                            .0;
+                            for slot in piece.at..piece.at + piece.n {
+                                assert_eq!(owners.lock().unwrap().insert((piece.heap, slot), thread), None, "taken by another");
+                            }
+                            mine.push_back(piece);
+                            if mine.len() > 12 {
+                                let gone = mine.pop_front().unwrap();
+                                for slot in gone.at..gone.at + gone.n {
+                                    owners.lock().unwrap().remove(&(gone.heap, slot));
+                                }
+                                places.lock().unwrap().let_go(gone, turn);
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        #[test]
+        #[ignore = "requires a hardware D3D12 adapter"]
+        fn the_host_says_when_a_texture_is_gone() {
+            let host = crate::host::host().expect("D3D12 host");
+            let heap = make_heap(&host).expect("a heap");
+            places().add(heap.clone());
+            let (piece, _) = places().take(1).expect("room");
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 64,
+                Height: 64,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let mut made: Option<ID3D12Resource> = None;
+            unsafe { host.device.CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }.expect("placed");
+            let texture = made.expect("placed");
+            assert!(watch(&texture, piece), "this host does not say it: such textures are made alone");
+            assert!(places().waiting.is_empty());
+            drop(texture);
+            assert_eq!(places().waiting.back().map(|w| w.1), Some(piece));
+        }
+    }
 }
 
 thread_local! {

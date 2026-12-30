@@ -21,7 +21,11 @@ pub(super) struct Start {
 
 impl Start {
     pub(super) fn all(&self) -> &'static [(&'static str, &'static str)] {
-        if self.key == "graphics_card" { cards() } else { self.values }
+        match self.key {
+            "graphics_card" => cards(),
+            "sound_device" => *OUTPUTS.lock().unwrap_or_else(|e| e.into_inner()),
+            _ => self.values,
+        }
     }
 }
 
@@ -36,6 +40,37 @@ fn cards() -> &'static [(&'static str, &'static str)] {
         }
         list
     })
+}
+
+static OUTPUTS: Mutex<&'static [(&'static str, &'static str)]> = Mutex::new(WINDOWS_OUTPUT);
+const WINDOWS_OUTPUT: &[(&str, &str)] = &[("", "look.sound.windows")];
+
+pub(super) fn outputs_anew(s: &State) {
+    let kept = menu::value(s, "sound_device");
+    list_outputs(&[], kept.as_deref());
+    #[cfg(not(test))]
+    std::thread::spawn(move || list_outputs(&crate::sound_choice::outputs(), kept.as_deref()));
+}
+
+fn list_outputs(there: &[String], kept: Option<&str>) {
+    let mut names: Vec<&str> = Vec::new();
+    for name in there.iter().map(String::as_str).chain(kept) {
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let mut list = OUTPUTS.lock().unwrap_or_else(|e| e.into_inner());
+    if list.iter().skip(1).map(|o| o.0).eq(names.iter().copied()) || there.is_empty() && list.len() > 1 {
+        return;
+    }
+    let names = names.into_iter().map(|name| &*name.to_owned().leak()).map(|name| (name, name));
+    *list = WINDOWS_OUTPUT.iter().copied().chain(names).collect::<Vec<_>>().leak();
+}
+
+static LOOKS: std::sync::OnceLock<fn(&str, &str) -> bool> = std::sync::OnceLock::new();
+
+pub fn looks_with(set: fn(&str, &str) -> bool) {
+    let _ = LOOKS.set(set);
 }
 
 const OFF_ON: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on")];
@@ -238,7 +273,7 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "clear_particles", store: Store::Menu, values: OFF_ON, first: Some("LEILA_DLSS_REACTIVE") },
     Start { key: "menu_edges", store: Store::Menu, values: OFF_ON, first: Some("LEILA_HDR_FIXES") },
     Start { key: "single_bars", store: Store::Menu, values: OFF_ON, first: Some("LEILA_ULTRAWIDE_LETTERBOX") },
-    Start { key: "memory_back", store: Store::Menu, values: OFF_ON, first: Some("LEILA_EVICT_IDLE") },
+    Start { key: "memory_back", store: Store::Menu, values: ON_OFF, first: Some("LEILA_CARD_ROOM") },
     Start { key: "memory_ease", store: Store::Menu, values: OFF_ON, first: Some("LEILA_STREAM_PRESSURE") },
     Start { key: "whole_world", store: Store::Menu, values: OFF_ON, first: Some("LEILA_GEOMETRY_WHOLE") },
     Start { key: "light_shapes", store: Store::Menu, values: ON_OFF, first: Some("LEILA_MESH_LEAN") },
@@ -249,6 +284,12 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "cores_fit", store: Store::Menu, values: OFF_ON, first: Some("LEILA_CORES_FIT") },
     Start { key: "card_uploads", store: Store::Menu, values: OFF_ON, first: Some("LEILA_CARD_UPLOADS") },
     Start { key: "upload_order", store: Store::Menu, values: OFF_ON, first: Some("LEILA_COPIES_BEFORE_TILES") },
+    Start { key: "card_pack", store: Store::Menu, values: ON_OFF, first: Some("LEILA_CARD_PACK") },
+    Start { key: "pc_memory", store: Store::Menu, values: OFF_ON, first: Some("LEILA_PC_HEAPS_SMALL") },
+    Start { key: "reset_clean", store: Store::Menu, values: OFF_ON, first: Some("LEILA_RESET_CLEAN") },
+    Start { key: "save_beside", store: Store::Menu, values: OFF_ON, first: Some("LEILA_SAVE_BESIDE") },
+    Start { key: "warp_smooth", store: Store::Menu, values: OFF_ON, first: Some("LEILA_FRAME_WARP_SMOOTH") },
+    Start { key: "fg_wake", store: Store::Menu, values: OFF_ON, first: Some("LEILA_FG_WAKE") },
     Start { key: "storage_held", store: Store::Menu, values: OFF_ON, first: Some("LEILA_STORAGE_HELD") },
     Start { key: "lists_ahead", store: Store::Menu, values: OFF_ON, first: Some("LEILA_LISTS_AHEAD") },
     Start { key: "late_unmap", store: Store::Menu, values: OFF_ON, first: Some("LEILA_LATE_UNMAP") },
@@ -343,6 +384,51 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "pad_lights", store: Store::Menu, values: OFF_ON, first: Some("LEILA_PAD_LIGHTS") },
     Start { key: "photo_pictures", store: Store::Menu, values: OFF_ON, first: Some("LEILA_PHOTO_FOLDER") },
     Start { key: "shader_bar", store: Store::Menu, values: ON_OFF, first: Some("LEILA_SHADER_BAR") },
+    Start { key: "clean_picture", store: Store::Menu, values: OFF_ON, first: Some("LEILA_CLEAN_PICTURE") },
+    Start {
+        key: "yellow",
+        store: Store::Menu,
+        values: &[("100", "100%"), ("75", "75%"), ("50", "50%"), ("25", "25%"), ("0", "menu.choice.off")],
+        first: Some("LEILA_YELLOW"),
+    },
+    Start { key: "dark_corners", store: Store::Menu, values: ON_OFF, first: Some("LEILA_DARK_CORNERS") },
+    Start { key: "dark_edges", store: Store::Menu, values: ON_OFF, first: Some("LEILA_DARK_EDGES") },
+    Start { key: "heat_haze", store: Store::Menu, values: ON_OFF, first: Some("LEILA_HEAT_HAZE") },
+    Start { key: "screen_overlay", store: Store::Menu, values: ON_OFF, first: Some("LEILA_SCREEN_OVERLAY") },
+    Start { key: "flares", store: Store::Menu, values: ON_OFF, first: Some("LEILA_FLARES") },
+    Start { key: "aim_dark", store: Store::Menu, values: ON_OFF, first: Some("LEILA_AIM_DARK") },
+    Start {
+        key: "texture_scale",
+        store: Store::Menu,
+        values: &[("off", "menu.choice.off"), ("auto", "menu.choice.auto"), ("always", "look.choice.always")],
+        first: Some("LEILA_TEXTURE_SCALE"),
+    },
+    Start {
+        key: "shadow_detail",
+        store: Store::Menu,
+        values: &[
+            ("off", "look.shadows.game"),
+            ("lighter", "look.shadows.lighter"),
+            ("sharper", "look.shadows.sharper"),
+            ("highest", "look.shadows.highest"),
+        ],
+        first: Some("LEILA_SHADOW_DETAIL"),
+    },
+    Start {
+        key: "card_pace",
+        store: Store::Menu,
+        values: &[("0", "menu.choice.off"), ("auto", "menu.choice.auto")],
+        first: Some("LEILA_CARD_PACE"),
+    },
+    Start { key: "menu_rate", store: Store::Menu, values: &[("0", "menu.choice.off"), ("60", "60"), ("120", "120")], first: Some("LEILA_MENU_RATE") },
+    Start {
+        key: "volume",
+        store: Store::Menu,
+        values: &[("100", "100%"), ("90", "90%"), ("80", "80%"), ("70", "70%"), ("60", "60%"), ("50", "50%"), ("40", "40%"), ("30", "30%"), ("20", "20%"), ("10", "10%"), ("0", "0%")],
+        first: Some("LEILA_VOLUME"),
+    },
+    Start { key: "mute_background", store: Store::Menu, values: OFF_ON, first: Some("LEILA_MUTE_BACKGROUND") },
+    Start { key: "sound_device", store: Store::Menu, values: WINDOWS_OUTPUT, first: Some("LEILA_SOUND_DEVICE") },
 ];
 
 pub(super) const PICTURE: &[&str] = &[
@@ -371,6 +457,12 @@ pub(super) const PICTURE: &[&str] = &[
     "cores_fit",
     "card_uploads",
     "upload_order",
+    "card_pack",
+    "pc_memory",
+    "reset_clean",
+    "save_beside",
+    "warp_smooth",
+    "fg_wake",
     "storage_held",
     "lists_ahead",
     "late_unmap",
@@ -401,6 +493,21 @@ pub(super) const PICTURE: &[&str] = &[
     "pad_lights",
     "photo_pictures",
     "shader_bar",
+    "clean_picture",
+    "yellow",
+    "dark_corners",
+    "dark_edges",
+    "heat_haze",
+    "screen_overlay",
+    "flares",
+    "aim_dark",
+    "texture_scale",
+    "shadow_detail",
+    "card_pace",
+    "menu_rate",
+    "volume",
+    "mute_background",
+    "sound_device",
 ];
 
 pub(super) fn why_not(s: &State, i: usize) -> Option<&'static str> {
@@ -411,7 +518,7 @@ pub(super) fn why_not(s: &State, i: usize) -> Option<&'static str> {
         "mfg_unlocker" | "fg_backend" if leila_gpu::dlssfg::needs_newer_rtx() => Some("look.why.frames_dlss"),
         "graphics_card" if STARTS[i].all().len() < 3 => Some("look.why.one_card"),
         "cores_fit" if start("processor").is_some_and(|i| seen(s, i) == 1) => Some("look.why.cores_together"),
-        "card_uploads" if !leila_gpu::card_writes_offered() => Some("look.why.direct"),
+        "card_uploads" if !leila_gpu::whole_card_written() => Some("look.why.direct"),
         "late_unmap" if few_cores() => Some("look.why.six_cores"),
         "volume_alias" if !leila_gpu::radeon_card() => Some("look.why.any_radeon"),
         "card_tables" if leila_gpu::card_writes_offered() => Some("look.why.not_needed"),
@@ -456,10 +563,17 @@ fn chosen(o: &Start, read: impl Fn(&str) -> Option<String>) -> usize {
             usize::from(now == "0")
         }
         "straight_to_card" if !matches!(now.as_str(), "0" | "off" | "false" | "no") && value("LEILA_HEAP_DIRECT") == "2" => 2,
+        "card_uploads" => usize::from(on(&now) || now == "bar"),
         "light_shapes" | "straight_to_card" => usize::from(matches!(now.as_str(), "0" | "off" | "false" | "no")),
         "fast_textures" => usize::from(!matches!(now.as_str(), "" | "0" | "off" | "false" | "100")),
-        "hdr_brightness" | "kept_textures" | "effect_wait" | "ds_speaker_volume" => nearest(o, &now).unwrap_or(0),
-        "weather" | "dlss_model" | "touchpad" | "processor" | "graphics_card" | "async_compute" | "fg_own_queue" | "compare" => o.all().iter().position(|(v, _)| v.eq_ignore_ascii_case(&now)).unwrap_or(0),
+        "yellow" if now == "off" => o.values.len() - 1,
+        "hdr_brightness" | "kept_textures" | "effect_wait" | "ds_speaker_volume" | "yellow" | "volume" | "menu_rate" => {
+            nearest(o, now.trim_end_matches('%')).unwrap_or(0)
+        }
+        "texture_scale" if on(&now) => 2,
+        "card_pace" => usize::from(on(&now) || now == "auto"),
+        "texture_scale" | "shadow_detail" | "sound_device" | "weather" | "dlss_model" | "touchpad" | "processor" | "graphics_card" | "async_compute" | "fg_own_queue" | "compare" => o.all().iter().position(|(v, _)| v.eq_ignore_ascii_case(&now)).unwrap_or(0),
+        _ if o.values[0].0 == "1" => usize::from(matches!(now.as_str(), "0" | "off" | "false" | "no")),
         _ => usize::from(on(&now)),
     }
 }
@@ -571,7 +685,7 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         Store::Controls => controls_value(o.key),
     };
     let Some(kept) = kept else { return default_of(o) };
-    let near = || if matches!(o.key, "hdr_brightness" | "kept_textures" | "effect_wait" | "ds_speaker_volume") { nearest(o, &kept) } else { None };
+    let near = || if matches!(o.key, "hdr_brightness" | "kept_textures" | "effect_wait" | "ds_speaker_volume" | "yellow" | "volume" | "menu_rate") { nearest(o, &kept) } else { None };
     o.all().iter().position(|(v, _)| *v == kept).or_else(near).unwrap_or_else(|| default_of(o))
 }
 
@@ -702,7 +816,24 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         leila_core::say!("settings       menu: haptics_gain -> {}", name(o.all()[to].1));
         return;
     }
+    if at_once(o, value) {
+        leila_core::say!("settings       menu: {} -> {}", o.key, name(o.all()[to].1));
+        return;
+    }
     leila_core::say!("settings       menu: {} at the next start -> {}", o.key, name(o.all()[to].1));
+}
+
+fn at_once(o: &Start, value: &str) -> bool {
+    let look = || LOOKS.get().is_some_and(|set| set(o.first.unwrap_or_default(), value));
+    match o.key {
+        "clean_picture" | "yellow" | "dark_corners" | "dark_edges" | "heat_haze" | "screen_overlay" | "flares" | "aim_dark" => return look(),
+        "menu_rate" => leila_gpu::frame::set_menu_rate(value.parse().unwrap_or(0)),
+        "volume" => crate::sound_choice::set_volume(value.parse().unwrap_or(100)),
+        "mute_background" => crate::sound_choice::set_mute_background(value == "1"),
+        "sound_device" => crate::sound_choice::set_wanted((!value.is_empty()).then_some(value)),
+        _ => return false,
+    }
+    true
 }
 
 pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
@@ -818,6 +949,7 @@ pub(super) fn restart() -> bool {
         Ok(_) => {
             leila_core::say!("settings       menu: restarting");
             crate::modules::gameinput::shutdown();
+            crate::modules::xgamesave::settle();
             leila_gpu::pipeline::save_pipeline_cache_within(std::time::Duration::from_secs(20));
             std::process::exit(0);
         }
@@ -1168,7 +1300,48 @@ mod tests {
         assert_eq!(seen("compare", &[("LEILA_COMPARE", "uploads")]), 2);
         assert_eq!(seen("window_fence", &[("LEILA_WINDOW_FENCE", "1")]), 1);
         assert_eq!(seen("upload_order", &[("LEILA_COPIES_BEFORE_TILES", "1")]), 1);
+        assert_eq!(seen("card_pack", &[("LEILA_CARD_PACK", "1")]), 0);
+        assert_eq!(seen("card_pack", &[("LEILA_CARD_PACK", "0")]), 1);
+        assert_eq!(seen("memory_back", &[("LEILA_CARD_ROOM", "0")]), 1);
+        assert_eq!(seen("pc_memory", &[("LEILA_PC_HEAPS_SMALL", "1")]), 1);
+        assert_eq!(seen("reset_clean", &[("LEILA_RESET_CLEAN", "1")]), 1);
+        assert_eq!(seen("card_uploads", &[("LEILA_CARD_UPLOADS", "bar")]), 1);
+        assert_eq!(seen("card_uploads", &[("LEILA_CARD_UPLOADS", "0")]), 0);
+        assert_eq!(seen("save_beside", &[("LEILA_SAVE_BESIDE", "1")]), 1);
+        assert_eq!(seen("warp_smooth", &[("LEILA_FRAME_WARP_SMOOTH", "1")]), 1);
+        assert_eq!(seen("fg_wake", &[("LEILA_FG_WAKE", "1")]), 1);
         assert_eq!(seen("native_draws", &[("LEILA_NATIVE_DRAWS", "1")]), 1);
+        assert_eq!(seen("clean_picture", &[("LEILA_CLEAN_PICTURE", "1")]), 1);
+        for (value, at) in [("100", 0), ("70 %", 1), ("25%", 3), ("0", 4), ("off", 4)] {
+            assert_eq!(seen("yellow", &[("LEILA_YELLOW", value)]), at, "{value}");
+        }
+        for (key, var) in [("flares", "LEILA_FLARES"), ("dark_corners", "LEILA_DARK_CORNERS"), ("aim_dark", "LEILA_AIM_DARK")] {
+            assert_eq!([None, Some("1"), Some("off")].map(|v| seen(key, &v.map(|v| (var, v)).into_iter().collect::<Vec<_>>())), [0, 0, 1]);
+        }
+        assert_eq!(["auto", "always", "1", "0"].map(|v| seen("texture_scale", &[("LEILA_TEXTURE_SCALE", v)])), [1, 2, 2, 0]);
+        assert_eq!(["lighter", "highest", "0"].map(|v| seen("shadow_detail", &[("LEILA_SHADOW_DETAIL", v)])), [1, 3, 0]);
+        assert_eq!(["auto", "1", "log"].map(|v| seen("card_pace", &[("LEILA_CARD_PACE", v)])), [1, 1, 0]);
+        assert_eq!(seen("menu_rate", &[("LEILA_MENU_RATE", "60")]), 1);
+        assert_eq!(["40", "0", "42 %"].map(|v| seen("volume", &[("LEILA_VOLUME", v)])), [6, 10, 6]);
+        assert_eq!(seen("mute_background", &[("LEILA_MUTE_BACKGROUND", "1")]), 1);
+    }
+
+    #[test]
+    fn a_chosen_output_stays_in_the_list_while_it_is_gone() {
+        let o = &STARTS[start("sound_device").unwrap()];
+        let names = || o.all().iter().map(|v| v.0).collect::<Vec<_>>();
+        assert_eq!(names(), [""]);
+        list_outputs(&[], Some("Headset"));
+        assert_eq!(names(), ["", "Headset"]);
+        list_outputs(&["Speakers".into(), "Headset".into(), "Speakers".into()], Some("Headset"));
+        assert_eq!(names(), ["", "Speakers", "Headset"]);
+        list_outputs(&[], Some("Headset"));
+        assert_eq!(names(), ["", "Speakers", "Headset"]);
+        list_outputs(&["Speakers".into()], Some("Headset"));
+        assert_eq!(names(), ["", "Speakers", "Headset"]);
+        assert_eq!(chosen(o, |_| Some("speakers".into())), 1);
+        list_outputs(&["Speakers".into()], None);
+        assert_eq!(names(), ["", "Speakers"]);
     }
 
     #[test]

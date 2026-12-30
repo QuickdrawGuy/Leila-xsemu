@@ -108,6 +108,7 @@ export function Play({
         <div className="check-actions">
           {status.code === "running" && <button className="primary-button" onClick={onClose}>Close the game</button>}
           {step && <button className="primary-button" onClick={() => onGo(step.target)}>{step.action}</button>}
+          {step?.target.to !== "report" && <button className="secondary-button" onClick={() => onGo({ to: "report" })}>Report a problem</button>}
           {step?.target.to !== "check" && <button className="secondary-button" onClick={onPrerequisites}>Check this PC</button>}
           {step?.target.to !== "fix" && <button className="secondary-button" onClick={onFixes}>See fixes</button>}
           <button className="secondary-button" onClick={onLogs}>Open logs</button>
@@ -154,7 +155,7 @@ export function Play({
 
       <OnNow view={view} report={report} flush={flush} onGo={onGo} />
       <Important view={view} report={report} locked={running || preparing} progress={progress} flush={flush} onGo={onGo} onChange={onOptions} onPresetApplied={onPresetApplied} onRated={onRated}>
-        <BeforePlay warnings={view.warnings} dismissed={view.config.dismissed} vendor={report?.specs.gpu?.vendor} />
+        <BeforePlay warnings={view.warnings} options={o} onGo={onGo} dismissed={view.config.dismissed} vendor={report?.specs.gpu?.vendor} />
       </Important>
       <CommonIssues view={view} gpu={report?.specs.gpu} onGo={onGo} onAll={onFixes} />
       <motion.div className="home-strip" {...rise(0.2)}>
@@ -171,7 +172,16 @@ const CACHE_TIP: Record<string, [string, string]> = {
   AMD: ["Keep Shader Cache on", "Check it in AMD Software. Without it, loads run long and the game stutters."],
 };
 
-function BeforePlay({ warnings, dismissed, vendor }: { warnings: Warning[]; dismissed: string[]; vendor?: string }) {
+function WarningNote({ warning: { title, text, code }, options, onGo }: { warning: Warning; options: Options; onGo: (target: Target) => void }) {
+  const step = code ? nextStep({ code }, options) : null;
+  return (
+    <Note title={title} text={text} tip={text}>
+      {step && <button className="secondary-button" onClick={() => onGo(step.target)}>{step.action}</button>}
+    </Note>
+  );
+}
+
+function BeforePlay({ warnings, options, onGo, dismissed, vendor }: { warnings: Warning[]; options: Options; onGo: (target: Target) => void; dismissed: string[]; vendor?: string }) {
   const [heap, setHeap] = useState<Heap | null>(null);
   const [applied, setApplied] = useState(false);
   const [cacheApplied, setCacheApplied] = useState(false);
@@ -194,7 +204,7 @@ function BeforePlay({ warnings, dismissed, vendor }: { warnings: Warning[]; dism
   const nvidia = vendor === "NVIDIA" && heap;
   const cache = vendor && !(nvidia && heap.cache) && !hidden.includes("shader-cache") ? CACHE_TIP[vendor] : undefined;
   const rows = [
-    ...warnings.map(w => <Note key={w.id} title={w.title} text={w.text} tip={w.text} />),
+    ...warnings.map(w => <WarningNote key={w.id} warning={w} options={options} onGo={onGo} />),
     cache && <Note key="cache" title={cache[0]} text={cache[1]}>
       <button className="secondary-button" title="Don't show this again" onClick={() => done("shader-cache")}><Check size={14} /> Done</button>
     </Note>,

@@ -118,6 +118,21 @@ pub fn dump_stacks() {
     }
 }
 
+pub fn stack_of(id: u32, title: std::ops::Range<usize>) -> Vec<String> {
+    let thread =
+        unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, id) };
+    if thread.is_null() {
+        return Vec::new();
+    }
+    let (frames, _) = frames_of(thread);
+    unsafe { CloseHandle(thread) };
+    frames
+        .into_iter()
+        .map(|pc| pc as usize)
+        .map(|pc| if title.contains(&pc) { format!("title+{:#x}", pc - title.start) } else { locate(pc) })
+        .collect()
+}
+
 fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     let mut frames = Vec::with_capacity(MAX_FRAMES);
     COPY.with(|_| ());
@@ -307,6 +322,26 @@ fn profile(length: std::time::Duration, interval: std::time::Duration) {
 #[cfg(test)]
 mod tests {
     use super::parse_times;
+
+    #[test]
+    fn the_stack_of_one_thread_is_read_and_it_goes_on() {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (tell, told) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            tell.send(unsafe { super::GetCurrentThreadId() }).unwrap();
+            wait.recv().unwrap();
+            7
+        });
+        let id = told.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let began = std::time::Instant::now();
+        let stack = super::stack_of(id, 0..usize::MAX);
+        println!("{:.0} us for a stack of {}", began.elapsed().as_secs_f64() * 1e6, stack.len());
+        assert!(stack.len() > 3 && stack.iter().all(|place| place.starts_with("title+0x")), "{stack:?}");
+        assert!(super::stack_of(id, 0..0).iter().any(|place| place.contains("leila_loader")));
+        go.send(()).unwrap();
+        assert_eq!(thread.join().unwrap(), 7);
+    }
 
     #[test]
     fn parse_times_keeps_valid_values() {

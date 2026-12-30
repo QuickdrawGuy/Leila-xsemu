@@ -100,6 +100,16 @@ impl Graphics {
                 screen_reflections: true,
                 ..base
             },
+            "more-fps" | "high-fps" | "max-fps" => {
+                let mut levels = crate::picture::levels(crate::picture::SERIES_S);
+                for (from, list) in [("more-fps", crate::picture::MORE_FPS), ("high-fps", crate::picture::HIGH_FPS), ("max-fps", crate::picture::MAX_FPS)] {
+                    levels.extend(crate::picture::levels(list));
+                    if from == name {
+                        break;
+                    }
+                }
+                Graphics { levels, ..base }
+            }
             "series-s" => Graphics { levels: crate::picture::levels(crate::picture::SERIES_S), ..base },
             "cinematic" => {
                 let mut levels = crate::picture::levels(crate::picture::SERIES_X);
@@ -163,6 +173,7 @@ pub struct Options {
     pub invert_mouse: bool,
     pub reverb: bool,
     pub pipeline_wait: u32,
+    pub cpu_threads: u32,
     pub stream_budget_mb: Option<u32>,
     pub skip_intro: bool,
     pub kept_mips_mb: Option<u32>,
@@ -210,6 +221,7 @@ impl Default for Options {
             invert_mouse: false,
             reverb: true,
             pipeline_wait: 0,
+            cpu_threads: 0,
             stream_budget_mb: None,
             skip_intro: false,
             kept_mips_mb: None,
@@ -265,7 +277,7 @@ pub const CHANNEL: &str = env!("LEILA_BUILD_CHANNEL");
 pub const PRODUCT: &str = env!("LEILA_PRODUCT");
 pub const TITLE: &str = env!("LEILA_TITLE");
 pub const RELEASE_PRODUCT: &str = "Leila";
-pub const SETTINGS_VERSION: u32 = 24;
+pub const SETTINGS_VERSION: u32 = 25;
 
 pub fn laid_over(shown: &Options, sent: Options, now: &Options) -> Options {
     let value = |o: &Options| serde_json::to_value(o).ok();
@@ -495,7 +507,7 @@ impl Options {
     pub fn validate(&self) -> Result<(), String> {
         let g = &self.graphics;
         for (field, value, allowed) in [
-            ("preset", &self.preset, "max low medium high series-s series-x cinematic maximum custom ps5-pro"),
+            ("preset", &self.preset, "max low medium high series-s series-x cinematic maximum custom ps5-pro more-fps high-fps max-fps"),
             ("console", &self.console, "series-s series-x"),
             ("resolution", &self.resolution, "auto 720 936 1080 1080to1440 1440 1920x800 2560x1080 3840x1080 3840x1200 3840x1600 3440x1440 5120x1440 4k"),
             ("upscaler", &self.upscaler, "auto off fsr dlss xess"),
@@ -520,6 +532,7 @@ impl Options {
             || !matches!(self.kept_mips_mb, None | Some(128 | 256 | 512))
             || !(2..=6).contains(&self.frame_gen_x) || self.texture_detail > 2
             || !matches!(self.fps_cap, 0 | 20..=300) || self.pipeline_wait > 16
+            || !crate::switches::THREAD_CHOICES.contains(&self.cpu_threads)
             || !(80..=500).contains(&self.paper_white) || !(0.25..=3.0).contains(&self.mouse_sensitivity)
             || !(0.3..=1.2).contains(&g.detail_distance) || !(0.0..=1.0).contains(&g.grass)
             || !(0.5..=3.0).contains(&g.small_objects) || g.decorations > 3

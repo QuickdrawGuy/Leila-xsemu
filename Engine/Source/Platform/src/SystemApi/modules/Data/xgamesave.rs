@@ -3,7 +3,9 @@
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::collections::BTreeSet;
+use std::sync::{Condvar, Mutex, OnceLock, TryLockError};
+use std::time::{Duration, Instant};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -45,7 +47,192 @@ const READABLE: usize = 100;
 static SAVES: Mutex<()> = Mutex::new(());
 
 fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
+    let mut order = order();
+    let next = order.next;
+    while order.pending.first().is_some_and(|&first| first < next) {
+        order = ORDER_MOVED.wait(order).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(order);
+    its_turn()
+}
+
+fn its_turn() -> std::sync::MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct Order {
+    next: u64,
+    pending: BTreeSet<u64>,
+}
+
+static ORDER: Mutex<Order> = Mutex::new(Order { next: 0, pending: BTreeSet::new() });
+static ORDER_MOVED: Condvar = Condvar::new();
+
+fn order() -> std::sync::MutexGuard<'static, Order> {
+    ORDER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct Ticket(u64);
+
+impl Ticket {
+    fn take() -> Ticket {
+        let mut order = order();
+        let number = order.next;
+        order.next += 1;
+        order.pending.insert(number);
+        Ticket(number)
+    }
+
+    fn turn(&self) {
+        let mut order = order();
+        while order.pending.first().is_some_and(|&first| first < self.0) {
+            order = ORDER_MOVED.wait(order).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        order().pending.remove(&self.0);
+        ORDER_MOVED.notify_all();
+    }
+}
+
+pub fn settle() {
+    settle_within(Duration::from_secs(5));
+}
+
+pub fn settle_in_time() {
+    settle_within(Duration::from_secs(3));
+}
+
+fn settle_within(most: Duration) -> bool {
+    let until = Instant::now() + most;
+    let mut order = order();
+    while !order.pending.is_empty() {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            tracing::warn!(pending = order.pending.len(), "game save: still being written as the game ends");
+            return false;
+        }
+        order = ORDER_MOVED.wait_timeout(order, left).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    drop(order);
+    while matches!(SAVES.try_lock(), Err(TryLockError::WouldBlock)) {
+        if Instant::now() >= until {
+            tracing::warn!("game save: the title's own save is still being written as the game ends");
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    true
+}
+
+fn runs_beside() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| leila_core::switch::on("LEILA_SAVE_BESIDE")) != leila_gpu::flip::on_more(leila_gpu::flip::SAVE_BESIDE)
+}
+
+fn beside(
+    aside: bool,
+    block: *mut AsyncBlock,
+    identity: *const c_void,
+    work: impl FnOnce() -> Result<Vec<u8>, HRESULT> + Send + 'static,
+) -> HRESULT {
+    if !aside {
+        let result = {
+            let _saves = saves_lock();
+            work()
+        };
+        return xasync::finished_with(block, identity, result);
+    }
+    leila_gpu::flip::SAVED_BESIDE.store(true, std::sync::atomic::Ordering::Relaxed);
+    let ticket = Ticket::take();
+    xasync::pending_with(block, identity, move || {
+        ticket.turn();
+        let result = {
+            let _saves = its_turn();
+            work()
+        };
+        drop(ticket);
+        result
+    })
+}
+
+fn outcome(hr: HRESULT) -> Result<Vec<u8>, HRESULT> {
+    if hr < 0 { Err(hr) } else { Ok(Vec::new()) }
+}
+
+const PATIENCE: Duration = Duration::from_secs(2);
+
+static REFUSED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+fn refusals() -> std::sync::MutexGuard<'static, BTreeSet<PathBuf>> {
+    REFUSED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn deadline(place: &Path) -> Instant {
+    let known = {
+        let refused = refusals();
+        !refused.is_empty() && (refused.contains(place) || place.parent().is_some_and(|p| refused.contains(p)))
+    };
+    Instant::now() + patience(known)
+}
+
+const fn patience(refused: bool) -> Duration {
+    if refused { Duration::ZERO } else { PATIENCE }
+}
+
+fn held(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
+fn refused(place: &Path, e: std::io::Error) -> std::io::Error {
+    if e.raw_os_error() == Some(5) {
+        refusals().extend(place.parent().map(Path::to_owned));
+    }
+    refused_alone(place, e)
+}
+
+fn refused_alone(place: &Path, e: std::io::Error) -> std::io::Error {
+    if held(&e) && refusals().insert(place.to_owned()) {
+        tracing::warn!(place = %place.display(), %e, "game save: still held or refused; the next saves do not wait for it");
+    }
+    e
+}
+
+fn worked(place: &Path) {
+    refusals().remove(place);
+}
+
+fn patient_read<T>(place: &Path, until: Instant, step: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let read = patient(until.min(deadline(place)), step).map_err(|e| refused_alone(place, e))?;
+    worked(place);
+    Ok(read)
+}
+
+fn reading(container: &Path) -> PathBuf {
+    container.join("read")
+}
+
+fn patient<T>(until: Instant, mut step: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let (began, mut pause, mut tries) = (Instant::now(), Duration::from_millis(1), 0);
+    loop {
+        match step() {
+            Err(e) if held(&e) && Instant::now() + pause < until => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(50));
+                tries += 1;
+            }
+            result => {
+                if tries > 0 && result.is_ok() {
+                    let ms = began.elapsed().as_millis() as u64;
+                    tracing::info!(ms, tries, "game save: another program held a file; waited for it");
+                }
+                return result;
+            }
+        }
+    }
 }
 
 fn file_name(name: &str) -> String {
@@ -212,14 +399,15 @@ fn commit(
     name: &str,
     display: &str,
     blobs: &[(&str, Source<'_>)],
+    until: Instant,
 ) -> std::io::Result<()> {
     let staged = dir.join(format!("v{number}.new"));
     if staged.exists() {
-        std::fs::remove_dir_all(&staged)?;
+        patient(until, || std::fs::remove_dir_all(&staged))?;
     }
-    std::fs::create_dir_all(&staged)?;
+    patient(until, || std::fs::create_dir_all(&staged))?;
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(path)?;
+        let mut file = patient(until, || std::fs::File::create(&path))?;
         file.write_all(data)?;
         file.sync_all()
     };
@@ -227,13 +415,15 @@ fn commit(
         let path = staged.join(i.to_string());
         match source {
             Source::Data(data) => write(path, data)?,
-            Source::Kept(from) => std::fs::hard_link(from, &path)
-                .or_else(|_| std::fs::copy(from, &path).map(drop))?,
+            Source::Kept(from) => patient(until, || {
+                std::fs::hard_link(from, &path).or_else(|_| std::fs::copy(from, &path).map(drop))
+            })?,
         }
     }
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
-    std::fs::rename(&staged, dir.join(format!("v{number}")))?;
+    let committed = dir.join(format!("v{number}"));
+    patient(until, || std::fs::rename(&staged, &committed))?;
     Ok(())
 }
 
@@ -300,7 +490,8 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
             .iter()
             .map(|(n, d)| (n.as_str(), Source::Data(d)))
             .collect();
-        commit(&dir, 1, name, &display, &sources).ok()?;
+        commit(&dir, 1, name, &display, &sources, deadline(&dir)).map_err(|e| refused(&dir, e)).ok()?;
+        worked(&dir);
     }
     std::fs::remove_dir_all(old).ok()?;
     tracing::debug!(container = name, "game save: moved to the versioned layout");
@@ -322,6 +513,7 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
@@ -351,11 +543,6 @@ impl Provider {
         let _saves = saves_lock();
         containers(&root);
         Ok(Provider { root })
-    }
-
-    fn remaining(&self) -> u64 {
-        let _saves = saves_lock();
-        remaining(&self.root)
     }
 
     fn container(&self, name: &str) -> Container {
@@ -392,12 +579,30 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 }
 
 impl Update {
+    #[cfg(test)]
     fn submit(&self) -> HRESULT {
         let _saves = saves_lock();
-        let current = match current(&self.dir) {
+        self.apply()
+    }
+
+    fn save(&self, aside: bool) -> HRESULT {
+        let began = Instant::now();
+        let hr = self.apply();
+        let took = began.elapsed();
+        let place = if aside { "beside the title" } else { "inside the title's call" };
+        leila_gpu::hitch::note(format!("the title's save written {place}"), Some(took));
+        if hr >= 0 {
+            tracing::info!(container = %self.name, ms = took.as_millis() as u64, "game save: written {place}");
+        }
+        hr
+    }
+
+    fn apply(&self) -> HRESULT {
+        let until = deadline(&self.dir);
+        let current = match patient(until, || current(&self.dir)) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return io_error(&self.dir, &e),
+            Err(e) => return io_error(&self.dir, &refused(&self.dir, e)),
         };
         if current.as_ref().is_some_and(|v| v.name != self.name) {
             return NO_ACCESS;
@@ -439,9 +644,11 @@ impl Update {
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
         let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else { return NO_ACCESS };
-        if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
-            return io_error(&self.dir, &e);
+        if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs, until) {
+            return io_error(&self.dir, &refused(&self.dir, e));
         }
+        worked(&self.dir);
+        worked(root);
         if let Some(old) = &current {
             let _ = std::fs::remove_dir_all(&old.dir);
         }
@@ -455,12 +662,12 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
     let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let root = std::env::temp_dir().join(format!("leila-recover-{}-{unique}", std::process::id()));
     let dir = container_dir(&root, "test");
-    commit(&dir, 1, "test", "", &[("checkpoint", Source::Data(b"last good"))]).unwrap();
+    commit(&dir, 1, "test", "", &[("checkpoint", Source::Data(b"last good"))], deadline(&dir)).unwrap();
     std::fs::create_dir(dir.join("v2")).unwrap();
     std::fs::write(dir.join("v2/manifest"), b"torn").unwrap();
     std::fs::create_dir(dir.join("v3")).unwrap();
     std::fs::write(dir.join("v3/manifest"), manifest("test", "", &["missing"])).unwrap();
-    commit(&dir, 4, "another slot", "", &[("checkpoint", Source::Data(b"wrong slot"))]).unwrap();
+    commit(&dir, 4, "another slot", "", &[("checkpoint", Source::Data(b"wrong slot"))], deadline(&dir)).unwrap();
     std::fs::create_dir(dir.join("v09")).unwrap();
     let c = Container { dir: dir.clone(), name: "test".into() };
     assert_eq!(read(&c, None).unwrap()[0].1, b"last good");
@@ -509,7 +716,7 @@ fn crash_after_migration_commit_does_not_duplicate_container() {
     std::fs::create_dir_all(&old).unwrap();
     std::fs::write(old.join(file_name("a")), b"data").unwrap();
     let dir = container_dir(&root, "slot");
-    commit(&dir, 1, "slot", "", &[("a", Source::Data(b"data"))]).unwrap();
+    commit(&dir, 1, "slot", "", &[("a", Source::Data(b"data"))], deadline(&dir)).unwrap();
 
     let found = containers(&root);
     assert_eq!(found.len(), 1, "{found:?}");
@@ -524,18 +731,20 @@ fn crash_after_migration_commit_does_not_duplicate_container() {
 }
 
 fn delete(root: &Path, name: &str) -> HRESULT {
-    let _saves = saves_lock();
     let dir = container_dir(root, name);
-    match current_named(&dir, name) {
+    let until = deadline(&dir);
+    match patient(until, || current_named(&dir, name)) {
         Ok(Some(_)) => {}
         Ok(None) => return S_OK,
-        Err(e) => return io_error(&dir, &e),
+        Err(e) => return io_error(&dir, &refused(&dir, e)),
     }
     let gone = dir.with_extension("gone");
     let _ = std::fs::remove_dir_all(&gone);
-    if let Err(e) = std::fs::rename(&dir, &gone) {
-        return io_error(&dir, &e);
+    if let Err(e) = patient(until, || std::fs::rename(&dir, &gone)) {
+        return io_error(&dir, &refused(&dir, e));
     }
+    worked(&dir);
+    worked(root);
     let _ = std::fs::remove_dir_all(&gone);
     S_OK
 }
@@ -547,7 +756,8 @@ struct BlobFile {
 }
 
 fn open_blobs(c: &Container, names: Option<Vec<String>>) -> Result<Vec<BlobFile>, HRESULT> {
-    let version = current_named(&c.dir, &c.name)
+    let until = Instant::now() + PATIENCE;
+    let version = patient_read(&reading(&c.dir), until, || current_named(&c.dir, &c.name))
         .map_err(|e| io_error(&c.dir, &e))?
         .ok_or(BLOB_NOT_FOUND)?;
     let names = names.unwrap_or_else(|| version.blobs.clone());
@@ -556,7 +766,7 @@ fn open_blobs(c: &Container, names: Option<Vec<String>>) -> Result<Vec<BlobFile>
         .map(|name| {
             let i = version.blobs.iter().position(|b| *b == name).ok_or(BLOB_NOT_FOUND)?;
             let path = version.blob(i);
-            let file = std::fs::File::open(&path).map_err(|e| io_error(&c.dir, &e))?;
+            let file = patient_read(&path, until, || std::fs::File::open(&path)).map_err(|e| io_error(&c.dir, &e))?;
             let len = file.metadata().map_err(|e| io_error(&c.dir, &e))?.len();
             let Some(len) = reportable_size(len) else {
                 tracing::warn!(
@@ -781,10 +991,11 @@ extern "system" fn quota_async(
     provider: *const Provider,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let result = get(provider)
-        .ok_or(E_INVALIDARG)
-        .map(|p| xasync::bytes(p.remaining() as i64));
-    xasync::finished_with(block, (&raw const QUOTA_CALL).cast(), result)
+    let identity = (&raw const QUOTA_CALL).cast();
+    let Some(root) = get(provider).map(|p| p.root.clone()) else {
+        return xasync::finished(block, identity, E_INVALIDARG);
+    };
+    beside(runs_beside(), block, identity, move || Ok(xasync::bytes(remaining(&root) as i64)))
 }
 extern "system" fn quota_result(_: This, block: *mut AsyncBlock, out: *mut i64) -> HRESULT {
     xasync::result(block, (&raw const QUOTA_CALL).cast(), out)
@@ -796,12 +1007,16 @@ extern "system" fn delete_async(
     name: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    let identity = (&raw const DELETE).cast();
     let hr = match (get(provider), text(name)) {
-        (Some(p), Some(name)) if valid_container(&name) => delete(&p.root, &name),
+        (Some(p), Some(name)) if valid_container(&name) => {
+            let root = p.root.clone();
+            return beside(runs_beside(), block, identity, move || outcome(delete(&root, &name)));
+        }
         (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
         _ => E_INVALIDARG,
     };
-    xasync::finished(block, (&raw const DELETE).cast(), hr)
+    xasync::finished(block, identity, hr)
 }
 extern "system" fn delete_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -1033,8 +1248,19 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 }
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+    let identity = (&raw const SUBMIT).cast();
+    let Some(update) = get(update) else {
+        return xasync::finished(block, identity, E_INVALIDARG);
+    };
+    if !runs_beside() {
+        let result = {
+            let _saves = saves_lock();
+            outcome(update.save(false))
+        };
+        return xasync::finished_with(block, identity, result);
+    }
+    let update = update.clone();
+    beside(true, block, identity, move || outcome(update.save(true)))
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -1131,6 +1357,7 @@ fn direct_read_matches_layout_and_leaves_small_buffers_alone() {
         "slot",
         "Slot",
         &[("checkpoint", Source::Data(&a)), ("meta", Source::Data(&b))],
+        deadline(&dir),
     )
     .unwrap();
     let c = Container { dir: dir.clone(), name: "slot".into() };
@@ -1201,4 +1428,277 @@ fn direct_read_refuses_an_oversized_blob_before_reading() {
     assert_eq!(hr, NO_ACCESS);
     assert_eq!(small, [0u8; 8]);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(all(test, windows))]
+mod beside_tests {
+    use super::*;
+
+    fn root(what: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        std::env::temp_dir().join(format!("leila-{what}-{}-{unique}", std::process::id()))
+    }
+
+    fn update(root: &Path, text: &str) -> Update {
+        let changes = vec![("a".to_owned(), Some(text.as_bytes().to_vec()))];
+        Update { name: "slot".into(), dir: container_dir(root, "slot"), display: None, changes }
+    }
+
+    fn slot(root: &Path) -> Container {
+        Container { name: "slot".into(), dir: container_dir(root, "slot") }
+    }
+
+    fn status(block: &mut AsyncBlock, wait: bool) -> HRESULT {
+        xasync::XAsyncGetStatus(block, wait)
+    }
+
+    #[test]
+    fn a_file_held_for_a_moment_does_not_fail_a_save() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let root = root("held");
+        let dir = container_dir(&root, "slot");
+        std::fs::create_dir_all(dir.join("probe")).unwrap();
+        std::fs::write(dir.join("probe/0"), b"x").unwrap();
+        let hold = |path: PathBuf| std::fs::OpenOptions::new().read(true).share_mode(7).open(path);
+        let held = hold(dir.join("probe/0")).unwrap();
+        let refused = std::fs::rename(dir.join("probe"), dir.join("moved")).unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(5), "the fault this is about");
+        drop(held);
+
+        let staged = dir.join("v1.new/0");
+        let scanner = std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < until {
+                if let Ok(held) = hold(staged.clone()) {
+                    std::thread::sleep(Duration::from_millis(150));
+                    drop(held);
+                    return true;
+                }
+            }
+            false
+        });
+        let hr = update(&root, &"x".repeat(8 << 20)).submit();
+        assert!(scanner.join().unwrap(), "the file was held");
+        assert_eq!(hr, S_OK);
+        assert_eq!(read(&slot(&root), None).unwrap()[0].1.len(), 8 << 20);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn what_stays_held_costs_one_wait() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let root = root("stays");
+        let taken = |f: &mut dyn FnMut()| {
+            let began = Instant::now();
+            f();
+            began.elapsed()
+        };
+        let short = PATIENCE / 2;
+        let container = slot(&root);
+        assert_eq!(update(&root, "one").submit(), S_OK);
+        let hold = |share: u32| {
+            let blob = current(&container.dir).unwrap().unwrap().blob(0);
+            std::fs::OpenOptions::new().read(true).share_mode(share).open(blob).unwrap()
+        };
+
+        let held_file = hold(0);
+        let mut reads = || assert!(open_blobs(&container, None).is_err());
+        assert!(taken(&mut reads) >= short);
+        assert!(taken(&mut reads) < short);
+        assert!(taken(&mut reads) < short);
+        drop(held_file);
+        assert!(open_blobs(&container, None).is_ok());
+
+        let held_file = hold(7);
+        let mut deletes = || assert!(delete(&root, &container.name) < 0);
+        assert!(taken(&mut deletes) >= short);
+        assert!(taken(&mut deletes) < short);
+        assert_eq!(deadline(&container_dir(&root, "another")).saturating_duration_since(Instant::now()), Duration::ZERO);
+        drop(held_file);
+        assert_eq!(update(&root, "two").submit(), S_OK);
+        assert!(deadline(&container.dir) > Instant::now() + short);
+        assert!(deadline(&container_dir(&root, "another")) > Instant::now() + short);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_denied_read_takes_no_patience_from_the_saves() {
+        let root = root("denied");
+        let dir = slot(&root).dir;
+        let short = Instant::now() + Duration::from_millis(5);
+        let denied = patient_read(&reading(&dir), short, || Err::<(), _>(std::io::Error::from_raw_os_error(5)));
+        assert!(denied.is_err());
+        let half = PATIENCE / 2;
+        assert!(deadline(&reading(&dir)) < Instant::now() + half, "the read itself is not waited for again");
+        assert!(deadline(&dir) > Instant::now() + half);
+        assert!(deadline(&container_dir(&root, "another")) > Instant::now() + half);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_save_inside_the_titles_call_is_waited_for_at_the_end() {
+        let writing = its_turn();
+        assert!(!settle_within(Duration::from_millis(30)));
+        drop(writing);
+        assert!(settle_within(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn a_refusal_that_does_not_end_is_waited_for_once() {
+        assert_eq!((patience(false), patience(true)), (PATIENCE, Duration::ZERO));
+        let mut tries = 0;
+        let began = Instant::now();
+        let denied = patient(began + patience(true), || -> std::io::Result<()> {
+            tries += 1;
+            Err(std::io::Error::from_raw_os_error(5))
+        });
+        assert_eq!((denied.unwrap_err().raw_os_error(), tries), (Some(5), 1));
+        assert!(began.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn patience_ends_and_other_errors_are_said_at_once() {
+        let mut tries = 0;
+        let denied = patient(Instant::now() + Duration::from_millis(60), || -> std::io::Result<()> {
+            tries += 1;
+            Err(std::io::Error::from_raw_os_error(32))
+        });
+        assert_eq!(denied.unwrap_err().raw_os_error(), Some(32));
+        assert!(tries > 2);
+        let mut tries = 0;
+        let full = patient(Instant::now() + PATIENCE, || -> std::io::Result<()> {
+            tries += 1;
+            Err(std::io::Error::from_raw_os_error(112))
+        });
+        assert_eq!((full.unwrap_err().raw_os_error(), tries), (Some(112), 1));
+    }
+
+    #[test]
+    fn saves_beside_the_title_return_at_once_and_keep_their_order() {
+        let root = root("beside");
+        let busy = its_turn();
+        let mut blocks: Vec<Box<AsyncBlock>> = (0..6).map(|_| Box::new(unsafe { std::mem::zeroed() })).collect();
+        for (i, block) in blocks.iter_mut().enumerate() {
+            let update = update(&root, &format!("save {i}"));
+            let hr = beside(true, &mut **block, (&raw const SUBMIT).cast(), move || outcome(update.save(true)));
+            assert_eq!(hr, S_OK);
+        }
+        assert_eq!(status(&mut blocks[0], false), xasync::E_PENDING);
+        assert!(!settle_within(Duration::from_millis(20)), "they are still to be written");
+        let reader = {
+            let root = root.clone();
+            std::thread::spawn(move || read(&slot(&root), None).unwrap()[0].1.clone())
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        drop(busy);
+        for block in &mut blocks {
+            assert_eq!(status(block, true), S_OK);
+        }
+        assert_eq!(reader.join().unwrap(), b"save 5");
+        assert!(settle_within(Duration::from_secs(5)));
+        assert!(container_dir(&root, "slot").join("v6").is_dir());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_ticket_given_up_holds_nobody() {
+        let (first, second) = (Ticket::take(), Ticket::take());
+        drop(first);
+        second.turn();
+        drop(second);
+        drop(saves_lock());
+    }
+
+    #[test]
+    fn a_half_written_save_is_never_taken() {
+        let whole = manifest("slot", "", &["a"]);
+        let cut: [&[(&str, &[u8])]; 5] =
+            [&[], &[("0", b"")], &[("0", b"tw")], &[("0", b"two"), (MANIFEST, &whole[..5])], &[("0", b"two"), (MANIFEST, &whole)]];
+        for (i, files) in cut.iter().enumerate() {
+            let root = root("half");
+            let dir = container_dir(&root, "slot");
+            assert_eq!(update(&root, "one").submit(), S_OK);
+            let write = |staged: &str| {
+                std::fs::create_dir_all(dir.join(staged)).unwrap();
+                for (file, bytes) in *files {
+                    std::fs::write(dir.join(staged).join(file), bytes).unwrap();
+                }
+            };
+            write("v2.new");
+            assert_eq!(read(&slot(&root), None).unwrap()[0].1, b"one", "{i}");
+            if i < 4 {
+                write("v2");
+                assert_eq!(read(&slot(&root), None).unwrap()[0].1, b"one", "{i}");
+            }
+            write("v2.new");
+            assert_eq!(update(&root, "three").submit(), S_OK);
+            assert_eq!(read(&slot(&root), None).unwrap()[0].1, b"three", "{i}");
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_end_waits_for_the_last_save() {
+        let root = root("end");
+        let busy = its_turn();
+        let mut blocks: Vec<Box<AsyncBlock>> = (0..3).map(|_| Box::new(unsafe { std::mem::zeroed() })).collect();
+        for (i, block) in blocks.iter_mut().enumerate() {
+            let update = update(&root, &format!("{i}").repeat(4 << 20));
+            assert_eq!(beside(true, &mut **block, (&raw const SUBMIT).cast(), move || outcome(update.save(true))), S_OK);
+        }
+        let last = std::thread::spawn({
+            let root = root.clone();
+            move || {
+                let written = settle_within(Duration::from_secs(60));
+                (written, container_dir(&root, "slot").join("v3").is_dir())
+            }
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!last.is_finished());
+        drop(busy);
+        assert_eq!(last.join().unwrap(), (true, true));
+        assert_eq!(read(&slot(&root), None).unwrap()[0].1, "2".repeat(4 << 20).as_bytes());
+        for block in &mut blocks {
+            assert_eq!(status(block, true), S_OK);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    const CHILD: &str = "LEILA_TEST_SAVES_IN";
+
+    #[test]
+    fn saver() {
+        let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else { return };
+        for n in 0..10_000 {
+            let update = update(&root, &char::from(b'a' + (n % 26) as u8).to_string().repeat(1 << 20));
+            let mut block: Box<AsyncBlock> = Box::new(unsafe { std::mem::zeroed() });
+            assert_eq!(beside(true, &mut *block, (&raw const SUBMIT).cast(), move || outcome(update.save(true))), S_OK);
+            assert_eq!(status(&mut block, true), S_OK);
+            if n == 0 {
+                println!("saving");
+            }
+        }
+    }
+
+    #[test]
+    fn a_game_ended_by_force_leaves_a_whole_save() {
+        use std::io::BufRead as _;
+        let root = root("killed");
+        for turn in 0..8 {
+            let mut game = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "modules::xgamesave::beside_tests::saver", "--nocapture"])
+                .env(CHILD, &root)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut lines = std::io::BufReader::new(game.stdout.take().unwrap()).lines();
+            assert!(lines.any(|line| line.unwrap().contains("saving")));
+            std::thread::sleep(Duration::from_millis(17 * turn + 3));
+            game.kill().unwrap();
+            game.wait().unwrap();
+            let blob = read(&slot(&root), None).unwrap().remove(0).1;
+            assert!(blob.len() == 1 << 20 && blob.iter().all(|b| *b == blob[0]), "turn {turn}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

@@ -129,6 +129,10 @@ pub(super) fn on() -> bool {
     in_use() && crate::cardwindow::on()
 }
 
+pub(super) fn ends() {
+    USED.store(false, Ordering::Release);
+}
+
 impl Feed {
     pub(super) fn window_starts(&mut self, map: *mut u8, len: usize) {
         self.window = Some(Window::new(map as usize, len));
@@ -400,9 +404,25 @@ mod tests {
         );
     }
 
+    #[test]
+    #[ignore = "needs an NVIDIA card without a large BAR"]
+    fn a_heap_that_leaves_holds_what_was_announced_last() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "a_heap_that_leaves_holds_what_was_announced_last",
+            &[("LEILA_CARD_WINDOW", "auto"), ("LEILA_HEAP_COALESCE", "1"), ("LEILA_HEAP_SMALL_LANES", "1"), ("LEILA_HEAP_STREAM", "1")],
+            || announced_last(true),
+        );
+    }
+
     fn the_cards_heap_holds_what_was_announced_last_body() {
-        use windows::Win32::Graphics::Direct3D12::*;
-        use windows::core::Interface;
+        announced_last(false);
+    }
+
+    fn announced_last(moves: bool) {
+        use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+        use crate::cardhome::To;
         const SIZE: usize = 8 << 20;
         let host = crate::host::host().expect("a D3D12 device");
         let title = vec![0x11u8; SIZE].leak();
@@ -418,7 +438,7 @@ mod tests {
             state ^= state << 17;
             (state >> 20) as usize % n
         };
-        let (mut number, mut kept) = (0, Vec::new());
+        let (mut number, mut kept, mut grids) = (0, Vec::new(), Vec::new());
         for turn in 0..20_000usize {
             let len = if next(16) == 0 { 4097 + next(200 << 10) } else { 1 + next(700) };
             if next(60) == 0 {
@@ -427,12 +447,35 @@ mod tests {
             let from = if next(2) == 0 { next(64 << 10) } else { next(SIZE - len) };
             unsafe { std::ptr::write_bytes((start + from) as *mut u8, turn as u8, len) };
             super::super::written(start + from, len, super::super::Event::WriteBack);
+            let to = match turn {
+                9_000 | 12_000 => Some(To::Own),
+                15_000 => Some(To::Window),
+                _ => None,
+            };
+            if let Some(to) = to.filter(|_| moves) {
+                let address = |b: &ID3D12Resource| unsafe { b.GetGPUVirtualAddress() };
+                let grid = fed.on_element(start as u64 + 4, 12).expect("a buffer on another grid");
+                let before = [address(&fed.buffer), address(&grid.0)];
+                let since = std::time::Instant::now();
+                super::super::leave_for_test(host, &fed, to);
+                println!("the heap left for {to:?} in {:.1} ms", since.elapsed().as_secs_f64() * 1e3);
+                let again = fed.on_element(start as u64 + 4, 12).expect("the same buffer");
+                assert!(!in_use() && fed.leaves_with().is_some() && [address(&fed.buffer), address(&again.0)] == before);
+                grids.push(grid);
+                number += 1;
+                kept.push(send(host, number));
+                assert!(host.quiet_for_test());
+                assert_eq!(differs(host, &fed.buffer, 0, title_of(start, SIZE)), None, "the first byte that differs in {to:?}");
+            }
             if next(40) == 0 {
                 number += 1;
                 kept.push(send(host, number));
             }
         }
         kept.push(send(host, number + 1));
+        if moves {
+            assert!(!in_use(), "the heap has left");
+        }
         let c = COUNTS.each_ref().map(|c| c.load(Relaxed));
         println!("in place {} large, {} small; behind copies {}, by the arm {}", c[LARGE], c[SMALL], c[COPY], c[OFF]);
         assert!(c[LARGE] > 100 && c[SMALL] > 1000 && c[COPY] > 100 && c[OFF] > 1000, "{c:?}");
@@ -440,15 +483,29 @@ mod tests {
         while !last.is_none_or(crate::host::copies_ran) {
             std::thread::yield_now();
         }
+        assert!(host.quiet_for_test());
         drop(kept);
-        let back = host.read_back_buffer(crate::hostmem::Pool::FedHeap, SIZE as u64).expect("a buffer to read");
+        assert_eq!(differs(host, &fed.buffer, 0, title_of(start, SIZE)), None, "the first byte that differs");
+        for (grid, offset, _) in &grids {
+            assert_eq!(differs(host, grid, *offset, title_of(start + 4, 1 << 20)), None, "by the other grid");
+        }
+    }
+
+    fn title_of(at: usize, len: usize) -> &'static [u8] {
+        unsafe { std::slice::from_raw_parts(at as *const u8, len) }
+    }
+
+    fn differs(host: &crate::host::Host, buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, offset: u64, want: &[u8]) -> Option<usize> {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+        let back = host.read_back_buffer(crate::hostmem::Pool::FedHeap, want.len() as u64).expect("a buffer to read");
         unsafe {
             let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
             let queue: ID3D12CommandQueue =
                 host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }).unwrap();
             let alloc: ID3D12CommandAllocator = host.device.CreateCommandAllocator(kind).unwrap();
             let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, kind, &alloc, None).unwrap();
-            list.CopyBufferRegion(&back, 0, &fed.buffer, 0, SIZE as u64);
+            list.CopyBufferRegion(&back, 0, buffer, offset, want.len() as u64);
             list.Close().unwrap();
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
             let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
@@ -458,9 +515,8 @@ mod tests {
             }
             let mut at = std::ptr::null_mut();
             back.Map(0, None, Some(&mut at)).unwrap();
-            let card = std::slice::from_raw_parts(at as *const u8, SIZE);
-            let title = std::slice::from_raw_parts(start as *const u8, SIZE);
-            assert_eq!(card.iter().zip(title).position(|(a, b)| a != b), None, "the first byte that differs");
+            let card = std::slice::from_raw_parts(at as *const u8, want.len());
+            card.iter().zip(want).position(|(a, b)| a != b)
         }
     }
 }

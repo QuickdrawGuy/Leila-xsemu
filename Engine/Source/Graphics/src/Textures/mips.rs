@@ -179,7 +179,16 @@ static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 pub(crate) mod compact;
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+    use std::sync::TryLockError;
+    let mut g = match MIPS.try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            let _noted = crate::stall::doing(crate::stall::Doing::MipsLock, 0);
+            MIPS.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    };
+    crate::stall::took(crate::stall::MIPS_LOCK);
     f(g.get_or_insert_with(Mips::default))
 }
 
@@ -414,8 +423,62 @@ pub fn set_levels(handle: u64, first: u32) {
         let first = effective_first(r, first);
         let before = r.target;
         add(if first < before { GROWN } else { SHRUNK }, 1);
+        if let Some(c) = r.range.content {
+            let mut levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+            levels.get_or_insert_with(Levels::default).set((c.path, c.index), before, first, crate::host::now_ms());
+        }
         open_change(&mut m.store, r, first, (first, before.max(first)));
     });
+}
+
+pub(crate) const AGAIN_MS: u64 = 60_000;
+
+#[derive(Default)]
+struct Levels {
+    gone: HashMap<(u32, u32), (u32, u32, u64)>,
+    counts: [u64; 2],
+}
+
+static LEVELS: Mutex<Option<Levels>> = Mutex::new(None);
+
+impl Levels {
+    fn set(&mut self, of: (u32, u32), before: u32, first: u32, now: u64) {
+        let late = |at: u64| now.saturating_sub(at) > AGAIN_MS;
+        if first > before {
+            self.counts[0] += u64::from(first - before);
+            if self.gone.len() >= 8192 {
+                self.gone.retain(|_, g| !late(g.2));
+            }
+            let had = self.gone.get(&of).filter(|g| !late(g.2)).map_or(before, |g| g.0.min(before));
+            self.gone.insert(of, (had, first, now));
+        } else if first < before
+            && let Some((had, left, at)) = self.gone.remove(&of)
+            && !late(at)
+        {
+            self.counts[1] += u64::from(left.min(before).saturating_sub(first.max(had)));
+        }
+    }
+}
+
+pub(crate) fn levels_dropped() -> [u64; 2] {
+    LEVELS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or([0; 2], |l| l.counts)
+}
+
+#[test]
+fn levels_that_come_back_within_a_minute_are_counted() {
+    let mut levels = Levels::default();
+    levels.set((1, 1), 0, 2, 1_000);
+    levels.set((1, 1), 2, 1, 2_000);
+    assert_eq!(levels.counts, [2, 1], "one of two came back");
+    levels.set((1, 2), 0, 1, 1_000);
+    levels.set((1, 2), 1, 0, 1_001 + AGAIN_MS);
+    assert_eq!(levels.counts, [3, 1], "too late");
+    levels.set((1, 3), 1, 2, 5_000);
+    levels.set((1, 3), 2, 4, 6_000);
+    levels.set((1, 3), 4, 0, 7_000);
+    assert_eq!(levels.counts, [6, 4]);
+    levels.set((9, 9), 3, 0, 8_000);
+    assert_eq!(levels.counts, [6, 4], "nothing was let go");
 }
 
 pub fn wants_reads(handle: u64) -> bool {
@@ -1417,6 +1480,7 @@ impl Store {
         self.limit = kept_limit(Some(f.target()), kept_cap());
         self.trim_to_limit(frame);
         let asked = f.trim_asked(crate::cardmem::trim_capped());
+        let asked = if crate::cardpack::textures() { crate::cardpack::trim_ask(asked, f.used, f.budget, crate::cardpack::hurried()) } else { asked };
         let over = f.used.saturating_sub(f.target());
         let over_target = trim_over_target_enabled();
         if self.kept.is_empty() || (asked == 0 && !(over_target && over > 0)) {

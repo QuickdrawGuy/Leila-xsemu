@@ -6,6 +6,7 @@ mod download;
 mod engine;
 mod engine_ini;
 mod enhancements;
+mod fits;
 mod fixes;
 mod folders;
 mod front;
@@ -14,6 +15,7 @@ mod hardware;
 mod hdr;
 mod journal;
 mod launch;
+mod last_run;
 mod latewarp;
 mod menu_rows;
 mod older;
@@ -21,16 +23,22 @@ mod one_setting;
 mod paths;
 mod picture;
 mod prereqs;
+mod reason;
+mod redact;
+mod report;
 mod presets;
 mod saves;
 mod share;
 mod shell;
+mod shortcut;
 mod switches;
+mod sound;
 mod system;
 mod update;
+mod workshop;
 mod xess;
 
-use config::{Config, Graphics, Options, Theme, GAME_EXE};
+use config::{Config, Graphics, Options, Theme};
 use launch::Shared;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -41,25 +49,49 @@ use tauri::{AppHandle, Manager, State};
 #[derive(Serialize)]
 struct Warning {
     id: &'static str,
-    title: &'static str,
-    text: &'static str,
+    title: String,
+    text: String,
+    code: Option<&'static str>,
+}
+
+impl Warning {
+    fn new(id: &'static str, title: &str, text: impl Into<String>) -> Warning {
+        Warning { id, title: title.into(), text: text.into(), code: None }
+    }
+}
+
+fn left_saves(left: share::Left) -> Option<Warning> {
+    match left {
+        share::Left::Nothing => None,
+        share::Left::Back => Some(Warning::new("saves-back", "Your saves are back in their place", "They were left in a folder beside it when Leila was interrupted. Nothing is lost.")),
+        share::Left::Held(old) => Some(Warning::new("saves-held", "Your saves could not be put back yet", share::left_text(&old))),
+        share::Left::Several(old) => {
+            let list: Vec<String> = old.iter().map(|p| p.display().to_string()).collect();
+            Some(Warning::new("saves-several", "Leila found several folders with older saves", format!("Your save folder is missing. Leila changed nothing, because it cannot tell which one is yours. They are here: {}", list.join(", "))))
+        }
+    }
 }
 
 fn warnings(shared: &Shared) -> Vec<Warning> {
     let mut out = Vec::new();
     if Config::was_reset() {
-        out.push(Warning {
-            id: "settings-reset",
-            title: "Your launcher settings were damaged and have been reset",
-            text: "Your saves are safe. Check your settings and your game folder. If you had moved Leila, choose its folder again in Settings.",
-        });
+        out.push(Warning::new(
+            "settings-reset",
+            "Your launcher settings were damaged and have been reset",
+            "Your saves are safe. Check your settings and your game folder. If you had moved Leila, choose its folder again in Settings.",
+        ));
     }
+    out.extend(left_saves(share::left()));
     if shared.backup_failed.load(Ordering::SeqCst) {
-        out.push(Warning {
-            id: "backup",
-            title: "Your saves were not backed up last time",
-            text: "Your saves were not changed. Free some space on this drive, then start the game again.",
-        });
+        out.push(Warning::new(
+            "backup",
+            "Your saves were not backed up last time",
+            "Your saves were not changed. Free some space on this drive, then start the game again.",
+        ));
+    }
+    if let Some(kind) = &*shared.cut_short.lock().unwrap() {
+        let (title, text) = kind.last_time();
+        out.push(Warning { code: Some(kind.code()), ..Warning::new("cut-short", title, text) });
     }
     out
 }
@@ -90,6 +122,7 @@ struct View {
     logs_dir: PathBuf,
     import_from: Option<PathBuf>,
     warnings: Vec<Warning>,
+    status: Option<launch::Status>,
 }
 
 fn view(shared: &Shared) -> View {
@@ -117,6 +150,7 @@ fn view(shared: &Shared) -> View {
         dlss_ready: download::streamline_ready(&launch::streamline_dir(&config)),
         ditto_ready: launch::ditto_dir(&config).is_some(),
         dlss5_found: [config.nvidia_dir(), engine::dir(&config.install_dir)].iter().any(|d| d.join("nvngx_dlssnr.dll").is_file()),
+        status: shared.status.lock().unwrap().clone(),
         busy: *shared.busy.lock().unwrap(),
         settings_found: !game_settings::files(&config.data_dir()).is_empty(),
         app_version: update::current(),
@@ -169,19 +203,25 @@ fn follow_card(cfg: &Config) {
     }
 }
 
-fn report() -> system::Report {
+fn pc_report() -> system::Report {
     let specs = specs();
     system::Report {
         specs: specs.clone(),
         xess_frames: launch::xess_frames_block(specs).is_none(),
         rtx: specs.gpu.as_ref().and_then(system::rtx_series).unwrap_or(0),
         cards: system::cards(),
+        outputs: sound::outputs(),
     }
 }
 
 #[tauri::command]
-fn state(shared: State<Arc<Shared>>) -> View {
-    view(&shared)
+async fn state(shared: State<'_, Arc<Shared>>) -> Result<View, String> {
+    let shared = shared.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        finish_start();
+        specs();
+        view(&shared)
+    }).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -202,16 +242,22 @@ fn set_theme(theme: Theme) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn set_game_dir(path: String, shared: State<Arc<Shared>>) -> Result<View, String> {
-    shared.require_idle()?;
-    let dir = PathBuf::from(path);
-    if !dir.join(GAME_EXE).is_file() {
-        return Err("That is not the game folder. Pick the folder that holds the game's files.".into());
-    }
-    Config::update(|cfg| {
-        cfg.game_dir = Some(dir);
-    })?;
-    Ok(view(&shared))
+async fn set_game_dir(path: String, shared: State<'_, Arc<Shared>>) -> Result<(View, Option<PathBuf>), String> {
+    let shared = shared.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        shared.require_idle()?;
+        let picked = PathBuf::from(path);
+        let found = match folders::game(&picked).text() {
+            None => None,
+            Some(why) => Some(folders::find_game(&picked).ok_or(why)?),
+        };
+        Config::update(|cfg| {
+            cfg.game_dir = Some(found.clone().unwrap_or(picked));
+        })?;
+        Ok((view(&shared), found))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -282,7 +328,9 @@ async fn import_official(accept: bool, shared: State<'_, Arc<Shared>>) -> Result
         if let Some(o) = official.filter(|o| o.options.validate().is_ok()) {
             c.settings_version = o.settings_version;
             c.set_options(o.options);
+            let mine = c.presets.mine.take();
             c.presets = o.presets;
+            c.presets.mine = c.presets.mine.take().or(mine);
             presets::upgrade(c);
             c.theme = o.theme;
             c.language = o.language;
@@ -354,9 +402,10 @@ fn apply_pc(pc: Option<hardware::Pc>, shared: State<Arc<Shared>>) -> Result<View
     launch::keep_picture();
     let pc = pc.map(|pc| hardware::with_detected_platform(pc, specs()));
     let next = pc.as_ref().map(|p| hardware::resolve(p, &Config::load())).transpose()?;
+    let facts = hardware::facts_here(specs());
     let cfg = Config::try_update(|cfg| {
         if let Some(plan) = next {
-            presets::choose(cfg, plan.options, plan.presets)?;
+            presets::choose(cfg, plan.options, plan.presets, &facts)?;
             cfg.my_pc = pc;
         }
         cfg.show_picker = false;
@@ -393,7 +442,16 @@ fn reset_fixes() -> Options {
 
 #[tauri::command]
 fn launcher_profile(path: String, import: bool) -> Result<Options, String> {
-    share::launcher_profile(&PathBuf::from(path), import, Config::load().options)
+    let options = share::launcher_profile(&PathBuf::from(path), import, Config::load().options)?;
+    if import {
+        let facts = hardware::facts_here(specs());
+        Config::update(|cfg| {
+            let mut before = presets::Undo::of(&cfg.options, &cfg.presets);
+            before.look = enhancements::look(cfg);
+            presets::remember(&mut cfg.presets, &before, &facts);
+        })?;
+    }
+    Ok(options)
 }
 
 fn start_fresh(cfg: &mut Config, facts: &presets::Facts) {
@@ -401,26 +459,65 @@ fn start_fresh(cfg: &mut Config, facts: &presets::Facts) {
     cfg.ask_wish = true;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Setup {
+    Known,
+    Repaired,
+    New,
+}
+
+static TO_FINISH: Mutex<Option<Setup>> = Mutex::new(None);
+
 fn first_start() {
-    if let Ok(Some(false)) = Config::repair() {
-        let _ = Config::update(|cfg| start_fresh(cfg, &hardware::facts_here(specs())));
-    }
-    if Config::exists() {
+    let lost = matches!(Config::repair(), Ok(Some(false)));
+    let setup = if lost { Setup::Repaired } else if Config::exists() { Setup::Known } else { Setup::New };
+    if setup != Setup::New {
         let cfg = Config::load();
         if cfg.settings_version < config::SETTINGS_VERSION || cfg.options.validate().is_err() {
             let _ = Config::update(presets::upgrade);
         }
-        return;
     }
-    let mut cfg = Config::first();
-    start_fresh(&mut cfg, &hardware::facts_here(specs()));
-    cfg.offer_import = config::release_data().is_some();
-    let _ = cfg.save();
+    *TO_FINISH.lock().unwrap_or_else(|e| e.into_inner()) = Some(setup);
+}
+
+pub(crate) fn finish_start() {
+    let mut left = TO_FINISH.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(setup) = left.take() else { return };
+    if setup != Setup::Known {
+        let facts = hardware::facts_here(specs());
+        let _ = Config::update(|cfg| {
+            start_fresh(cfg, &facts);
+            if setup == Setup::New {
+                cfg.offer_import = config::release_data().is_some();
+            }
+        });
+    } else if presets::seeks_mine(&Config::load()) {
+        let facts = hardware::facts_here(specs());
+        if presets::find_mine(&mut Config::load(), &facts) {
+            let _ = Config::update(|cfg| {
+                presets::find_mine(cfg, &facts);
+            });
+        }
+    }
+    if !launch::game_running() {
+        launch::keep_picture();
+    }
 }
 
 pub(crate) fn migrate(cfg: &Config) -> Result<(), paths::Missed> {
     static LOCK: Mutex<()> = Mutex::new(());
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !launch::game_running() {
+        match share::restore_left(&cfg.data_dir()) {
+            share::Left::Nothing => {}
+            share::Left::Back => journal::note(&cfg.logs_dir(), "saves that were left beside their folder were put back"),
+            share::Left::Held(_) => {
+                journal::note(&cfg.logs_dir(), "saves lie beside their folder and are in use");
+                return Ok(());
+            }
+            share::Left::Several(old) => journal::note(&cfg.logs_dir(), &format!("the save folder is missing and {} older ones lie beside it", old.len())),
+        }
+    }
     launch::keep_controls(cfg);
     paths::migrate_legacy(&cfg.install_dir).map(|_| ())
 }
@@ -428,7 +525,7 @@ pub(crate) fn migrate(cfg: &Config) -> Result<(), paths::Missed> {
 #[tauri::command]
 async fn system_report() -> system::Report {
     follow_card(&Config::load());
-    report()
+    pc_report()
 }
 
 #[tauri::command]
@@ -476,7 +573,9 @@ async fn raise_shader_cache(shared: State<'_, Arc<Shared>>) -> Result<launch::He
 
 #[tauri::command(async)]
 fn remove_older() -> usize {
-    older::remove()
+    let count = older::remove();
+    shortcut::follow();
+    count
 }
 
 #[tauri::command]
@@ -529,7 +628,10 @@ fn idle_config() -> Result<Config, String> {
         return Err("Close the game first.".into());
     }
     let _ = migrate(&cfg);
-    Ok(cfg)
+    match share::left() {
+        share::Left::Held(old) => Err(share::left_text(&old)),
+        _ => Ok(cfg),
+    }
 }
 
 async fn with_idle_config<T: Send + 'static>(
@@ -673,11 +775,25 @@ fn open_folder(which: String) -> Result<(), String> {
     tauri_plugin_opener::open_path(&path, None::<&str>).map_err(|e| e.to_string())
 }
 
+pub fn own_dlls_only() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetDefaultDllDirectories(flags: u32) -> i32;
+    }
+    const SYSTEM32: u32 = 0x800;
+    unsafe { SetDefaultDllDirectories(SYSTEM32) != 0 }
+}
+
 pub fn run() {
+    let play = front::asked_to_play();
+    let mut context = tauri::generate_context!();
+    if play {
+        context.config_mut().app.windows.iter_mut().for_each(|w| w.visible = false);
+    }
     let _instance = match Config::instance() {
         Ok(lock) => lock,
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-            if !front::ask_running() {
+            if !front::ask_running(play) {
                 front::tell(front::ALREADY_OPEN);
             }
             return;
@@ -694,12 +810,9 @@ pub fn run() {
     let started = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .setup(|app| {
+        .setup(move |app| {
             first_start();
             let playing = launch::game_running();
-            if !playing {
-                launch::keep_picture();
-            }
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_title(config::TITLE);
             }
@@ -707,15 +820,42 @@ pub fn run() {
             app.manage(shared.clone());
             hdr::watch(Config::folder(), move || *shared.busy.lock().unwrap() || launch::game_running());
             front::answer(app.handle().clone());
+            {
+                let app = app.handle().clone();
+                std::thread::spawn(move || {
+                    let kind = last_run::settle(launch::last_exit);
+                    if kind.is_some() {
+                        let shared = app.state::<Arc<Shared>>();
+                        *shared.cut_short.lock().unwrap() = kind;
+                        if !*shared.busy.lock().unwrap() {
+                            launch::emit_status(&app, "idle", "Ready");
+                        }
+                    }
+                });
+            }
+            if play {
+                let app = app.handle().clone();
+                std::thread::spawn(move || launch::play_now(app, true));
+            }
             if playing {
                 let app = app.handle().clone();
                 std::thread::spawn(move || launch::keep_after_the_game(&app));
             }
-            std::thread::spawn(|| {
+            let app = app.handle().clone();
+            std::thread::spawn(move || {
+                finish_start();
                 update::clean_up();
                 specs();
                 if !launch::game_running() {
-                    let _ = migrate(&Config::load());
+                    let cfg = Config::load();
+                    let left = engine::clean_up(&cfg.install_dir);
+                    if left > 0 {
+                        journal::note(&cfg.logs_dir(), &format!("removed {left} unfinished engine folders"));
+                    }
+                    let _ = migrate(&cfg);
+                    if share::left() != share::Left::Nothing && !*app.state::<Arc<Shared>>().busy.lock().unwrap() {
+                        launch::emit_status(&app, "idle", "Ready");
+                    }
                 }
             });
             Ok(())
@@ -726,6 +866,8 @@ pub fn run() {
             if shared.close(hdr::pending(&Config::folder())) == launch::Closing::AfterTheGame {
                 api.prevent_close();
                 let _ = window.hide();
+            } else if shared.child.lock().is_ok_and(|child| child.is_some()) {
+                journal::note(&Config::load().logs_dir(), "Leila was closed while the game runs");
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -734,6 +876,9 @@ pub fn run() {
             warp_file,
             choose_warp_file,
             pack_logs,
+            shortcut::add_shortcut,
+            report::report_problem,
+            report::show_report,
             compared,
             set_theme,
             launcher_language,
@@ -751,6 +896,9 @@ pub fn run() {
             best::best_plans,
             best::best_apply,
             presets::presets_undo,
+            presets::presets_mine,
+            fits::card_fit,
+            fits::fit_apply,
             presets::presets_reset,
             recommended,
             pc_picker,
@@ -788,9 +936,19 @@ pub fn run() {
             controls::cancel_capture,
             enhancement_panel,
             change_enhancement,
-            set_game_option
+            set_game_option,
+            workshop::workshop_state,
+            workshop::workshop_picture,
+            workshop::workshop_check,
+            workshop::workshop_install,
+            workshop::workshop_stop,
+            workshop::workshop_turn,
+            workshop::workshop_remove,
+            workshop::workshop_like,
+            workshop::workshop_all,
+            workshop::workshop_add_file
         ])
-        .run(tauri::generate_context!());
+        .run(context);
     if started.is_err() {
         front::tell(front::NO_WINDOW);
     }
@@ -819,6 +977,41 @@ mod tests {
         }
         cfg.run_asked = best::QUESTIONS;
         assert!(!launch::may_ask(&cfg, Some(Wish::Balanced), Some(Wish::Balanced)));
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
+        fn FreeLibrary(module: *mut std::ffi::c_void) -> i32;
+    }
+
+    fn loads(name: &str) -> bool {
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        !module.is_null() && unsafe { FreeLibrary(module) } != 0
+    }
+
+    #[test]
+    fn a_library_beside_the_launcher_is_not_loaded() {
+        const CHILD: &str = "LEILA_TEST_OWN_DLLS";
+        if std::env::var_os(CHILD).is_some() {
+            let beside = std::env::current_dir().unwrap().join("leila-probe.dll");
+            assert!(loads("leila-probe.dll"), "found the normal way");
+            assert!(own_dlls_only());
+            assert!(!loads("leila-probe.dll") && loads("version.dll") && loads(&beside.to_string_lossy()));
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("leila-own-dlls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(shell::system32("version.dll"), dir.join("leila-probe.dll")).unwrap();
+        let ended = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::a_library_beside_the_launcher_is_not_loaded"])
+            .env(CHILD, "1")
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(ended.status.success() && String::from_utf8_lossy(&ended.stdout).contains("1 passed"), "{}", String::from_utf8_lossy(&ended.stdout));
     }
 
     #[test]

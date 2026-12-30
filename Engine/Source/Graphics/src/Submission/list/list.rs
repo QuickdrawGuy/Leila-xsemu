@@ -2495,6 +2495,9 @@ extern "system" fn execute_indirect(
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
             outcome = s.execute_indirect(list, (kind, stride, max), address, counter);
+            if kind == DISPATCH && outcome == crate::draw::Prepare::Dropped {
+                s.light_left_out();
+            }
             if kind != DISPATCH && outcome != crate::draw::Prepare::MaskedOut {
                 s.queried(list, outcome == crate::draw::Prepare::Ready);
             }

@@ -1,18 +1,18 @@
-//! Read shader assets from the SHA-256-pinned official v2.4.0 launcher.
+//! Read shader assets from the SHA-256-pinned official v2.4.1 launcher.
 //! The caller verifies the complete release before this read-only extraction;
 //! the downloaded executable is never run or used as our engine.
 use std::collections::BTreeSet;
 
 pub const RELEASE_URL: &str =
-    "https://github.com/tshadofr/Leila/releases/download/v2.4.0/leila.exe";
-pub const RELEASE_SHA256: &str = "085227d55c78a2bcc0c0de25bb9ebe2c367eecc46b0bc2167ac2a2bddf0d553e";
-pub const RELEASE_BYTES: usize = 243_401_728;
+    "https://github.com/tshadofr/Leila/releases/download/v2.4.1/leila.exe";
+pub const RELEASE_SHA256: &str = "f32ed79127dd301668fa147ba00113fb8f88f9dbfe8774c9b29fdccac38ffcf2";
+pub const RELEASE_BYTES: usize = 245_812_736;
 pub const SHADER_FILES: usize = 497;
 pub const DXIL_FILES: usize = 425;
 
 // Location of the original engine_files.rs slice in that exact pinned release.
 // Each x64 entry is (&str, &[u8]): name VA/length and contents VA/length.
-const SHADER_TABLE_OFFSET: usize = 0x09fa_4860;
+const SHADER_TABLE_OFFSET: usize = 0x0a1b_fa10;
 type Result<T> = std::result::Result<T, String>;
 
 fn take(bytes: &[u8], at: usize, len: usize) -> Result<&[u8]> {
@@ -162,7 +162,7 @@ fn read_table(bytes: &[u8], table: usize, count: usize) -> Result<Vec<(String, &
 
 pub fn shaders(verified_release: &[u8]) -> Result<Vec<(String, &[u8])>> {
     if verified_release.len() != RELEASE_BYTES {
-        return Err("official Leila v2.4.0 release has the wrong size".into());
+        return Err("official Leila v2.4.1 release has the wrong size".into());
     }
     let files = read_table(verified_release, SHADER_TABLE_OFFSET, SHADER_FILES)?;
     if files
@@ -171,7 +171,7 @@ pub fn shaders(verified_release: &[u8]) -> Result<Vec<(String, &[u8])>> {
         .count()
         != DXIL_FILES
     {
-        return Err("official Leila v2.4.0 shader set is incomplete".into());
+        return Err("official Leila v2.4.1 shader set is incomplete".into());
     }
     Ok(files)
 }

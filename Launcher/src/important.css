@@ -55,3 +55,19 @@
 .first-wish .wishes small { font-size:13px }
 .first-wish p { margin:0; font-size:12.5px }
 @media(max-width:760px) { .wishes { grid-template-columns:1fr } }
+.card-fit { display:flex; flex-wrap:wrap; align-items:center; gap:10px 14px; padding:9px 0; border-top:1px solid var(--border) }
+.card-fit>i,.row-heavy>i { flex:none; width:10px; height:10px; border-radius:50%; background:var(--success) }
+.card-fit>div { flex:1; min-width:220px }
+.card-fit small { display:block; margin-top:2px; color:var(--muted); font-size:12px; line-height:1.45 }
+.card-fit small b { color:var(--fg); font-weight:600 }
+.card-fit small span::before { content:" " }
+.card-fit small span+span::before { content:" \00b7\00a0" }
+.card-fit .best-error { color:var(--error) }
+.card-fit[data-light=tight]>i,.card-fit[data-light=least]>i,.row-heavy>i { background:var(--warning) }
+.card-fit[data-light=over]>i,.row-heavy.over>i { background:var(--error) }
+.setting-row .row-heavy { display:flex; flex-wrap:wrap; align-items:center; gap:4px 8px; color:var(--fg) }
+.row-heavy>i { width:8px; height:8px }
+.row-heavy .text-button { font-size:12px; font-weight:600 }
+.replace-own { padding:18px 24px 22px }
+.replace-own p { margin:0 0 18px; line-height:1.5 }
+.replace-own>div { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:10px }

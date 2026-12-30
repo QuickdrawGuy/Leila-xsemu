@@ -238,6 +238,7 @@ pub(crate) struct Host {
     queues: [ID3D12CommandQueue; 2],
     compute_twin: Option<ComputeTwin>,
     graphics_queue_lock: Mutex<()>,
+    joined: joined::Joined,
     graphics_queue_locked: bool,
     fences: [ID3D12Fence; 2],
     submitted: Mutex<[u64; 2]>,
@@ -862,6 +863,7 @@ impl Spans {
 
 mod copy_stream;
 pub(crate) mod objectstage;
+pub(crate) mod joined;
 mod scopes;
 pub(crate) mod sendprep;
 
@@ -4195,6 +4197,7 @@ fn create() -> Result<Host, HostDeviceError> {
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
             graphics_queue_lock: Mutex::new(()),
+            joined: joined::Joined::default(),
             graphics_queue_locked,
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             waited: Mutex::new([0; 2]),
@@ -5135,18 +5138,10 @@ fn record_twin_copy(
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if leila_core::switch::on("LEILA_D3D12_DRED") {
-            return true;
+        if let Some(mark) = crumbs_mark() {
+            let _ = std::fs::remove_file(mark);
         }
-        if std::env::var("LEILA_D3D12_DRED").is_ok_and(|v| v.trim() == "0") {
-            return false;
-        }
-        let Some(mark) = crumbs_mark() else { return false };
-        if std::fs::remove_file(&mark).is_ok() {
-            tracing::info!("device-removed data on for this start: the last start ended in a GPU crash");
-            return true;
-        }
-        false
+        leila_core::switch::on("LEILA_D3D12_DRED")
     })
 }
 
@@ -7758,8 +7753,12 @@ fn relay_worker() {
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok(items) => {
+                host.joined_if_short();
+                host.relay_land(items, &mut fetch);
+            }
             Err((queue, target)) => {
+                host.joined_before_wait(queue, target);
                 let waiting = std::time::Instant::now();
                 let waited = unsafe {
                     host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
@@ -9094,7 +9093,7 @@ impl Host {
         if copy_wait_cpu() && copies_reached_soon(&self.copy_fence, value) {
             return;
         }
-        if let Err(e) = self.with_queue(queue, |q| unsafe { q.Wait(&self.copy_fence, value) }) {
+        if let Err(e) = self.with_queue_ahead(queue, |q| unsafe { q.Wait(&self.copy_fence, value) }) {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
@@ -9559,13 +9558,20 @@ impl Host {
     }
 
     fn card_sent_at(&self, queue: usize, host_value: Option<u64>, what: crate::feed::Sent) {
+        if what == crate::feed::Sent::Graphics {
+            crate::cardpace::sent();
+        }
         let Some(clock) = self.card_clock() else {
             return;
         };
         let _host = crate::submitzones::within(crate::submitzones::Kind::Host);
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(value) = state.sent[queue].advance(host_value.filter(|_| submit_tight())) {
-            let _ = self.with_queue(queue, |q| unsafe { q.Signal(&clock.fences[queue], value) });
+            let _ = if queue == crate::queues::GRAPHICS {
+                self.signal_graphics(&clock.fences[queue], value, false)
+            } else {
+                self.with_queue(queue, |q| unsafe { q.Signal(&clock.fences[queue], value) })
+            };
         }
         if state.idle[queue].take().is_some() {
             if let Some((since, worked_then, waited_then)) = state.none.take() {
@@ -10617,6 +10623,7 @@ impl Host {
         if value <= waited[queue] || unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
             return false;
         }
+        self.send_joined();
         if let Err(e) = self.with_queue(queue, |q| unsafe { q.Wait(&self.fences[crate::queues::other(queue)], value) }) {
             fail(format_args!("a host queue could not be told to wait for the other ({e})"));
         }
@@ -10716,8 +10723,15 @@ impl Host {
     fn signal(&self, submitted: &mut [u64; 2], queue: usize) -> windows::core::Result<u64> {
         submitted[queue] += 1;
         let value = submitted[queue];
-        self.with_queue(queue, |q| unsafe { q.Signal(&self.fences[queue], value) })?;
+        if queue == crate::queues::GRAPHICS {
+            self.signal_graphics(&self.fences[queue], value, true)?;
+        } else {
+            self.with_queue(queue, |q| unsafe { q.Signal(&self.fences[queue], value) })?;
+        }
         self.signalled[queue].store(value, Ordering::Release);
+        if queue == crate::queues::GRAPHICS && self.joined.any() && !self.may_keep() {
+            self.send_joined();
+        }
         Ok(value)
     }
 
@@ -10741,6 +10755,25 @@ impl Host {
 
     fn execute_scoped(&self, queue: usize, lists: &[Option<ID3D12CommandList>], scopes: &scopes::Scopes, base: usize) {
         let _private = self.private_order(queue, false);
+        if queue == crate::queues::GRAPHICS
+            && let Some(number) = scopes.join
+            && joined::on()
+            && (self.compute_twin.is_none() || type_runs(lists).all(|(direct, _)| direct))
+            && self.may_keep()
+        {
+            let wait = self.joined.any().then(|| self.sync_list(number, false)).flatten();
+            let mut calls = Vec::new();
+            scopes.execute(lists, base, |call| calls.push((call.as_ptr(), call.len())));
+            let calls = calls
+                .into_iter()
+                .map(|(start, len)| unsafe { std::slice::from_raw_parts(start, len) })
+                .collect();
+            let (first, last) = scopes.sides();
+            with_graphics_lock_for(self.graphics_lock(), queue, || {
+                self.joined.keep(&self.queues[queue], &joined::Sending { calls, first, last }, wait);
+            });
+            return;
+        }
         scopes.execute(lists, base, |call| {
             crate::waits::executed(call.len());
             if queue == crate::queues::COMPUTE && self.compute_twin.is_some() {
@@ -11107,7 +11140,57 @@ impl Host {
             let at = twin.at.lock().unwrap_or_else(|e| e.into_inner());
             return f(if at.0 { &twin.queue } else { &self.queues[queue] });
         }
+        with_graphics_lock_for(self.graphics_lock(), queue, || {
+            if queue == crate::queues::GRAPHICS {
+                self.joined.send(&self.queues[queue]);
+            }
+            f(&self.queues[queue])
+        })
+    }
+
+    fn with_queue_ahead<R>(&self, queue: usize, f: impl FnOnce(&ID3D12CommandQueue) -> R) -> R {
+        if queue != crate::queues::GRAPHICS || !self.joined.any() {
+            return self.with_queue(queue, f);
+        }
         with_graphics_lock_for(self.graphics_lock(), queue, || f(&self.queues[queue]))
+    }
+
+    fn signal_graphics(&self, fence: &ID3D12Fence, value: u64, own: bool) -> windows::core::Result<()> {
+        with_graphics_lock_for(self.graphics_lock(), crate::queues::GRAPHICS, || {
+            if self.joined.signal(fence, value, own) {
+                return Ok(());
+            }
+            unsafe { self.queues[crate::queues::GRAPHICS].Signal(fence, value) }
+        })
+    }
+
+    fn graphics_sent(&self) -> u64 {
+        self.joined
+            .first_value()
+            .map_or_else(|| self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire), |first| first - 1)
+    }
+
+    fn may_keep(&self) -> bool {
+        let done = unsafe { self.fences[crate::queues::GRAPHICS].GetCompletedValue() };
+        self.graphics_sent().saturating_sub(done) > joined::LEAST || joined::always()
+    }
+
+    fn send_joined(&self) {
+        if self.joined.any() {
+            self.with_queue(crate::queues::GRAPHICS, |_| ());
+        }
+    }
+
+    fn joined_if_short(&self) {
+        if self.joined.any() && !self.may_keep() {
+            self.send_joined();
+        }
+    }
+
+    fn joined_before_wait(&self, queue: usize, target: u64) {
+        if self.joined.any() && (queue != crate::queues::GRAPHICS || target > self.graphics_sent() || !self.may_keep()) {
+            self.send_joined();
+        }
     }
 
     fn with_queue_of<R>(&self, queue: usize, direct: bool, f: impl FnOnce(&ID3D12CommandQueue) -> R) -> R {
@@ -11135,6 +11218,7 @@ impl Host {
 
     pub(crate) fn present_swap_chain(&self, swap_chain: &IDXGISwapChain3) -> windows::core::HRESULT {
         with_graphics_lock_for(self.graphics_lock(), crate::queues::GRAPHICS, || {
+            self.joined.send(&self.queues[crate::queues::GRAPHICS]);
             unsafe { swap_chain.Present(0, present_flags()) }
         })
     }
@@ -11342,7 +11426,8 @@ impl Host {
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let now = now_ms();
-        if should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Relaxed))
+        let swept = SWEPT.load(Ordering::Relaxed);
+        if (should_sweep_before_submit(behind, now, swept) || crate::afterreset::sweep_due(now, swept))
             && let Some(_guard) = try_enter_sweep(&SWEEPING)
         {
             sweep();
@@ -11368,6 +11453,7 @@ impl Host {
         let (submitted, sent) =
             self.submit(runs, true, false, crate::queues::GRAPHICS, [0; 2]).expect("test submission");
         drop(submitted);
+        self.send_joined();
         let started = std::time::Instant::now();
         while self.completed_fence(sent.queue) < sent.fence {
             assert!(started.elapsed() < std::time::Duration::from_secs(10), "the card did not finish a test's lists");
@@ -11390,6 +11476,44 @@ impl Host {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let sent = self.submit_locked(&mut submitted, runs, late, own, queue, after)?;
         Some((submitted, sent))
+    }
+
+    fn quiet(&self, submitted: &mut [u64; 2]) -> bool {
+        self.send_joined();
+        self.settle(submitted, WHY_SYNC);
+        self.signal_copies();
+        let copies = self.copy_sent.load(Ordering::Acquire);
+        let marks = [crate::queues::GRAPHICS, crate::queues::COMPUTE].map(|queue| unsafe {
+            let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+            self.with_queue(queue, |q| q.Signal(&fence, 1)).ok()?;
+            Some(fence)
+        });
+        let [Some(graphics), Some(compute)] = marks else { return false };
+        let since = std::time::Instant::now();
+        while unsafe {
+            graphics.GetCompletedValue() < 1 || compute.GetCompletedValue() < 1 || self.copy_fence.GetCompletedValue() < copies
+        } {
+            if since.elapsed().as_secs() >= 2 {
+                std::mem::forget((graphics, compute));
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+        true
+    }
+
+    fn leave_window(&self, submitted: &mut [u64; 2]) {
+        let Some(new) = crate::cardhome::taken() else { return };
+        let began = std::time::Instant::now();
+        let quiet = self.quiet(submitted);
+        let waited = began.elapsed();
+        let left = quiet && crate::heapfeed::leave_window(self, &new.heap);
+        crate::cardwindow::left(left, new, waited, began.elapsed());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn quiet_for_test(&self) -> bool {
+        self.quiet(&mut self.submitted.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     fn submit_locked(
@@ -11434,6 +11558,9 @@ impl Host {
             } else {
                 self.settle(&mut submitted, why);
             }
+        }
+        if !own && crate::cardhome::due() {
+            self.leave_window(submitted);
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
@@ -11757,6 +11884,7 @@ impl Host {
                     order
                 });
                 ends.retain(|&end| end < lists.len());
+                scopes.join = (!own && ends.is_empty()).then_some(this_submission);
                 crate::submitzones::part(9, || self.behind_copies(queue));
                 crate::submitzones::part(10, || self.send_groups(&mut submitted, queue, &lists, &ends, &scopes))
             });
@@ -15424,6 +15552,7 @@ impl Meter {
             let us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(us);
             crate::flip::presented(us);
+            crate::cardslow::frame(us);
             crate::hitch::presented(now, now - before);
         }
         #[cfg(feature = "diagnostics")]
@@ -15553,6 +15682,8 @@ impl Meter {
             busy,
         );
         crate::overlay::perf::second(busy, copy_mb);
+        crate::cardhome::drew(draws);
+        crate::cardslow::second(draws, busy);
         crate::traffic::add(crate::traffic::REFRESHED, (copy_mb * 1e6 * frames) as u64);
         crate::traffic::add(crate::traffic::BACK, (back_mb * 1e6 * frames) as u64);
         crate::hostmem::second();
@@ -15755,8 +15886,10 @@ impl Meter {
                 }
             }
             crate::list::record_priority_line();
+            crate::lightwaits::line();
             crate::flip::line(line_frames, draws);
             crate::nativedraws::line(line_frames);
+            crate::nativerecord::line(line_frames);
             if let Some(line) = ON_PLACEMENT_LINE.get() {
                 line();
             }
@@ -15767,6 +15900,7 @@ impl Meter {
                 crate::hostmem::detail(groups[0][1]);
             }
             crate::reflex::line();
+            crate::rt::line();
             crate::cardzones::report();
             crate::drawstat::report();
             crate::shadow::memory_line();
@@ -17970,7 +18104,7 @@ impl Host {
                 .filter(|_| !read_now && !streamline && crate::planes::warp_readable(&desc, format))
                 .and_then(|frame| {
                     let (pose, mut draw, nvidia) = frame.prepare(&self.device, format, 1.0)?;
-                    if !nvidia { draw.keep_hud(frame.hudless.as_ref()); }
+                    if !nvidia { draw.keep_hud(frame.hudless.as_ref(), None); }
                     Some((frame, pose, draw, nvidia))
                 });
             let whole = whole && warp.is_none();
@@ -19135,6 +19269,7 @@ impl Host {
             return None;
         }
         let bytes = lead + size;
+        let mut timed = false;
         let heap = if self.upload_heaps_supported() {
             if !crate::cardwindow::in_upload_heaps() {
                 tracing::info!("card window (LEILA_CARD_WINDOW): not used, the host has GPU upload heaps and LEILA_HEAP_DIRECT feeds the heap there");
@@ -19148,13 +19283,13 @@ impl Host {
             if !self.is_discrete_nvidia() {
                 return None;
             }
-            crate::made::at("card window", bytes);
-            let Ok(heap) = crate::nvapi::create_cpu_visible_heap(&self.device, bytes) else {
-                tracing::info!("card window (LEILA_CARD_WINDOW): refused by the driver, the heap is fed through the copy queue");
-                return None;
-            };
-            crate::hostmem::heap_on_card(pool, &heap, bytes);
-            heap
+            match crate::cardwindow::reserved(bytes) {
+                Some(kept) => {
+                    timed = true;
+                    kept?
+                }
+                None => self.window_heap(pool, bytes)?,
+            }
         };
         crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
         let buffer = self.uav_buffer_from(&heap, lead, size)?;
@@ -19166,11 +19301,21 @@ impl Host {
         }
         if self.is_uma() {
             tracing::info!("card window (LEILA_CARD_WINDOW): {} MiB of the memory card and processor share, written in place", bytes >> 20);
-        } else if !crate::cardwindow::takes(&self.device, &heap, bytes) {
+        } else if !timed && !crate::cardwindow::takes(&self.device, &heap, bytes) {
             return None;
         }
         crate::cardroom::stays(&self.device, &heap);
         Some((buffer, heap, data.cast()))
+    }
+
+    pub(crate) fn window_heap(&self, pool: Pool, bytes: u64) -> Option<ID3D12Heap> {
+        crate::made::at("card window", bytes);
+        let Ok(heap) = crate::nvapi::create_cpu_visible_heap(&self.device, bytes) else {
+            tracing::info!("card window (LEILA_CARD_WINDOW): refused by the driver, the heap is fed through the copy queue");
+            return None;
+        };
+        crate::hostmem::heap_on_card(pool, &heap, bytes);
+        Some(heap)
     }
 
     pub(crate) fn uploads_on_card(&self, bytes: u64) -> Result<(ID3D12Resource, ID3D12Heap, *mut u8), crate::carduploads::Refused> {
@@ -21206,6 +21351,19 @@ pub fn full_window_helps() -> bool {
 
 pub fn card_writes_offered() -> bool {
     host_if_initialized().is_some_and(|h| !h.is_uma() && (h.upload_heaps_supported() || h.is_discrete_nvidia()))
+}
+
+pub fn whole_card_written() -> bool {
+    static WHOLE: OnceLock<bool> = OnceLock::new();
+    if let Some(&whole) = WHOLE.get() {
+        return whole;
+    }
+    let Some(h) = host_if_initialized() else { return false };
+    *WHOLE.get_or_init(|| {
+        let whole = !h.is_uma() && (h.upload_heaps_supported() || h.is_discrete_nvidia() && crate::nvapi::whole_card_seen(&h.device));
+        tracing::info!(whole, "whether the processor writes all of the card's memory (Resizable BAR)");
+        whole
+    })
 }
 
 pub(crate) fn card_said() -> Option<String> {

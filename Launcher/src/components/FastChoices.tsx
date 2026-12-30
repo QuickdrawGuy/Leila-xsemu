@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { important as t } from "../i18n/home";
 import { api, Options, Report, View } from "../lib/api";
-import { COUNTS, frameCard, KINDS, shownCount, whyNotCount, whyNotKind } from "../lib/frames";
+import { COUNTS, frameCard, KINDS, pickCount, pickKind, shownCount, whyNotCount, whyNotKind } from "../lib/frames";
 import type { Target } from "../lib/issues";
 import { useRecommended } from "../lib/options";
 import { isOn, pickUpscaler, shownUpscaler, UPSCALERS, whyNotDlss5, whyNotUpscaler } from "../lib/upscale";
@@ -53,10 +53,10 @@ export function FastChoices({ view, report, locked, flush, onGo, onChange }: {
         after={(why || error) && <button type="button" className="text-button" onClick={() => onGo({ to: "settings", tab: "upscale", row: t.dlss5[0] })}>{t.setting}</button>}
         picks={[{ value: false, label: t.off }, { value: true, label: t.on, why: why && !five ? { text: why } : undefined }]} />
       <Line label={t.frames[0]} hint={insteadOf(view.mode) ?? t.frames[1]} value={o.frameGen} rec={rec.frameGen} disabled={locked} onWay={set}
-        onPick={(v) => v !== o.frameGen && set({ frameGen: v, frameGenX: 2 })}
+        onPick={(v) => v !== o.frameGen && set(pickKind(v, now, card))}
         picks={KINDS.map((k) => ({ ...k, why: whyNotKind(k.value, now, card) }))} />
-      <Line label={t.count[0]} hint={countCost(o.frameGen) || (o.frameGen === "fsr" && o.fsrMulti ? t.fsr4 : t.count[1])} value={o.frameGen === "off" || up === "off" ? 0 : shownCount(now, card)} disabled={locked} onWay={set}
-        onPick={(n) => set({ frameGenX: n })}
+      <Line label={t.count[0]} hint={countCost(o.frameGen) || (o.frameGen === "fsr" && shownCount(now, card) > 2 ? t.fsr4 : t.count[1])} value={o.frameGen === "off" || up === "off" ? 0 : shownCount(now, card)} disabled={locked} onWay={set}
+        onPick={(n) => set(pickCount(o.frameGen, n))}
         picks={COUNTS.map((n) => ({ value: n, label: `${n}x`, why: whyNotCount(o.frameGen, n, now, card) }))} />
     </div>
   );

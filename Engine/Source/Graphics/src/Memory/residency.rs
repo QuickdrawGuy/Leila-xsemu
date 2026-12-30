@@ -176,6 +176,107 @@ pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Prior
     }
 }
 
+pub(crate) fn rank_target(device: &ID3D12Device, pageable: &ID3D12Pageable) {
+    if crate::cardroom::ranked() && SUPPORTED.load(Ordering::Relaxed) {
+        set_pageable(device, pageable, Priority::Critical);
+    }
+}
+
+const IDLE_MS: u64 = 60_000;
+const IDLE_FRAMES: u64 = 600;
+const IDLE_LEAST: u64 = 1 << 20;
+
+fn idle_low() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = leila_core::switch::on("LEILA_TARGET_IDLE_LOW");
+        let on = asked && crate::evict::pages() && crate::evict::may();
+        if asked {
+            tracing::info!(on, "card memory: render targets unused for a minute leave a full card first (LEILA_TARGET_IDLE_LOW)");
+        }
+        on
+    })
+}
+
+pub(crate) struct Idle {
+    set: Box<dyn Fn(Priority) + Send + Sync>,
+    bytes: u64,
+    used: AtomicU64,
+    low: AtomicBool,
+}
+
+static IDLES: std::sync::Mutex<Vec<std::sync::Weak<Idle>>> = std::sync::Mutex::new(Vec::new());
+static RANKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+impl Idle {
+    fn new(bytes: u64, set: impl Fn(Priority) + Send + Sync + 'static) -> Idle {
+        Idle { set: Box::new(set), bytes, used: AtomicU64::new(crate::host::moment()), low: AtomicBool::new(false) }
+    }
+
+    pub(crate) fn of(device: &ID3D12Device, pageable: &ID3D12Pageable, bytes: u64) -> Option<std::sync::Arc<Idle>> {
+        if bytes < IDLE_LEAST || !idle_low() {
+            return None;
+        }
+        let (device, pageable) = (device.clone(), pageable.clone());
+        let idle = std::sync::Arc::new(Idle::new(bytes, move |priority| {
+            if SUPPORTED.load(Ordering::Relaxed) {
+                set_pageable(&device, &pageable, priority);
+            }
+        }));
+        IDLES.lock().unwrap_or_else(|e| e.into_inner()).push(std::sync::Arc::downgrade(&idle));
+        Some(idle)
+    }
+
+    pub(crate) fn touched(&self) {
+        crate::host::note_used(&self.used);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.low.load(Ordering::SeqCst) {
+            let _ranking = RANKING.lock().unwrap_or_else(|e| e.into_inner());
+            if self.low.swap(false, Ordering::SeqCst) {
+                (self.set)(Priority::Critical);
+            }
+        }
+    }
+
+    fn look(&self, idle: impl Fn(u64) -> bool) -> bool {
+        if self.low.load(Ordering::Relaxed) || !idle(self.used.load(Ordering::SeqCst)) {
+            return self.low.load(Ordering::Relaxed);
+        }
+        let _ranking = RANKING.lock().unwrap_or_else(|e| e.into_inner());
+        self.low.store(true, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if !idle(self.used.load(Ordering::SeqCst)) {
+            self.low.store(false, Ordering::SeqCst);
+            return false;
+        }
+        (self.set)(Priority::Low);
+        true
+    }
+}
+
+pub(crate) fn sweep_idle() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if !idle_low() {
+        return;
+    }
+    let now = crate::host::now_ms();
+    if now.saturating_sub(LAST.swap(now, Ordering::Relaxed)) < 1000 && now >= 1000 {
+        return;
+    }
+    let live: Vec<_> = {
+        let mut idles = IDLES.lock().unwrap_or_else(|e| e.into_inner());
+        idles.retain(|i| i.strong_count() != 0);
+        idles.iter().filter_map(std::sync::Weak::upgrade).collect()
+    };
+    let low = live.iter().filter(|i| i.look(|used| crate::host::long_ago(used, IDLE_MS, IDLE_FRAMES)));
+    let (count, bytes) = low.fold((0, 0), |(n, b), i| (n + 1, b + i.bytes));
+    if now.saturating_sub(SAID.load(Ordering::Relaxed)) >= 30_000 {
+        SAID.store(now, Ordering::Relaxed);
+        tracing::info!("card memory: {count} of {} render targets, {} MB, have the lowest rank now (LEILA_TARGET_IDLE_LOW)", live.len(), bytes >> 20);
+    }
+}
+
 pub(crate) fn rank_with_targets(device: &ID3D12Device, heap: &ID3D12Heap) {
     if !SUPPORTED.load(Ordering::Relaxed) {
         return;
@@ -224,6 +325,43 @@ pub(crate) fn counts() -> [u64; 4] {
         COUNTS[2].load(Ordering::Relaxed),
         COUNTS[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::{Idle, Priority};
+
+    #[test]
+    fn an_idle_target_is_ranked_low_and_high_again_at_its_next_use() {
+        let ranks = Arc::new(Mutex::new(Vec::new()));
+        let to = ranks.clone();
+        let idle = Idle::new(4 << 20, move |p| to.lock().unwrap().push(p));
+        idle.touched();
+        assert!(!idle.look(|_| false));
+        assert!(ranks.lock().unwrap().is_empty(), "in use: no rank is set at all");
+        assert!(idle.look(|_| true) && idle.look(|_| true));
+        idle.touched();
+        idle.touched();
+        assert_eq!(*ranks.lock().unwrap(), [Priority::Low, Priority::Critical]);
+        let asked = std::cell::Cell::new(0);
+        assert!(!idle.look(|_| asked.replace(asked.get() + 1) == 0));
+        assert_eq!(ranks.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_target_in_use_never_ends_with_the_lowest_rank() {
+        let last = Arc::new(Mutex::new(Priority::Critical));
+        let to = last.clone();
+        let idle = Arc::new(Idle::new(4 << 20, move |p| *to.lock().unwrap() = p));
+        let other = idle.clone();
+        let looks = std::thread::spawn(move || (0..20_000).for_each(|_| _ = other.look(|_| true)));
+        (0..20_000).for_each(|_| idle.touched());
+        looks.join().unwrap();
+        idle.touched();
+        assert_eq!(*last.lock().unwrap(), Priority::Critical);
+    }
 }
 
 #[cfg(test)]

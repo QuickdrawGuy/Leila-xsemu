@@ -126,7 +126,7 @@ fn every_choice_in_the_launcher_is_seen_in_the_menu_and_can_be_taken_back_there(
         ("menu_edges", "1", |o| _ = o.graphics.extras.insert("menu-edges".into())),
         ("single_bars", "1", |o| _ = o.graphics.extras.insert("single-bars".into())),
         ("small_text", "1", |o| _ = o.graphics.extras.insert("small-text".into())),
-        ("memory_back", "1", |o| _ = o.graphics.extras.insert("memory-back".into())),
+        ("memory_back", "0", |o| _ = o.fixes.insert("LEILA_CARD_ROOM".into(), true)),
         ("memory_ease", "1", |o| _ = o.graphics.extras.insert("memory-ease".into())),
         ("whole_world", "1", |o| _ = o.graphics.extras.insert("whole-world".into())),
         ("depth_of_field", "0", |o| _ = o.fixes.insert("LEILA_DOF".into(), true)),

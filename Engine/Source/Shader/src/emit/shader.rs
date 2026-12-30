@@ -743,7 +743,8 @@ impl Shader {
             return false;
         }
         let passes = threads / 32;
-        if self.m.fold_mesh_wave32(passes, self.t.i32) {
+        let ahead = super::lean::reads_ahead() && self.m.mesh_reads_ahead(passes, self.t.i32);
+        if ahead || self.m.fold_mesh_wave32(passes, self.t.i32) {
             self.m.drop_unused_functions();
             self.threads = Some([32, 1, 1]);
             #[cfg(test)]

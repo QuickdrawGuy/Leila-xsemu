@@ -5,7 +5,7 @@ const NAME: &str = "launcher.log";
 const SIZE_MAX: u64 = 256 << 10;
 const LINE_MAX: usize = 600;
 
-fn time(secs: u64) -> String {
+pub(crate) fn time(secs: u64) -> String {
     let (y, m, d) = crate::share::civil((secs / 86_400) as i64);
     let rest = secs % 86_400;
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC", rest / 3600, rest / 60 % 60, rest % 60)

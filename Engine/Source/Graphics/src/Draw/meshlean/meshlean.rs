@@ -8,15 +8,16 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use crate::flip::{MESH_LEAN, MESH_PACK};
+use crate::flip::{MESH_COUNTS, MESH_LEAN, MESH_PACK, MESH_READS};
 use crate::pipeline::host::{Recipe, TablePso};
-use leila_shader::emit::lean::{self, Form, Pairs};
+use leila_shader::emit::lean::{self, Form, How, Pairs};
 use steps::Curve;
 
-static COUNTS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+static COUNTS: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
 
 const LEAN_SAVES: f32 = 0.08;
 const PAIRS_SAVE: f32 = 0.1;
+const READS_SAVE: f32 = 0.1;
 
 fn configured() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -53,6 +54,54 @@ fn pack() -> Pack {
     })
 }
 
+fn reads_configured() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leila_core::switch::on("LEILA_MESH_READS");
+        if wanted() && reads_wanted_with(on) {
+            tracing::info!(on, "mesh programs make the first reads of all their waves together (LEILA_MESH_READS)");
+        }
+        on
+    })
+}
+
+fn reads_wanted_with(on: bool) -> bool {
+    (on || crate::flip::switches_more(MESH_READS)) && leila_shader::emit::host_waves_always_32()
+}
+
+fn reads_wanted() -> bool {
+    reads_wanted_with(reads_configured())
+}
+
+fn reads_on() -> bool {
+    reads_configured() != crate::flip::on_more(MESH_READS)
+}
+
+fn counts_configured() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leila_core::switch::on("LEILA_MESH_COUNTS");
+        if wanted() && (on || crate::flip::switches_more(MESH_COUNTS)) {
+            tracing::info!(on, "mesh programs ask for their own counts (LEILA_MESH_COUNTS)");
+        }
+        on
+    })
+}
+
+fn counts_wanted() -> bool {
+    counts_configured() || crate::flip::switches_more(MESH_COUNTS)
+}
+
+fn counts_on() -> bool {
+    counts_configured() != crate::flip::on_more(MESH_COUNTS)
+}
+
+pub(crate) fn wants(programs: usize) -> bool {
+    wanted() && (programs == 2 || (programs == 1 && (reads_wanted() || counts_wanted())))
+}
+
+static READS_PAY: AtomicBool = AtomicBool::new(false);
+
 static PAIRS_RIGHT: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn wanted() -> bool {
@@ -73,8 +122,13 @@ fn pairs_on() -> bool {
 
 pub(crate) fn flip_idle(arm: u64) -> Option<&'static str> {
     let none = |n: usize| COUNTS[n].load(Ordering::Relaxed) == 0;
-    if arm & (MESH_LEAN | MESH_PACK) == 0 || (arm & MESH_LEAN != 0 && !none(0)) || (arm & MESH_PACK != 0 && !none(3)) {
+    let arms = [(MESH_LEAN, 0), (MESH_PACK, 3), (MESH_READS, 4), (MESH_COUNTS, 5)];
+    let idle = arms.iter().filter(|a| arm & a.0 != 0).all(|a| none(a.1));
+    if arms.iter().all(|a| arm & a.0 == 0) || !idle {
         return None;
+    }
+    if arm & (MESH_LEAN | MESH_PACK) == 0 {
+        return Some("no mesh pipeline was made that reads ahead or has its own counts");
     }
     Some("no mesh pipeline was made that hands over less")
 }
@@ -83,13 +137,42 @@ const BINDS: u32 = 64;
 
 const MOST_A_GIB: u64 = 40;
 
+static PIPELINES: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Debug, Clone, Copy)]
+struct Arms {
+    reads: bool,
+    counts: bool,
+}
+
+impl Arms {
+    fn of_the_run() -> Self {
+        Arms { reads: crate::flip::switches_more(MESH_READS), counts: crate::flip::switches_more(MESH_COUNTS) }
+    }
+
+    fn made<C, P>(self, codes: [Option<C>; 2], mut build: impl FnMut(C) -> Option<P>) -> [Option<P>; 2] {
+        let [ahead, counts] = codes;
+        let counts = counts.and_then(&mut build);
+        let ahead = ahead.filter(|_| counts.is_none() || self.counts).and_then(build);
+        [ahead, counts]
+    }
+
+    fn plain<P>(self, [ahead, counts]: &[Option<P>; 2]) -> bool {
+        (ahead.is_none() || self.reads) && (counts.is_none() || self.counts)
+    }
+}
+
 const REST: u32 = 2;
 const REST_MOST: Duration = Duration::from_secs(8);
+
+type Made = [Option<TablePso>; 4];
+
+const READS_AHEAD: How = How { ahead: true, counts: false };
 
 pub(crate) struct Seat {
     recipe: Recipe,
     binds: AtomicU32,
-    made: OnceLock<[Option<TablePso>; 2]>,
+    made: OnceLock<Made>,
 }
 
 unsafe impl Send for Seat {}
@@ -109,30 +192,57 @@ impl Seat {
         bytes.fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
     }
 
-    fn build(&self, curve: &Curve) -> Result<[Option<TablePso>; 2], &'static str> {
+    fn build(&self, curve: &Curve) -> Result<Made, &'static str> {
         const UNKNOWN: &str = "its mesh program's outputs are not known";
-        let [mesh, pixel] = self.recipe.lean_stages().ok_or("its programs are not the title's own")?;
+        let (mesh, pixel) = self.recipe.lean_stages().ok_or("its programs are not the title's own")?;
         let whole = &mesh.running().dxil;
         let (vertices, values) = lean::declared(whole).ok_or(UNKNOWN)?;
         let saves = |from: u32, to: u32| curve.saves(vertices * from, vertices * to);
         let nothing = || {
             COUNTS[1].fetch_add(1, Ordering::Relaxed);
-            Ok([None, None])
+            Ok([const { None }; 4])
         };
-        if saves(values, 0) < LEAN_SAVES {
+        let ahead = reads_wanted() && READS_PAY.load(Ordering::Acquire);
+        let ways = [ahead.then_some(READS_AHEAD), counts_wanted().then_some(How { ahead, counts: true })];
+        if saves(values, 0) < LEAN_SAVES && ways == [None; 2] {
             return nothing();
         }
+        let arms = Arms::of_the_run();
+        let mut failed = None;
+        let mut build = |codes: Vec<Vec<u8>>| {
+            let codes: Vec<_> = codes.into_iter().map(|code| Some(code.into())).collect();
+            self.recipe.build("lean mesh", &codes).map_err(|why| failed = Some(why)).ok()
+        };
+        let Some(pixel) = pixel else {
+            let formed = |how| mesh.lean(Form::Mesh(&[], Pairs::default(), how)).ok_or("its mesh program would bind otherwise");
+            let mut last = formed(How::default())?;
+            let can = formed(READS_AHEAD).is_ok_and(|code| code != last);
+            let mut codes = [None, None];
+            for (code, how) in codes.iter_mut().zip(ways) {
+                let Some(how) = how.filter(|_| can) else { continue };
+                let new = formed(how)?;
+                if new != last {
+                    last.clone_from(&new);
+                    *code = Some(vec![new]);
+                }
+            }
+            let [ahead, counts] = arms.made(codes, build);
+            return match (ahead, counts, failed) {
+                (None, None, Some(why)) => Err(why),
+                (None, None, None) => nothing(),
+                (ahead, counts, _) => Ok([None, None, ahead, counts]),
+            };
+        };
         let lean_pixel = pixel.lean(Form::Pixel(&[])).ok_or("its pixel program would bind otherwise")?;
         let reads = lean::reads(&lean_pixel).map_err(|_| "its pixel program's inputs are not known")?;
         let kept = lean::would_declare(whole, &reads).ok_or(UNKNOWN)?;
-        let mesh = |pairs| mesh.lean(Form::Mesh(&reads, pairs)).ok_or("its mesh program would bind otherwise");
-        let make = |mesh: Vec<u8>, pixel: Vec<u8>| {
-            if !lean::agree(&mesh, &pixel) {
-                return Err("its mesh program would not hand over all that is read");
-            }
-            self.recipe.build("lean mesh", &[Some(mesh.into()), Some(pixel.into())])
+        let formed = |pairs, how| mesh.lean(Form::Mesh(&reads, pairs, how)).ok_or("its mesh program would bind otherwise");
+        let mesh = |pairs| formed(pairs, How::default());
+        let agreed = |mesh: Vec<u8>, pixel: Vec<u8>| match lean::agree(&mesh, &pixel) {
+            true => Ok(vec![mesh, pixel]),
+            false => Err("its mesh program would not hand over all that is read"),
         };
-        let paired = || -> Result<Option<TablePso>, &'static str> {
+        let paired = || -> Result<Option<(Vec<Vec<u8>>, Pairs)>, &'static str> {
             let row = lean::free_row(&lean_pixel).map_err(|_| "its pixel program's inputs are not known")?;
             let all = mesh(Pairs { most: u32::MAX, row })?;
             let least = lean::declared(&all).ok_or(UNKNOWN)?.1;
@@ -141,27 +251,57 @@ impl Seat {
             if best >= PAIRS_SAVE
                 && let Some(few) = (1..=most).find(|&n| saves(kept, kept - n) >= best - 0.05)
             {
-                let code = if few == most { all } else { mesh(Pairs { most: few, row })? };
+                let pairs = Pairs { most: if few == most { u32::MAX } else { few }, row };
+                let code = if few == most { all } else { mesh(pairs)? };
                 let packed = lean::packed(&code).map_err(|_| UNKNOWN)?;
                 let pixel = pixel.lean(Form::Pixel(&packed)).ok_or("its pixel program would bind otherwise")?;
-                return make(code, pixel).map(Some);
+                return agreed(code, pixel).map(|codes| Some((codes, pairs)));
             }
             Ok(None)
         };
-        let mut made = [None, None];
+        let mut two = None;
         if pairs_wanted() && PAIRS_RIGHT.load(Ordering::Acquire) {
-            made[1] = paired().unwrap_or_else(|why| {
+            two = paired().unwrap_or_else(|why| {
                 tracing::debug!(pipeline = %self.recipe.name, "mesh pipeline with pairs: none, {why}");
                 None
             });
         }
-        if saves(values, kept) >= LEAN_SAVES && (made[1].is_none() || crate::flip::switches_more(MESH_PACK)) {
-            made[0] = Some(make(mesh(Pairs::default())?, lean_pixel)?);
+        let pairs = two.as_ref().map_or(Pairs::default(), |t| t.1);
+        let mut codes = [None, None];
+        if ways != [None; 2] {
+            let mut last = mesh(pairs)?;
+            let can = formed(pairs, READS_AHEAD).is_ok_and(|code| code != last);
+            for (codes, how) in codes.iter_mut().zip(ways) {
+                let Some(how) = how.filter(|_| can) else { continue };
+                let mut one = || -> Result<Option<Vec<Vec<u8>>>, &'static str> {
+                    let code = formed(pairs, how)?;
+                    if code == last {
+                        return Ok(None);
+                    }
+                    last.clone_from(&code);
+                    let packed = lean::packed(&code).map_err(|_| UNKNOWN)?;
+                    let pixel = pixel.lean(Form::Pixel(&packed)).ok_or("its pixel program would bind otherwise")?;
+                    agreed(code, pixel).map(Some)
+                };
+                *codes = one().unwrap_or_else(|why| {
+                    tracing::debug!(pipeline = %self.recipe.name, ?how, "mesh pipeline: none, {why}");
+                    None
+                });
+            }
         }
+        let ways = arms.made(codes, &mut build);
+        let mut made: Made = [const { None }; 4];
+        if arms.plain(&ways) {
+            made[1] = two.and_then(|t| build(t.0));
+            if saves(values, kept) >= LEAN_SAVES && (made[1].is_none() || crate::flip::switches_more(MESH_PACK)) {
+                made[0] = build(agreed(mesh(Pairs::default())?, lean_pixel.clone())?);
+            }
+        }
+        [made[2], made[3]] = ways;
         if made.iter().all(Option::is_none) {
-            return nothing();
+            return failed.map_or_else(nothing, Err);
         }
-        tracing::trace!(pipeline = %self.recipe.name, vertices, values, kept, lean = made[0].is_some(), pairs = made[1].is_some(), "lean mesh pipeline");
+        tracing::trace!(pipeline = %self.recipe.name, vertices, values, kept, lean = made[0].is_some(), pairs = made[1].is_some(), ahead = made[2].is_some(), counts = made[3].is_some(), "lean mesh pipeline");
         Ok(made)
     }
 }
@@ -172,7 +312,11 @@ pub(crate) fn turn(seat: &Arc<Seat>) -> Option<&TablePso> {
         return None;
     }
     match seat.made.get() {
-        Some([lean, pairs]) => pairs.as_ref().filter(|_| pairs_on()).or(lean.as_ref()),
+        Some([lean, pairs, ahead, counts]) => {
+            let counts = counts.as_ref().filter(|_| counts_on());
+            let ahead = ahead.as_ref().filter(|_| reads_on());
+            counts.or(ahead).or(pairs.as_ref().filter(|_| pairs_on())).or(lean.as_ref())
+        }
         None => {
             if seat.binds.fetch_add(1, Ordering::Relaxed) + 1 == BINDS {
                 worker().ask(seat);
@@ -222,7 +366,9 @@ fn run(take: &Receiver<Weak<Seat>>, mut notes: Notes) {
     }
     let curve = ask_card(&mut notes);
     let most = crate::pipeline::total_ram_gib().map_or(usize::MAX, |g| (g.max(4) * MOST_A_GIB) as usize);
-    let mut said = ([0; 2], Instant::now());
+    let arms = Arms::of_the_run();
+    let most = if arms.reads || arms.counts { most.saturating_mul(2) } else { most };
+    let mut said = ([0; 4], Instant::now());
     loop {
         if waiting.is_empty() {
             let Ok(seat) = take.recv() else { return };
@@ -231,19 +377,19 @@ fn run(take: &Receiver<Weak<Seat>>, mut notes: Notes) {
         waiting.extend(take.try_iter().filter_map(|s| s.upgrade()));
         let Some(seat) = most_bound(&mut waiting) else { continue };
         let since = Instant::now();
-        if COUNTS[0].load(Ordering::Relaxed) >= most {
-            let _ = seat.made.set([None, None]);
+        if PIPELINES.load(Ordering::Relaxed) >= most {
+            let _ = seat.made.set([const { None }; 4]);
         } else if one(&seat, &curve) {
             notes.marks.insert(seat.mark());
         }
         let worked = since.elapsed();
-        let [made, enough, left, pairs] = COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed));
-        if [made, pairs] != said.0 && (waiting.is_empty() || said.1.elapsed() >= Duration::from_secs(30)) {
-            said = ([made, pairs], Instant::now());
+        let [made, enough, left, pairs, ahead, counts] = COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed));
+        if [made, pairs, ahead, counts] != said.0 && (waiting.is_empty() || said.1.elapsed() >= Duration::from_secs(30)) {
+            said = ([made, pairs, ahead, counts], Instant::now());
             tracing::info!(
-                "lean mesh pipelines: {made} made, {pairs} with pairs, {enough} would gain nothing, {left} left as they are, {} waiting{}",
+                "lean mesh pipelines: {made} made, {pairs} with pairs, {ahead} with reads ahead, {counts} with their own counts, {enough} would gain nothing, {left} left as they are, {} waiting{}",
                 waiting.len(),
-                if made >= most { "; as many as this PC's memory is for" } else { "" }
+                if PIPELINES.load(Ordering::Relaxed) >= most { "; as many as this PC's memory is for" } else { "" }
             );
             notes.write();
         }
@@ -267,7 +413,7 @@ const TRIES: u8 = 3;
 
 fn unasked(notes: &Notes) -> bool {
     let picture = pairs_wanted() && pack() != Pack::On;
-    notes.tries < TRIES && (notes.curve.is_none() || (picture && notes.pairs.is_none()))
+    notes.tries < TRIES && (notes.curve.is_none() || (picture && notes.pairs.is_none()) || (reads_wanted() && notes.reads_pay.is_none()))
 }
 
 const LOOK: Duration = Duration::from_millis(250);
@@ -300,17 +446,19 @@ fn ask_card(notes: &mut Notes) -> Curve {
     let known = notes.curve.clone();
     let device = crate::host::host().map(|h| h.device.clone()).filter(|_| notes.tries < TRIES);
     if let Some(device) = &device
-        && (known.is_none() || (picture && notes.pairs.is_none()))
+        && (known.is_none() || (picture && notes.pairs.is_none()) || (reads_wanted() && notes.reads_pay.is_none()))
     {
         notes.tries += 1;
         notes.write();
         let timed = known.is_some() || timed(device, notes);
         let drawn = !picture || notes.pairs.is_some() || drawn(device, notes);
-        if timed && drawn {
+        let read = !reads_wanted() || notes.reads_pay.is_some() || reads_timed(device, notes);
+        if timed && drawn && read {
             notes.tries = 0;
         }
         notes.write();
     }
+    READS_PAY.store(notes.reads_pay == Some(true), Ordering::Release);
     let right = pack() == Pack::On || notes.pairs == Some(true);
     PAIRS_RIGHT.store(right, Ordering::Release);
     if picture && !right {
@@ -346,6 +494,21 @@ fn timed(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, notes: &mu
     }
 }
 
+fn reads_timed(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, notes: &mut Notes) -> bool {
+    match steps::reads_save(device) {
+        Ok(part) => {
+            let pays = part >= READS_SAVE;
+            tracing::info!(pays, "mesh programs with their reads ahead on this card: {:.0} % of the time saved", part * 100.0);
+            notes.reads_pay = Some(pays);
+            true
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "mesh programs with their reads ahead on this card: the timing failed");
+            false
+        }
+    }
+}
+
 fn drawn(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, notes: &mut Notes) -> bool {
     let since = Instant::now();
     match drawing::right(device) {
@@ -370,17 +533,25 @@ fn one(seat: &Seat, curve: &Curve) -> bool {
     let made = seat.build(curve).unwrap_or_else(|why| {
         tracing::debug!(pipeline = %seat.recipe.name, "lean mesh pipeline: none, {why}");
         count(2);
-        [None, None]
+        [const { None }; 4]
     });
     let is = made.each_ref().map(Option::is_some);
+    PIPELINES.fetch_add(is.iter().filter(|is| **is).count(), Ordering::Relaxed);
     let _ = seat.made.set(made);
     if is[1] {
         count(3);
     }
-    if is[0] || is[1] {
+    if is[2] {
+        count(4);
+    }
+    if is[3] {
+        count(5);
+    }
+    let any = is.contains(&true);
+    if any {
         count(0);
     }
-    is[0] || is[1]
+    any
 }
 
 #[derive(Default)]
@@ -390,11 +561,13 @@ struct Notes {
     curve: Option<Curve>,
     unsure: bool,
     pairs: Option<bool>,
+    reads_pay: Option<bool>,
     tries: u8,
     marks: HashSet<u64>,
 }
 
 const PAIRS: &str = "pairs-1";
+const READS: &str = "reads-1";
 const STARTS: &str = "starts";
 
 impl Notes {
@@ -412,18 +585,20 @@ impl Notes {
         let mut lines = text.lines();
         let curve = lines.next().and_then(|l| l.split_once(' ')).filter(|(of, _)| card.as_deref() == Some(*of));
         let curve = curve.and_then(|(_, times)| Curve::read(times));
-        let (mut pairs, mut tries, mut marks) = (None, 0, HashSet::new());
+        let (mut pairs, mut reads_pay, mut tries, mut marks) = (None, None, 0, HashSet::new());
+        let word = |said: &str| ["no", "yes"].iter().position(|w| *w == said).map(|n| n == 1);
         for line in lines {
             let mut words = line.split(' ');
             let first = words.next().unwrap_or_default();
             match (first, words.next(), words.next()) {
-                (PAIRS, of, Some(said)) if of == card.as_deref() => pairs = ["no", "yes"].iter().position(|w| *w == said).map(|n| n == 1),
+                (PAIRS, of, Some(said)) if of == card.as_deref() => pairs = word(said),
+                (READS, of, Some(said)) if of == card.as_deref() => reads_pay = word(said),
                 (STARTS, of, Some(n)) if of == card.as_deref() => tries = n.parse().unwrap_or(0),
                 _ => marks.extend(u64::from_str_radix(line, 16).ok()),
             }
         }
-        let (pairs, tries) = if card.is_some() { (pairs, tries) } else { (None, 0) };
-        Notes { path: None, card, curve, pairs, tries, marks, unsure: false }
+        let (pairs, reads_pay, tries) = if card.is_some() { (pairs, reads_pay, tries) } else { (None, None, 0) };
+        Notes { path: None, card, curve, pairs, reads_pay, tries, marks, unsure: false }
     }
 
     fn text(&self) -> String {
@@ -436,6 +611,9 @@ impl Notes {
         if let Some(card) = &self.card {
             if let Some(right) = self.pairs {
                 first += &format!("{PAIRS} {card} {}\n", if right { "yes" } else { "no" });
+            }
+            if let Some(pays) = self.reads_pay {
+                first += &format!("{READS} {card} {}\n", if pays { "yes" } else { "no" });
             }
             if self.tries > 0 {
                 first += &format!("{STARTS} {card} {}\n", self.tries);
@@ -465,7 +643,7 @@ mod tests {
     #[test]
     fn the_arms_say_why_they_did_nothing() {
         assert_eq!(flip_idle(0), None);
-        for arm in [MESH_LEAN, MESH_PACK] {
+        for arm in [MESH_LEAN, MESH_PACK, MESH_READS, MESH_COUNTS] {
             assert!(flip_idle(arm).is_some_and(|why| !why.contains(';')));
         }
     }
@@ -483,13 +661,13 @@ mod tests {
     #[test]
     fn notes_come_back_for_the_same_card_alone() {
         let card = |s: &str| Some(s.to_owned());
-        let notes = Notes { path: None, card: card("a-1"), curve: Some(Curve::known()), pairs: Some(true), tries: 2, marks: [7, u64::MAX].into(), unsure: false };
+        let notes = Notes { path: None, card: card("a-1"), curve: Some(Curve::known()), pairs: Some(true), reads_pay: Some(false), tries: 2, marks: [7, u64::MAX].into(), unsure: false };
         let same = Notes::parse(&notes.text(), card("a-1"));
         assert_eq!((same.curve, same.marks), (Some(Curve::known()), notes.marks.clone()));
-        assert_eq!((same.pairs, same.tries), (Some(true), 2));
+        assert_eq!((same.pairs, same.reads_pay, same.tries), (Some(true), Some(false), 2));
         let other = Notes::parse(&notes.text(), card("a-2"));
         assert_eq!((other.curve, other.marks), (None, notes.marks.clone()), "a hint holds on any card");
-        assert_eq!((other.pairs, other.tries), (None, 0));
+        assert_eq!((other.pairs, other.reads_pay, other.tries), (None, None, 0));
         let unsure = Notes { unsure: true, pairs: Some(false), tries: 0, ..notes };
         let next = Notes::parse(&unsure.text(), card("a-1"));
         assert_eq!((next.curve, next.pairs, next.tries, next.marks.len()), (None, Some(false), 0, 2), "timed again, not drawn");
@@ -506,6 +684,25 @@ mod tests {
             assert_eq!(pack_of(Some(text)), how, "{text}");
         }
         assert_eq!(pack_of(None), Pack::Auto);
+    }
+
+    #[test]
+    fn only_what_can_be_bound_is_made() {
+        let made = |reads, counts, codes| {
+            let arms = Arms { reads, counts };
+            let ways = arms.made(codes, Some::<u8>);
+            (ways, arms.plain(&ways))
+        };
+        assert_eq!(made(false, false, [None, None]), ([None, None], true));
+        assert_eq!(made(false, false, [Some(1), None]), ([Some(1), None], false));
+        assert_eq!(made(false, false, [Some(1), Some(2)]), ([None, Some(2)], false));
+        assert_eq!(made(true, false, [Some(1), Some(2)]), ([None, Some(2)], false));
+        assert_eq!(made(true, false, [Some(1), None]), ([Some(1), None], true));
+        assert_eq!(made(false, true, [Some(1), Some(2)]), ([Some(1), Some(2)], false));
+        assert_eq!(made(true, true, [Some(1), Some(2)]), ([Some(1), Some(2)], true));
+        let arms = Arms { reads: false, counts: false };
+        let ways = arms.made([Some(1), Some(2)], |code| (code == 1).then_some(code));
+        assert_eq!((ways, arms.plain(&ways)), ([Some(1), None], false));
     }
 
     #[test]

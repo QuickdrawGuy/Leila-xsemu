@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Check } from "lucide-react";
 import type { Options, Report } from "../lib/api";
-import { COUNTS, FrameCard, KINDS, makers, shownCount, Way, whyNotCount, whyNotKind } from "../lib/frames";
+import { COUNTS, FrameCard, KINDS, makers, pickCount, pickKind, shownCount, Way, whyNotCount, whyNotKind } from "../lib/frames";
 import { Choice, Note, Row, Toggle } from "./SettingRow";
 
 export const countCost = (kind: string) =>
@@ -34,15 +34,15 @@ export function FrameRows({ o, r, card, report, set }: { o: Options; r: Options;
     <>
       <Row title="Frame generation" hint={about} rec={KINDS.find((k) => k.value === r.frameGen)?.label} note={note(kindWay ?? now)}>
         <Choice value={o.frameGen} onBarred={(v) => setKindWay(whyNotKind(v, o, card))}
-          onChange={(v) => { if (v !== o.frameGen) apply({ frameGen: v, frameGenX: 2 }); }}
+          onChange={(v) => { if (v !== o.frameGen) apply(pickKind(v, o, card)); }}
           options={KINDS.map((k) => ({ ...k, barred: Boolean(whyNotKind(k.value, o, card)) }))} />
       </Row>
       <Row title="Added frames" hint={`How many frames you see for each real one. 2x adds one, 6x adds five.${costs}`} rec={r.frameGen === "dlss" && r.frameGenX > 2 ? `${r.frameGenX}x` : "2x"} note={note(countWay ?? offNow)}>
-        <Choice value={o.frameGen === "off" ? 0 : shownCount(o, card)} onBarred={(n) => setCountWay(whyNotCount(o.frameGen, n, o, card))} onChange={(n) => apply({ frameGenX: n })}
+        <Choice value={o.frameGen === "off" ? 0 : shownCount(o, card)} onBarred={(n) => setCountWay(whyNotCount(o.frameGen, n, o, card))} onChange={(n) => apply(pickCount(o.frameGen, n))}
           options={COUNTS.map((n) => ({ value: n, label: `${n}x`, barred: Boolean(whyNotCount(o.frameGen, n, o, card)) }))} />
       </Row>
-      <Toggle title="FSR 4x (experimental)" hint="Lets AMD FSR add three frames instead of one, on every card. Then pick 4x under Added frames. Moving edges can flicker." rec={r.fsrMulti} checked={o.fsrMulti}
-        onChange={(on) => apply({ fsrMulti: on, ...(!on && o.frameGen === "fsr" && o.frameGenX > 2 ? { frameGenX: 2 } : {}) })} />
+      <Toggle title="FSR 4x (experimental)" hint="Lets AMD FSR add three frames instead of one, on every card. Moving edges can flicker." rec={r.fsrMulti} checked={o.fsrMulti}
+        onChange={(on) => apply(o.frameGen === "fsr" ? (on ? pickCount("fsr", 4) : { fsrMulti: false, frameGenX: 2 }) : { fsrMulti: on })} />
       <Toggle title="Even spacing of added frames" hint="At 4x to 6x the added frames are spread evenly between the game's own, which can look smoother. Experimental." rec={r.evenSteps} checked={o.evenSteps} blocked={!o.evenSteps && (o.frameGen === "off" || shownCount(o, card) < 4) && "Only for 4x to 6x. Pick one of them under Added frames first."} onChange={(evenSteps) => apply({ evenSteps })} />
       <Row title="MFG Unlocker" hint="A community mod for DLSS frames on RTX 30 cards and for more than 2x on RTX 40 cards. Leila sets it up by itself as soon as your choice needs it. Experimental."
         blocked={card.known && card.rtx !== 30 && card.rtx !== 40 && (card.rtx >= 50 ? "Your card makes these frames without it." : "Only for RTX 30 and RTX 40 cards. MVFG makes 2x to 6x on your card.")}>

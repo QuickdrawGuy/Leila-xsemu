@@ -9,6 +9,15 @@ const S_NOP: u32 = 0xBF80_0000;
 
 const LENS: [u64; 3] = [0x4996_d173_208d_83eb, 0xc3ed_1564_a33b_2649, 0x2bfd_c19d_c1f2_5b3a];
 
+fn asked(hash: u64) -> bool {
+    static ASKED: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| hashes(&std::env::var("LEILA_STRICT").unwrap_or_default())).contains(&hash)
+}
+
+fn hashes(value: &str) -> Vec<u64> {
+    value.split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect()
+}
+
 thread_local! {
     static STRICT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -30,7 +39,7 @@ pub(super) fn strict() -> bool {
 }
 
 fn takes(hash: u64, program: &NativeProgram) -> bool {
-    LENS.contains(&hash) || !bounds(program.stage, &program.code).is_empty()
+    LENS.contains(&hash) || asked(hash) || !bounds(program.stage, &program.code).is_empty()
 }
 
 fn off() -> bool {
@@ -102,6 +111,12 @@ pub fn blurs(container: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_strict_list_is_read_by_hash() {
+        assert!(hashes("").is_empty() && hashes("water").is_empty());
+        assert_eq!(hashes(" 049459e0c78e0d50, x,11276d0c8bbe180a"), [0x0494_59e0_c78e_0d50, 0x1127_6d0c_8bbe_180a]);
+    }
 
     fn code(words: &[u32]) -> Vec<u8> {
         words.iter().flat_map(|w| w.to_le_bytes()).collect()

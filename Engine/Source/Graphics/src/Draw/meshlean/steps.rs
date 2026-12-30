@@ -109,6 +109,8 @@ const TIMINGS: usize = 5;
 const TURNS: usize = 6;
 const GROUPS: u32 = 4000;
 const READS: u32 = 24;
+const READS_VALUES: u32 = 24;
+const READS_AHEAD: u32 = 8;
 
 pub(super) fn buffer(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, size: u64, state: D3D12_RESOURCE_STATES) -> windows::core::Result<ID3D12Resource> {
     let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
@@ -170,6 +172,19 @@ pub(super) fn time(device: &ID3D12Device) -> windows::core::Result<(Curve, bool)
     Curve::settled(|| Curve::timed(|values| timer.once(values)))?.ok_or_else(windows::core::Error::empty)
 }
 
+pub(super) fn reads_save(device: &ID3D12Device) -> windows::core::Result<f32> {
+    let mut timer = Timer::new(device)?;
+    timer.of(&lean::probe(READS_VALUES, READS_AHEAD, false))?;
+    let mut parts = [0.0; 3];
+    for part in &mut parts {
+        let after = timer.of(&lean::probe(READS_VALUES, READS_AHEAD, false))?;
+        let ahead = timer.of(&lean::probe(READS_VALUES, READS_AHEAD, true))?;
+        *part = if after > 0.0 { (1.0 - ahead / after) as f32 } else { 0.0 };
+    }
+    parts.sort_by(f32::total_cmp);
+    Ok(parts[1])
+}
+
 impl Timer {
     fn new(device: &ID3D12Device) -> windows::core::Result<Timer> {
         let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -199,7 +214,11 @@ impl Timer {
     }
 
     fn once(&mut self, values: u32) -> windows::core::Result<f64> {
-        let pso = crate::pipeline::host::mesh_of_our_own(&self.device, &self.root, &lean::probe(values, READS), None)?;
+        self.of(&lean::probe(values, READS, false))
+    }
+
+    fn of(&mut self, mesh: &[u8]) -> windows::core::Result<f64> {
+        let pso = crate::pipeline::host::mesh_of_our_own(&self.device, &self.root, mesh, None)?;
         let wait = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -323,5 +342,9 @@ mod tests {
         }
         let mut timer = Timer::new(&device).unwrap();
         println!("a turn: {:?} ms", [4, 16, 32, 64].map(|v| timer.once(v).unwrap()));
+        leila_shader::emit::set_host_max_wave(32);
+        println!("reads ahead save {:.3?}", [0; 3].map(|_| reads_save(&device).unwrap()));
+        let mut of = |n, ahead| timer.of(&lean::probe(READS_VALUES, n, ahead)).unwrap();
+        println!("by reads: {:.4?} ms", [4, 6, 8, 12, 24].map(|n| [of(n, false), of(n, true)]));
     }
 }

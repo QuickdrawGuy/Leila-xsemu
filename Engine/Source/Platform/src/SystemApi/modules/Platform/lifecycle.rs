@@ -331,6 +331,18 @@ extern "system" fn window_proc(
         }
         return 0;
     }
+    if message == wm::WM_CLOSE {
+        tracing::info!("window: another program asked it to close");
+        end_title("window closed by another program", Box::new(|| {}));
+        return 0;
+    }
+    if message == wm::WM_ENDSESSION && wparam != 0 {
+        leila_loader::last_line("process ends: Windows signs out or shuts down\n");
+        super::gameinput::shutdown();
+        super::xgamesave::settle_in_time();
+        leila_gpu::pipeline::save_pipeline_cache_within(Duration::from_millis(500));
+        return 0;
+    }
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
@@ -451,6 +463,7 @@ pub fn wait_for_previous() {
 
 fn end() {
     super::gameinput::shutdown();
+    super::xgamesave::settle();
     leila_gpu::pipeline::save_pipeline_cache();
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

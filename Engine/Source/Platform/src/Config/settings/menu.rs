@@ -139,6 +139,7 @@ pub(super) struct Menu {
     repeat: Option<(u32, Instant)>,
     swallow: Option<Swallow>,
     pub(super) note: Option<String>,
+    lowered: Option<(usize, usize)>,
     values: Option<std::collections::BTreeMap<String, String>>,
     pub(super) look: super::look::Place,
 }
@@ -426,6 +427,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         if !s.menu.open {
             s.menu.open = true;
             super::set_menu_open(true);
+            super::extra::outputs_anew(s);
             s.menu.swallow = None;
             show(s);
         } else if !open_requested {
@@ -870,6 +872,9 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
     opt.wanted = to;
+    if def.key == "frame_generation" {
+        s.menu.lowered = None;
+    }
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
     let saved = match save(&s.path, &s.file.text()) {
@@ -888,6 +893,48 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         && let Some(i) = s.opts[other].def.choices.iter().position(|c| c.text == text)
     {
         change(s, other, Some(i));
+    }
+    if def.key == "frame_generator"
+        && let Some(count) = s.opts.iter().position(|opt| opt.def.key == "frame_generation" && opt.env.is_none())
+        && let Some(asked) = s.opts[count].wanted
+        && leila_gpu::dlssfg::most_offered() != 0
+    {
+        let def = s.opts[count].def;
+        let (runs, picked, why) = count_for(def, asked, s.menu.lowered, |i| super::barred(def, i));
+        if runs != asked {
+            change(s, count, Some(runs));
+        }
+        if let Some(why) = why {
+            s.menu.lowered = Some((picked, runs));
+            s.menu.note = Some(leila_core::i18n::text(why).to_owned());
+        }
+    }
+}
+
+fn count_that_fits(
+    def: &leila_game::settings::Setting,
+    asked: usize,
+    barred: impl Fn(usize) -> Option<&'static str>,
+) -> Option<(usize, &'static str)> {
+    let why = barred(asked)?;
+    let value = |i: usize| def.choices[i].value;
+    let fits = (0..def.choices.len())
+        .filter(|&i| value(i) >= 1.0 && value(i) < value(asked) && barred(i).is_none())
+        .max_by(|&a, &b| value(a).total_cmp(&value(b)))?;
+    Some((fits, why))
+}
+
+fn count_for(
+    def: &leila_game::settings::Setting,
+    asked: usize,
+    lowered: Option<(usize, usize)>,
+    barred: impl Fn(usize) -> Option<&'static str>,
+) -> (usize, usize, Option<&'static str>) {
+    let picked = lowered.filter(|&(_, stands)| stands == asked).map_or(asked, |(picked, _)| picked);
+    match count_that_fits(def, picked, &barred) {
+        Some((fits, why)) => (fits, picked, Some(why)),
+        None if barred(picked).is_none() => (picked, picked, None),
+        None => (asked, asked, None),
     }
 }
 
@@ -931,8 +978,16 @@ pub(super) fn goes_with(key: &str, to: Option<&str>, on: impl Fn(&str) -> bool) 
 pub(super) fn give(s: &mut State, o: usize, to: Pick) -> String {
     let opt = &mut s.opts[o];
     let def = opt.def;
-    match opt.when(s.live) {
+    let when = opt.when(s.live);
+    opt.kept = when == When::Start(super::NO_ROOM);
+    if opt.kept && to != opt.running {
+        leila_gpu::afterreset::note_kept(def.key);
+    }
+    match when {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
+            if w == When::Reset {
+                leila_gpu::afterreset::asked();
+            }
             opt.running = to;
             super::ours(def.target, opt.written());
             if w == When::Now {
@@ -942,7 +997,14 @@ pub(super) fn give(s: &mut State, o: usize, to: Pick) -> String {
             }
             .to_owned()
         }
+        When::Reset if opt.queued.is_some() && opt.running == to => {
+            opt.queued = None;
+            "as it runs".to_owned()
+        }
         w @ (When::Now | When::Reset) => {
+            if w == When::Reset {
+                leila_gpu::afterreset::asked();
+            }
             opt.queued = Some(to);
             QUEUED.store(true, std::sync::atomic::Ordering::Release);
             if w == When::Now {
@@ -1657,5 +1719,41 @@ mod menu_style_tests {
         assert_eq!(value(&s, "text").as_deref(), Some("large"));
         assert_eq!(value(&s, "missing"), None);
         assert_eq!(see(&s), 30);
+    }
+
+    #[test]
+    fn a_maker_without_the_count_takes_the_next_lower_one() {
+        let def = leila_game::settings::SETTINGS.iter().find(|s| s.key == "frame_generation").unwrap();
+        let at = |text: &str| def.choices.iter().position(|c| c.text == text).unwrap();
+        let fits = |asked: &str, made: &[f64]| {
+            count_that_fits(def, at(asked), |i| {
+                (def.choices[i].value >= 1.0 && !made.contains(&def.choices[i].value)).then_some("why")
+            })
+            .map(|(i, _)| def.choices[i].text)
+        };
+        let (two, four) = (&[1.0][..], &[1.0, 3.0][..]);
+        assert_eq!((fits("3x", two), fits("3x", four)), (Some("2x"), Some("2x")));
+        assert_eq!((fits("4x", two), fits("4x", four), fits("6x", four)), (Some("2x"), None, Some("4x")));
+        assert_eq!((fits("2x", two), fits("off", two), fits("3x", &[])), (None, None, None));
+    }
+
+    #[test]
+    fn the_picked_count_comes_back_with_a_maker_that_makes_it() {
+        let def = leila_game::settings::SETTINGS.iter().find(|s| s.key == "frame_generation").unwrap();
+        let at = |text: &str| def.choices.iter().position(|c| c.text == text).unwrap();
+        let count = |asked: &str, lowered: Option<(&str, &str)>, made: &[f64]| {
+            let (runs, picked, why) = count_for(def, at(asked), lowered.map(|(p, r)| (at(p), at(r))), |i| {
+                (def.choices[i].value >= 1.0 && !made.contains(&def.choices[i].value)).then_some("why")
+            });
+            (def.choices[runs].text, def.choices[picked].text, why.is_some())
+        };
+        let (two, three, four) = (&[1.0][..], &[1.0, 2.0][..], &[1.0, 3.0][..]);
+        assert_eq!(count("4x", None, two), ("2x", "4x", true));
+        assert_eq!(count("2x", Some(("4x", "2x")), four), ("4x", "4x", false));
+        assert_eq!(count("2x", Some(("4x", "2x")), three), ("3x", "4x", true));
+        assert_eq!(count("2x", Some(("4x", "2x")), two), ("2x", "4x", true));
+        assert_eq!(count("3x", Some(("4x", "2x")), three), ("3x", "3x", false));
+        assert_eq!(count("2x", None, four), ("2x", "2x", false));
+        assert_eq!(count("2x", Some(("4x", "2x")), &[]), ("2x", "2x", false));
     }
 }

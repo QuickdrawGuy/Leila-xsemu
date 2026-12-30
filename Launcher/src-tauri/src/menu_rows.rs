@@ -25,6 +25,8 @@ impl Row {
     }
 }
 
+const OUTPUT: &str = "sound_device";
+
 pub fn get(cfg: &Config) -> Vec<(String, Option<String>)> {
     let settings = engine_ini::read(&cfg.data_dir()).unwrap_or_default();
     let mut out: Vec<_> = rows()
@@ -39,6 +41,7 @@ pub fn get(cfg: &Config) -> Vec<(String, Option<String>)> {
         })
         .collect();
     out.push(("graphics_card".into(), Some(one_setting::menu_value(&cfg.data_dir(), "graphics_card").unwrap_or_default())));
+    out.push((OUTPUT.into(), Some(one_setting::menu_value(&cfg.data_dir(), OUTPUT).unwrap_or_default())));
     out.extend(["frame_warp", "ray_reconstruction", "foveation"].map(|key| (key.to_owned(), engine_ini::value_in(&settings, key))));
     out
 }
@@ -51,6 +54,11 @@ pub fn set(cfg: &Config, key: &str, value: &str) -> Option<Result<(), String>> {
     if key == "graphics_card" {
         let known = value.is_empty() || crate::system::cards().iter().any(|(id, _)| id == value);
         return Some(if known { one_setting::set_menu_value(&cfg.data_dir(), key, value) } else { Err("This graphics card is not in the PC any more.".into()) });
+    }
+    if key == OUTPUT {
+        let kept = one_setting::menu_value(&cfg.data_dir(), OUTPUT);
+        let known = value.is_empty() || kept.as_deref() == Some(value) || crate::sound::outputs().iter().any(|name| name == value);
+        return Some(if known { one_setting::set_menu_value(&cfg.data_dir(), key, value) } else { Err("This sound output is not connected any more.".into()) });
     }
     let row = rows().iter().find(|r| r.key == key)?;
     if !row.choices.iter().any(|(v, _)| v == value) {
@@ -72,6 +80,9 @@ pub fn reset(cfg: &Config) -> Result<(), String> {
     }
     if changed("graphics_card", "") {
         set(cfg, "graphics_card", "").unwrap_or(Ok(()))?;
+    }
+    if changed(OUTPUT, "") {
+        set(cfg, OUTPUT, "").unwrap_or(Ok(()))?;
     }
     Ok(())
 }
@@ -169,6 +180,14 @@ mod tests {
             assert_eq!(value.as_deref() == Some(row.usual()), key != "language", "{key}");
         }
         assert!(set(&cfg, "rain", "1").is_none());
+        let output = || get(&cfg).into_iter().find(|(k, _)| k == OUTPUT).unwrap().1.unwrap();
+        assert_eq!(output(), "");
+        assert!(set(&cfg, OUTPUT, "No such output").unwrap().is_err());
+        one_setting::set_menu_value(&cfg.data_dir(), OUTPUT, "Unplugged (USB)").unwrap();
+        assert!(set(&cfg, OUTPUT, "Unplugged (USB)").unwrap().is_ok());
+        assert_eq!(output(), "Unplugged (USB)");
+        set(&cfg, OUTPUT, "").unwrap().unwrap();
+        assert_eq!(output(), "");
         let menu = std::fs::read_to_string(cfg.data_dir().join("7952987A").join("menu_style.ini")).unwrap();
         assert_eq!(menu.trim(), "");
         std::fs::remove_dir_all(&dir).unwrap();

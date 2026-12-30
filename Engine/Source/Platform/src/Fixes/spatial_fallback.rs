@@ -51,6 +51,28 @@ pub fn headphones_flag_for_form_factor(form_factor: Option<u32>, original_headph
     }
 }
 
+fn speakers_auto() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leila_core::switch::on("LEILA_SPEAKERS_AUTO");
+        if on {
+            tracing::info!("audio: loudspeakers get a loudspeaker mix (LEILA_SPEAKERS_AUTO)");
+        }
+        on
+    })
+}
+
+fn speakers_rule(form_factor: Option<u32>, channels: Option<u16>, name: Option<&str>, titles: u32) -> u32 {
+    if name.is_some_and(|n| n.contains("DualSense") || n.contains("Wireless Controller")) {
+        return 1;
+    }
+    match form_factor {
+        Some(1 | 2 | 3 | 5 | 7 | 8 | 9) => headphones_flag_for_form_factor(form_factor, titles),
+        _ if channels.is_some_and(|c| c > 2) => 0,
+        _ => titles,
+    }
+}
+
 pub fn rank_fallback_candidates(
     candidates: &[CandidateInfo],
     failed_id: Option<&str>,
@@ -99,6 +121,23 @@ unsafe extern "system" fn hook_spatial_init(
     }
     let orig: SpatialInitFn = unsafe { std::mem::transmute(orig_addr) };
 
+    #[cfg(windows)]
+    crate::sound_choice::let_go();
+    #[cfg(windows)]
+    if let Some(ret) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        unsafe { init_chosen(orig, this, headphones, device_changed, config) }
+    }))
+    .unwrap_or(None)
+    {
+        return ret;
+    }
+    #[cfg(windows)]
+    let headphones = if speakers_auto() {
+        unsafe { worn_on_the_head(device, headphones) }
+    } else {
+        headphones
+    };
+
     let ret = unsafe { orig(this, device, headphones, device_changed, config) };
     if ret & 0xFF != 0 {
         let force_stereo_ptr = FORCE_STEREO_ADDR.load(Ordering::Acquire) as *const u8;
@@ -109,6 +148,10 @@ unsafe extern "system" fn hook_spatial_init(
             force_stereo = ?force_stereo,
             "audio: the title set up its spatial output on the default endpoint (no fallback)"
         );
+        #[cfg(windows)]
+        unsafe {
+            crate::sound_choice::began(this, None)
+        };
         return ret;
     }
 
@@ -117,7 +160,12 @@ unsafe extern "system" fn hook_spatial_init(
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             unsafe { recover_spatial_init(orig, this, device, headphones, device_changed, config) }
         })) {
-            Ok(recovered) => recovered,
+            Ok(recovered) => {
+                if recovered & 0xFF != 0 {
+                    unsafe { crate::sound_choice::began(this, None) };
+                }
+                recovered
+            }
             Err(_) => {
                 tracing::warn!("audio: panic during spatial audio fallback recovery");
                 0
@@ -307,6 +355,78 @@ mod win_probe {
         }
     }
 
+    pub(crate) unsafe fn outputs() -> Vec<(IMMDevice, String, String)> {
+        unsafe {
+            let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+                return Vec::new();
+            };
+            let Ok(all) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else { return Vec::new() };
+            (0..all.GetCount().unwrap_or(0))
+                .filter_map(|i| {
+                    let device = all.Item(i).ok()?;
+                    let id = device.GetId().ok()?;
+                    let text = id.to_string().ok();
+                    CoTaskMemFree(Some(id.0 as *const c_void));
+                    let name = name_of(&device).unwrap_or_default();
+                    Some((device, text?, name))
+                })
+                .collect()
+        }
+    }
+
+    unsafe fn name_of(device: &IMMDevice) -> Option<String> {
+        unsafe {
+            let store = device.OpenPropertyStore(STGM_READ).ok()?;
+            let mut value = store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME).ok()?;
+            let inner = &value.Anonymous.Anonymous;
+            let name = (inner.vt == VT_LPWSTR && !inner.Anonymous.pwszVal.is_null())
+                .then(|| inner.Anonymous.pwszVal.to_string().ok())
+                .flatten();
+            let _ = PropVariantClear(&mut value);
+            name
+        }
+    }
+
+    pub(super) unsafe fn worn_on_the_head(device: *mut c_void, titles: u32) -> u32 {
+        if device.is_null() {
+            return titles;
+        }
+        let probe = unsafe { probe_device(&ManuallyDrop::new(IMMDevice::from_raw(device))) };
+        let channels = probe.mix_format.map(|m| m.channels);
+        let worn = super::speakers_rule(probe.form_factor, channels, probe.friendly_name.as_deref(), titles);
+        tracing::info!(form_factor = ?probe.form_factor, ?channels, titles, worn, "audio: kind of output");
+        worn
+    }
+
+    pub(super) unsafe fn init_chosen(
+        orig: SpatialInitFn,
+        this: *mut c_void,
+        headphones: u32,
+        device_changed: u32,
+        config: *const c_void,
+    ) -> Option<u32> {
+        let wanted = crate::sound_choice::wanted()?;
+        let mut all = unsafe { outputs() };
+        let names: Vec<(&str, &str)> = all.iter().map(|(_, id, name)| (id.as_str(), name.as_str())).collect();
+        let Some(i) = crate::sound_choice::find(&names, &wanted) else {
+            crate::sound_choice::missing();
+            return None;
+        };
+        let (device, id, name) = all.swap_remove(i);
+        let probe = unsafe { probe_device(&device) };
+        let channels = probe.mix_format.map(|m| m.channels);
+        let worn = super::speakers_rule(probe.form_factor, channels, Some(&name), headphones);
+        let ret = unsafe { orig(this, device.as_raw(), worn, device_changed, config) };
+        if ret & 0xFF == 0 {
+            crate::sound_choice::refused();
+            tracing::warn!(endpoint = %name, step = probe.spatial.summary().0, "audio: the chosen output refused; Windows' own is used");
+            return None;
+        }
+        tracing::info!(endpoint = %name, headphones = worn, "audio: the title plays on the chosen output");
+        unsafe { crate::sound_choice::began(this, Some(id)) };
+        Some(ret)
+    }
+
     pub(super) unsafe fn recover_spatial_init(
         orig: SpatialInitFn,
         this: *mut c_void,
@@ -446,7 +566,9 @@ mod win_probe {
 }
 
 #[cfg(windows)]
-use win_probe::recover_spatial_init;
+use win_probe::{init_chosen, recover_spatial_init, worn_on_the_head};
+#[cfg(windows)]
+pub(crate) use win_probe::outputs;
 
 #[cfg(test)]
 mod tests {
@@ -505,6 +627,15 @@ mod tests {
         assert_eq!(headphones_flag_for_form_factor(Some(9), 1), 0);
         assert_eq!(headphones_flag_for_form_factor(Some(10), 1), 1);
         assert_eq!(headphones_flag_for_form_factor(None, 0), 0);
+    }
+
+    #[test]
+    fn speakers_are_told_from_headphones_as_windows_knows_them() {
+        let rule = |form, channels, name| speakers_rule(form, channels, Some(name), 1);
+        assert_eq!([3, 5].map(|f| rule(Some(f), Some(8), "Headset")), [1, 1]);
+        assert_eq!([1, 2, 7, 8, 9].map(|f| rule(Some(f), Some(2), "Speakers")), [0; 5]);
+        assert_eq!((rule(Some(10), Some(6), "?"), rule(Some(10), Some(2), "?"), rule(None, None, "?")), (0, 1, 1));
+        assert_eq!(rule(Some(1), Some(4), "Speakers (DualSense Wireless Controller)"), 1);
     }
 
     #[test]

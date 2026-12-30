@@ -15,12 +15,34 @@ export const best = {
   ran: { ask: "How did it run?", slow: "Too slow", good: "Good", nicer: "Could look better", changed: "Changed for you" },
 } as const;
 
+export const mine = {
+  title: "My settings",
+  hint: "Brings back the last settings you made yourself. Your controls, sound and brightness stay as they are now.",
+  text: "You changed these settings yourself. Leila keeps them as My settings, so one click brings them back.",
+  ask: "Replace your own settings?",
+  use: "Use",
+  stay: "Keep my settings",
+} as const;
+
+export const fit = {
+  title: "Fits your card",
+  lights: {
+    fits: ["Should fit your card", "The settings you picked should fit into your graphics card's memory."],
+    tight: ["May be tight on your card", "This may only just fit. After a long game textures can get blurry or the game can stutter."],
+    over: ["Probably too much for your card", "This probably needs more video memory than your card has. The game can become very slow."],
+    least: ["As light as it gets", "Your card is small for this game, and these are its lightest settings. Textures can take a moment to get sharp."],
+  },
+  would: "What would change",
+  act: "Use settings that fit",
+  heavy: { tight: "Uses much of your card's memory.", over: "Part of what may be too much for your card's memory." },
+} as const;
+
 export const important = {
   title: "Ready for your PC",
   upscaler: ["Upscaler", "Draws a smaller picture and sharpens it to your screen. Auto picks the one for your card."],
   frames: ["Frame generation", "Adds in-between frames for smoother motion. Controls still react at the normal speed."],
   count: ["Added frames", "How many frames you see for each real one."],
-  fsr4: "FSR 4x is experimental. Moving edges can flicker.",
+  fsr4: "Three added frames for each real one, the smoothest FSR can do. Experimental, moving edges can flicker.",
   dlss5: ["DLSS 5 (neural rendering)", "Redraws light and surfaces, so the game looks different. Costs a lot of speed. NVIDIA supports it on RTX 50 cards only."],
   on: "On",
   off: "Off",

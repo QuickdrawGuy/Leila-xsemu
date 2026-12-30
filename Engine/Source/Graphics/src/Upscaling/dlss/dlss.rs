@@ -172,7 +172,9 @@ pub fn ask_upscaler(which: Option<u32>) {
         return;
     }
     let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO | XESS)).unwrap_or(DEFAULT);
-    ASKED_UPSCALER.store(which, Relaxed);
+    if ASKED_UPSCALER.swap(which, Relaxed) != which && TAKEN.load(Relaxed) != NOT_TAKEN {
+        crate::afterreset::asked();
+    }
 }
 
 pub fn missing(upscaler: u32, why: &str) {
@@ -190,7 +192,10 @@ pub fn is_missing(upscaler: u32) -> bool {
 }
 
 pub fn ask_scale(scale: f64) {
-    ASKED_SCALE.store((scale as f32).to_bits(), Relaxed);
+    let scale = (scale as f32).to_bits();
+    if ASKED_SCALE.swap(scale, Relaxed) != scale && TAKEN.load(Relaxed) != NOT_TAKEN {
+        crate::afterreset::asked();
+    }
 }
 
 pub fn reset_hooked(request: usize) {
@@ -260,7 +265,7 @@ fn taken() -> u64 {
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
+    if request != 0 && taken != NOT_TAKEN && taken != asked_for() && crate::afterreset::rested() {
         unsafe { (request as *mut u8).write_volatile(1) };
     }
 }
@@ -1801,8 +1806,8 @@ fn ensure_feature(
 static SR_USED: AtomicU64 = AtomicU64::new(0);
 
 fn frees_idle_feature() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| leila_core::switch::on("LEILA_DLSS_IDLE_FREE"))
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    ASKED.get_or_init(|| crate::cardroom::part("LEILA_DLSS_IDLE_FREE")).unwrap_or_else(crate::cardroom::on)
 }
 
 fn release_idle(slot: &Mutex<Option<Arc<Feature>>>) {

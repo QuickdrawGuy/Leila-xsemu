@@ -14,17 +14,19 @@ pub enum Feature {
     RawReflections,
     FrameWarp,
     RayRegen,
+    SmoothReflections,
     Foveation,
     UltraQuality,
 }
 use Feature::*;
 
-const PICTURE: [(Feature, &str, &str); 6] = [
+const PICTURE: [(Feature, &str, &str); 7] = [
     (RtQuality, "rt_quality", "LEILA_RT_QUALITY"),
     (RayReconstruction, "ray_reconstruction", "LEILA_RAY_RECONSTRUCTION"),
     (RawReflections, "raw_reflections", "LEILA_RR_RAW"),
     (FrameWarp, "frame_warp", "LEILA_FRAME_WARP"),
     (RayRegen, "fsr_ray_regeneration", "LEILA_FSR_RAY_REGEN"),
+    (SmoothReflections, "smooth_reflections", "LEILA_SMOOTH_REFLECTIONS"),
     (Foveation, "foveation", "LEILA_FOVEATION"),
 ];
 
@@ -222,7 +224,7 @@ impl Panel {
     }
 }
 
-const LOOK: [Feature; 5] = [RtQuality, RayReconstruction, RawReflections, RayRegen, Foveation];
+const LOOK: [Feature; 6] = [RtQuality, RayReconstruction, RawReflections, RayRegen, SmoothReflections, Foveation];
 
 pub fn look(cfg: &Config) -> BTreeSet<Feature> {
     let ini = engine_ini::read(&cfg.data_dir()).unwrap_or_default();

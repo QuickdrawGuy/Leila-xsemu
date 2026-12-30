@@ -11,10 +11,12 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use leila_formats::bcpack::{self, Tables};
 use leila_gpu::mips::Destination;
 use leila_gpu::pager::{Storage, storage_moved};
+use leila_gpu::rank::low;
 
 mod again;
 mod destinations;
 mod inflate_cache;
+mod late;
 mod parts;
 mod stats;
 mod store;
@@ -123,6 +125,9 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     }
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let seeks = seek_penalty(&file);
+    if seeks == Some(true) {
+        late::SEEKS.store(true, Ordering::Relaxed);
+    }
     tracing::debug!(path = name, iid = iid_text(iid), seek_penalty = ?seeks, "dstorage: file opened");
     let id = store::FileId::of(&name, &file);
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, seeks, id));
@@ -465,6 +470,7 @@ struct Scheduler {
     lanes: Mutex<Lanes>,
     work: Condvar,
     finished: Condvar,
+    help: Condvar,
     workers_started: AtomicUsize,
 }
 
@@ -528,6 +534,33 @@ fn merges() -> bool {
     })
 }
 
+fn read_order() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !leila_core::switch::off("LEILA_READ_ORDER");
+        tracing::info!(on, "dstorage: urgent reads first, small neighbours joined under load (LEILA_READ_ORDER)");
+        on
+    })
+}
+
+const URGENT: usize = 2;
+const URGENT_ROW: usize = 3;
+const SMALL_READ: u32 = 256 << 10;
+const SMALL_GAP: u64 = 16 << 10;
+const SMALL_SPAN: u64 = 1 << 20;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Join {
+    None,
+    All,
+    Small,
+}
+
+fn small_neighbours(last: &Request, next: &Request) -> bool {
+    let end = last.offset.saturating_add(u64::from(last.source_size));
+    last.source_size.max(next.source_size) <= SMALL_READ && next.offset.saturating_sub(end) <= SMALL_GAP
+}
+
 static MERGED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 static FILE_READS: AtomicU64 = AtomicU64::new(0);
 
@@ -545,6 +578,7 @@ struct Lanes {
     hdd_order: bool,
     starved: bool,
     blocked: Option<BlockedWinner>,
+    urgent: usize,
     clock: [u64; PRIORITY_CLASSES],
     now: u64,
     lane_now: [u64; PRIORITY_CLASSES],
@@ -556,7 +590,7 @@ struct Lane {
     clock: u64,
     unsubmitted: Vec<Command>,
     reads: VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
-    statuses: VecDeque<(u64, Status)>,
+    statuses: VecDeque<(u64, Status, std::time::Instant)>,
     running: BTreeMap<u64, Option<(usize, usize)>>,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
@@ -640,12 +674,14 @@ fn scheduler() -> Option<&'static Scheduler> {
                     hdd_order: hdd_order(),
                     starved: false,
                     blocked: None,
+                    urgent: 0,
                     clock: [0; PRIORITY_CLASSES],
                     now: 0,
                     lane_now: [0; PRIORITY_CLASSES],
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
+                help: Condvar::new(),
                 workers_started: AtomicUsize::new(0),
             })
         })
@@ -669,6 +705,8 @@ fn scheduler() -> Option<&'static Scheduler> {
             .count();
         scheduler.workers_started.store(started, Ordering::Release);
         tracing::debug!(workers = started, priority = storage_worker_priority(), "dstorage: workers");
+        late::STARTED.store(true, Ordering::Relaxed);
+        leila_gpu::hitch::storage_with(late::state);
         #[cfg(feature = "diagnostics")]
         leila_gpu::on_report(stats::report);
     });
@@ -702,20 +740,53 @@ fn depth_now() -> (usize, usize) {
 }
 
 fn work(scheduler: &'static Scheduler) {
-    #[cfg(windows)]
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            storage_worker_priority(),
-        );
-    }
+    let below = storage_worker_priority();
+    leila_gpu::rank::begin(below);
     let mut lanes = scheduler.lock();
     loop {
-        let Some(jobs) = lanes.start_merged() else {
+        let Some(jobs) = lanes.start_merged(scheduler) else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
+        let late = lanes.wants_help(scheduler);
         drop(lanes);
+        leila_gpu::rank::begin(below);
+        if late {
+            call_help(scheduler);
+        }
+        lanes = run_merged(scheduler, jobs, execute, leila_gpu::mips::landed);
+    }
+}
+
+fn call_help(scheduler: &'static Scheduler) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let processors = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let started = (0..late::helpers(processors))
+            .filter(|i| {
+                let thread = std::thread::Builder::new().name(format!("dstorage help {i}"));
+                thread.spawn(move || help(scheduler)).is_ok()
+            })
+            .count();
+        late::HELPERS.store(started as u64, Ordering::Relaxed);
+        tracing::info!(started, "dstorage: helpers for batches that wait long");
+    });
+    scheduler.help.notify_one();
+}
+
+fn help(scheduler: &'static Scheduler) {
+    let below = storage_worker_priority();
+    leila_gpu::rank::begin(below);
+    let mut lanes = scheduler.lock();
+    loop {
+        let needed = lanes.wants_help(scheduler);
+        let Some(jobs) = needed.then(|| lanes.start_merged(scheduler)).flatten() else {
+            lanes = scheduler.help.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            continue;
+        };
+        drop(lanes);
+        leila_gpu::rank::begin(below);
+        late::HELPED.fetch_add(jobs.len() as u64, Ordering::Relaxed);
         lanes = run_merged(scheduler, jobs, execute, leila_gpu::mips::landed);
     }
 }
@@ -759,11 +830,10 @@ fn say_merges() {
     if last.is_some_and(|t| now.duration_since(t).as_secs() < MERGE_REPORT_S) {
         return;
     }
-    let first = last.is_none();
-    *last = Some(now);
-    if first {
-        return;
-    }
+    let since = last.replace(now).map(|t| now.duration_since(t).as_secs_f64());
+    let Some(since) = since else { return };
+    let threads = scheduler().map_or(0, |s| s.workers_started.load(Ordering::Relaxed));
+    late::say(since, threads);
     let (merged, served, reads) =
         (MERGED[0].load(Ordering::Relaxed), MERGED[1].load(Ordering::Relaxed), FILE_READS.load(Ordering::Relaxed));
     tracing::info!(
@@ -781,7 +851,7 @@ fn run_job<'a>(
     landed: fn(Destination, bool),
 ) -> MutexGuard<'a, Lanes> {
     stats::started(job.queued);
-    let mut result = execute_guarded(&job, execute);
+    let mut result = late::timed(late::Part::Request, || execute_guarded(&job, execute));
     if result.is_ok() {
         again::served(&job.request);
     }
@@ -793,7 +863,7 @@ fn run_job<'a>(
         }
     }
     let landed_panicked = match job.into.take() {
-        Some(into) => landed_guarded(&job, into, result.is_ok(), landed),
+        Some(into) => late::timed(late::Part::Land, || landed_guarded(&job, into, result.is_ok(), landed)),
         None => false,
     };
     if landed_panicked && result.is_ok() {
@@ -866,7 +936,42 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 }
 
 impl Lanes {
+    fn deep(&self, workers: usize) -> bool {
+        self.lanes.values().map(|l| l.reads.len()).sum::<usize>() > workers
+    }
+
+    fn wants_help(&self, scheduler: &Scheduler) -> bool {
+        late::helps() && self.late(std::time::Instant::now())
+            || late::loads() && self.deep(scheduler.workers_started.load(Ordering::Relaxed))
+    }
+
+    fn least(&self, of: impl Fn(&Lane) -> bool) -> Option<(u64, u64, u64)> {
+        self.lanes
+            .iter()
+            .filter(|(_, l)| of(l))
+            .filter_map(|(&id, l)| {
+                let (seq, req, _, _) = l.reads.front()?;
+                Some(((self.clock[l.class], l.class, l.clock, *seq), (id, *seq, staging_bytes(req))))
+            })
+            .min_by_key(|&(k, _)| k)
+            .map(|(_, front)| front)
+    }
+
+    fn winner(&self, first: bool) -> Option<(u64, u64, u64)> {
+        if first
+            && self.urgent < URGENT_ROW
+            && let Some(urgent) = self.least(|l| l.class >= URGENT)
+        {
+            return Some(urgent);
+        }
+        self.least(|_| true)
+    }
+
     fn start(&mut self) -> Option<Job> {
+        self.start_with(read_order())
+    }
+
+    fn start_with(&mut self, urgent_first: bool) -> Option<Job> {
         if let Some(blocked) = self.blocked {
             let still_front = self
                 .lanes
@@ -878,20 +983,11 @@ impl Lanes {
             }
         }
 
-        let clock = self.clock;
         let staged = self.staged;
         let staging = self.staging;
-        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
-        let (_, winner_id, winner_seq, winner_staging) = self
-            .lanes
-            .iter()
-            .filter_map(|(&id, l)| {
-                let (seq, req, _, _) = l.reads.front()?;
-                Some((key(l, *seq), id, *seq, staging_bytes(req)))
-            })
-            .min_by_key(|&(k, _, _, _)| k)?;
+        let (winner_id, winner_seq, winner_staging) = self.winner(urgent_first)?;
 
         let id = if fits(winner_staging) {
             if self.blocked.is_some_and(|b| b.seq == winner_seq) {
@@ -912,16 +1008,8 @@ impl Lanes {
                 stats::refused();
                 return None;
             }
-            let Some(bypass_id) = self
-                .lanes
-                .iter()
-                .filter_map(|(&id, l)| {
-                    let (seq, req, _, _) = l.reads.front()?;
-                    fits(staging_bytes(req)).then_some((key(l, *seq), id))
-                })
-                .min_by_key(|&(k, _)| k)
-                .map(|(_, id)| id)
-            else {
+            let small = |l: &Lane| l.reads.front().is_some_and(|(_, req, _, _)| fits(staging_bytes(req)));
+            let Some((bypass_id, ..)) = self.least(small) else {
                 self.starved = true;
                 stats::refused();
                 return None;
@@ -933,20 +1021,28 @@ impl Lanes {
         };
         let lane = self.lanes.get(&id)?;
         let class = lane.class;
+        self.urgent = if class >= URGENT && self.urgent < URGENT_ROW { self.urgent + 1 } else { 0 };
         let pick = if self.hdd_order { lane.hdd_pick(self.staged, self.staging) } else { 0 };
         self.take_front(id, class, pick)
     }
 
-    fn start_merged(&mut self) -> Option<Vec<Job>> {
-        self.start_merged_impl(merges())
+    fn start_merged(&mut self, scheduler: &Scheduler) -> Option<Vec<Job>> {
+        let join = if merges() {
+            Join::All
+        } else if read_order() && self.deep(scheduler.workers_started.load(Ordering::Relaxed)) {
+            Join::Small
+        } else {
+            Join::None
+        };
+        self.start_merged_impl(join)
     }
 
-    fn start_merged_impl(&mut self, merge: bool) -> Option<Vec<Job>> {
+    fn start_merged_impl(&mut self, join: Join) -> Option<Vec<Job>> {
         let first = self.start()?;
         let id = first.lane;
         let class = self.lanes.get(&id)?.class;
         let mut jobs = vec![first];
-        if !merge {
+        if join == Join::None {
             return Some(jobs);
         }
         loop {
@@ -954,7 +1050,7 @@ impl Lanes {
                 break;
             };
             let last = &jobs[jobs.len() - 1].request;
-            if !continues(last, next) {
+            if !continues(last, next) || join == Join::Small && !small_neighbours(last, next) {
                 break;
             }
             let Some(span) = next
@@ -964,7 +1060,8 @@ impl Lanes {
             else {
                 break;
             };
-            if span > MERGE_MAX || self.staged + staging_bytes(next) > self.staging {
+            let most = if join == Join::Small { SMALL_SPAN } else { MERGE_MAX };
+            if span > most || self.staged + staging_bytes(next) > self.staging {
                 break;
             }
             let Some(job) = self.take_front(id, class, 0) else {
@@ -1033,6 +1130,7 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
+        let asked = std::time::Instant::now();
         for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
@@ -1040,7 +1138,7 @@ impl Lanes {
                 Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
                 Command::Status(mut status) => {
                     status.submitted = now;
-                    lane.statuses.push_back((seq, status));
+                    lane.statuses.push_back((seq, status, asked));
                 }
             }
         }
@@ -1079,7 +1177,7 @@ impl Lane {
         if !seeks_penalty(front) {
             return 0;
         }
-        let limit = self.statuses.front().map_or(u64::MAX, |(seq, _)| *seq);
+        let limit = self.statuses.front().map_or(u64::MAX, |(seq, ..)| *seq);
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
         let mut best: Option<(usize, (usize, u64))> = None;
         for (index, (seq, request, _, _)) in self.reads.iter().enumerate() {
@@ -1095,12 +1193,12 @@ impl Lane {
     }
 
     fn flush(&mut self) {
-        while let Some(&(seq, _)) = self.statuses.front() {
+        while let Some(&(seq, ..)) = self.statuses.front() {
             let waiting = self.reads.front().map(|r| r.0);
             if waiting.into_iter().chain(self.running.first_key_value().map(|r| *r.0)).any(|s| s < seq) {
                 return;
             }
-            let Some((_, status)) = self.statuses.pop_front() else {
+            let Some((_, status, asked)) = self.statuses.pop_front() else {
                 return;
             };
             let later = self.failures.split_off(&seq);
@@ -1111,6 +1209,7 @@ impl Lane {
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
             stats::status_written(status.submitted);
+            late::waited(self.class, asked.elapsed());
         }
     }
 }
@@ -1316,6 +1415,7 @@ fn queue(this: QueueRef, command: Command) {
         return;
     };
     let mut lanes = scheduler.lock();
+    let mut full: Option<std::time::Instant> = None;
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
             drop(lanes);
@@ -1330,10 +1430,14 @@ fn queue(this: QueueRef, command: Command) {
             scheduler.work.notify_all();
             continue;
         }
+        full.get_or_insert_with(std::time::Instant::now);
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+    }
+    if let Some(since) = full {
+        late::stood_full(since.elapsed());
     }
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
@@ -1433,7 +1537,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         }
         return Ok(Served::Decoded);
     }
-    if let Some(entry) = inflate_cache::serve(request) {
+    if let Some(entry) = low(|| inflate_cache::serve(request)) {
         let entry = entry?;
         stats::timed(Phase::Write, || into_destination(request, into, size, |out| entry.fill(request, out)))?;
         storage_moved(Storage::Held, size);
@@ -1441,7 +1545,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let wanted = store::wanted(request, file_id(request));
-    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
+    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || low(|| w.get())));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
         if store::check() {
@@ -1461,11 +1565,11 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })?;
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc)?;
+    let source = low(|| unpacked_source(request, bc))?;
     let mut kept = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, &source, out)?;
+            let n = low(|| unpack(request, bc, tables, &source, out))?;
             storage_moved(Storage::Decoded, n);
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
@@ -1899,12 +2003,16 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let reader = state.reader();
     let file = reader.as_ref().unwrap_or(&state.file);
-    let read = read_whole(
-        out,
-        read_retry(),
-        |piece, at| file.seek_read(piece, request.offset + at),
-        |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
-    );
+    let read = late::timed(late::Part::Read, || {
+        low(|| {
+            read_whole(
+                out,
+                read_retry(),
+                |piece, at| file.seek_read(piece, request.offset + at),
+                |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+            )
+        })
+    });
     if let Some(reader) = reader {
         state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
@@ -2287,6 +2395,7 @@ mod queue_tests {
                 lanes: Mutex::new(test_lanes(32 << 20)),
                 work: Condvar::new(),
                 finished: Condvar::new(),
+                help: Condvar::new(),
                 workers_started: AtomicUsize::new(started),
             }))
         };
@@ -2317,6 +2426,7 @@ mod queue_tests {
             hdd_order: false,
             starved: false,
             blocked: None,
+            urgent: 0,
             clock: [0; PRIORITY_CLASSES],
             now: 0,
             lane_now: [0; PRIORITY_CLASSES],
@@ -2353,6 +2463,71 @@ mod queue_tests {
         lanes.submit(id);
     }
 
+    fn started(lanes: &mut Lanes, n: usize) -> Vec<usize> {
+        (0..n)
+            .map_while(|_| {
+                let job = lanes.start_with(true)?;
+                lanes.finish(&job, Ok(()));
+                Some(lanes.lanes[&job.lane].class)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn urgent_reads_go_first_and_nobody_waits_for_ever() {
+        let mut lanes = test_lanes(16 << 20);
+        for (id, priority) in [(1, -1), (2, 0), (3, 1), (4, 2)] {
+            lanes.lanes.insert(id, Lane::new(priority, 8));
+        }
+        for _ in 0..4 {
+            push_read(&mut lanes, 2, 64 << 10);
+        }
+        assert_eq!(started(&mut lanes, 2), [1, 1]);
+        lanes.clock[3] = u64::MAX / 2;
+        push_read(&mut lanes, 4, 64 << 10);
+        assert_eq!(started(&mut lanes, 2), [3, 1]);
+
+        let mut lanes = test_lanes(16 << 20);
+        for (id, priority) in [(1, -1), (2, 0), (3, 1), (4, 2)] {
+            lanes.lanes.insert(id, Lane::new(priority, 8));
+        }
+        for _ in 0..5_000 {
+            push_read(&mut lanes, 3, 64 << 10);
+        }
+        for id in [1, 2] {
+            for _ in 0..8 {
+                push_read(&mut lanes, id, 64 << 10);
+            }
+        }
+        let order = started(&mut lanes, 1_500);
+        for class in [0, 1] {
+            assert_eq!(order.iter().filter(|&&c| c == class).count(), 8, "class {class}");
+        }
+        let first = order.iter().position(|&c| c == 1).unwrap();
+        assert!(order[..3].iter().all(|&c| c == 2) && first < 20, "{first}");
+    }
+
+    #[test]
+    fn only_small_reads_next_to_each_other_are_joined_under_load() {
+        let mut lanes = test_lanes(16 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 32));
+        let k = 64u32 << 10;
+        for i in 0..20 {
+            push_file_read(&mut lanes, 1, 0x1000, u64::from(i * k), k);
+        }
+        push_file_read(&mut lanes, 1, 0x1000, u64::from(20 * k) + (32 << 10), k);
+        push_file_read(&mut lanes, 1, 0x1000, u64::from(21 * k) + (32 << 10), 1 << 20);
+        assert!(lanes.deep(4) && !lanes.deep(22));
+        let sizes: Vec<usize> = std::iter::from_fn(|| {
+            let jobs = lanes.start_merged_impl(Join::Small)?;
+            jobs.iter().for_each(|job| lanes.finish(job, Ok(())));
+            Some(jobs.len())
+        })
+        .collect();
+        assert_eq!(sizes, [16, 4, 1, 1]);
+        assert_eq!(lanes.staged, 0);
+    }
+
     #[test]
     fn start_merged_takes_the_run_of_reads_that_continue_each_other_and_stops_at_a_break() {
         let mut lanes = test_lanes(16 << 20);
@@ -2363,15 +2538,15 @@ mod queue_tests {
         push_file_read(&mut lanes, 1, 0x1000, u64::from(2 * k) + (64 << 10), k);
         push_file_read(&mut lanes, 1, 0x2000, u64::from(4 * k), k);
         push_file_read(&mut lanes, 1, 0x1000, 0, k);
-        let merged = lanes.start_merged_impl(true).expect("reads queued");
+        let merged = lanes.start_merged_impl(Join::All).expect("reads queued");
         assert_eq!(
             merged.iter().map(|j| j.request.offset).collect::<Vec<_>>(),
             [0, u64::from(k), u64::from(2 * k) + (64 << 10)]
         );
         assert_eq!(lanes.staged, 3 * u64::from(k));
-        let other = lanes.start_merged_impl(true).expect("the other file's read");
+        let other = lanes.start_merged_impl(Join::All).expect("the other file's read");
         assert_eq!(other.len(), 1);
-        let back = lanes.start_merged_impl(true).expect("the read back at the start");
+        let back = lanes.start_merged_impl(Join::All).expect("the read back at the start");
         assert_eq!(back.len(), 1);
         for job in merged.iter().chain(&other).chain(&back) {
             lanes.finish(job, Ok(()));
@@ -2388,7 +2563,7 @@ mod queue_tests {
             push_file_read(&mut lanes, 1, 0x1000, i * u64::from(m), m);
         }
         lanes.staging = 2 * u64::from(m) + 1;
-        let merged = lanes.start_merged_impl(true).expect("reads queued");
+        let merged = lanes.start_merged_impl(Join::All).expect("reads queued");
         assert_eq!(merged.len(), 2);
         assert_eq!(lanes.staged, 2 * u64::from(m));
     }
@@ -2502,6 +2677,29 @@ mod queue_tests {
     }
 
     #[test]
+    fn helpers_are_called_only_for_a_batch_that_waits_with_reads_nobody_began() {
+        use std::time::{Duration, Instant};
+        let array = status_array_for_test(1);
+        let mut lanes = test_lanes(32 << 20);
+        lanes.lanes.insert(1, Lane::new(1, 8));
+        let lane = lanes.lanes.get_mut(&1).unwrap();
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(test_req(16, 0)), None));
+        lane.unsubmitted.push(test_status(array, 0));
+        assert!(!lanes.late(Instant::now() + Duration::from_secs(1)), "not submitted yet");
+        lanes.submit(1);
+        let now = Instant::now();
+        assert!(!lanes.late(now), "just asked");
+        assert!(lanes.late(now + Duration::from_millis(30)));
+        assert_eq!(lanes.waiting(now + Duration::from_secs(1)).0, 1);
+        assert!(lanes.waiting(now + Duration::from_secs(1)).1 >= Duration::from_secs(1));
+        let job = lanes.start().unwrap();
+        assert!(!lanes.late(now + Duration::from_secs(1)), "nothing left to begin");
+        lanes.finish(&job, Ok(()));
+        assert_eq!(lanes.waiting(Instant::now()), (0, Duration::ZERO));
+        release(array);
+    }
+
+    #[test]
     fn repeated_submit_preserves_status_boundaries_and_releases_status_ownership() {
         let array = status_array_for_test(2);
         let mut lanes = test_lanes(32 << 20);
@@ -2567,6 +2765,7 @@ mod queue_tests {
             lanes: Mutex::new(lanes),
             work: Condvar::new(),
             finished: Condvar::new(),
+            help: Condvar::new(),
             workers_started: AtomicUsize::new(1),
         };
         let mut lanes = scheduler.lock();

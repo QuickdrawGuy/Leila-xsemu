@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="Docs/Media/banner.png" width="100%" alt="Leila v2.4">
+  <img src="Docs/Media/banner.png" width="100%" alt="Leila v2.4.1">
 </p>
 
-<h1 align="center">Leila v2.4</h1>
+<h1 align="center">Leila v2.4.1</h1>
 
 <h2 align="center">VI on your PC, for NVIDIA, AMD and Intel</h2>
 
@@ -12,9 +12,16 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/tshadofr/Leila/releases/latest"><img src="https://img.shields.io/badge/Download-Leila%20V2.4-111111?style=for-the-badge&logo=windows&logoColor=white" alt="Download"></a>
+  <a href="https://github.com/tshadofr/Leila/releases/latest"><img src="https://img.shields.io/badge/Download-Leila%20V2.4.1-111111?style=for-the-badge&logo=windows&logoColor=white" alt="Download"></a>
   <a href="https://discord.gg/leilamod"><img src="https://img.shields.io/badge/Discord-Join%20the%20Leila%20server-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord"></a>
 </p>
+
+## What is new in v2.4.1
+
+- **The Workshop.** A new tab in the launcher with mods, mod menus and saves. One click adds them, and your own save stays safe.
+- **Easier on cards with 8 GB.** Leila leaves more video memory free for the game, and tells you when your settings are too much for your card.
+- **Steadier** when you change frame generation quickly while you play, and no more very slow start after a crash.
+- **More to choose:** smoother reflections, clean picture without the yellow filter, dark corners or lens flares, sharper textures with an upscaler, shadow detail, a frame limit in menus, volume, sound output and mute in the background.
 
 ## What is new in v2.4
 
@@ -98,6 +105,7 @@ Leila marks the one it suggests for your PC, but the choice is yours. Quality is
 - **Every option explained** in plain words, with the recommended choice marked.
 - **One question at the first start,** and "How did it run?" after you play.
 - **Quick settings on the Play page:** preset, upscaling, frame generation, Resizable BAR and more.
+- **Workshop** with mods, mod menus and saves, added with one click.
 - **Search** with Ctrl+F for settings, fixes, help and keys.
 - **Twelve languages.** Leila follows Windows, or you pick one.
 - **Fixes page** with one switch per known problem, and a shortcut to it on the Play page.

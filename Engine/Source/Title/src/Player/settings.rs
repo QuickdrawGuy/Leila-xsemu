@@ -38,6 +38,7 @@ pub enum Target {
     NvapiCvv,
     FirstPerson,
     FsrRayRegeneration,
+    SmoothReflections,
     DrawScale,
     CrowdDensity,
     TrafficDensity,
@@ -81,7 +82,7 @@ impl Target {
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
             Target::AtStart(default) => Some(default),
-            Target::FsrRayRegeneration => Some("off"),
+            Target::FsrRayRegeneration | Target::SmoothReflections => Some("off"),
         }
     }
 
@@ -115,6 +116,7 @@ impl Target {
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::FsrRayRegeneration
+            | Target::SmoothReflections
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::AtStart(_)
@@ -458,6 +460,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LEILA_DLSS_NR_AUTOMASK"),
+    },
+    Setting {
+        key: "smooth_reflections",
+        page: Page::Picture,
+        label: "Smoother reflections",
+        about: "Less grain in reflections on wet roads and other smooth ground while you move. Costs a little speed. Not used with Ray Reconstruction. Off by default.",
+        target: Target::SmoothReflections,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LEILA_SMOOTH_REFLECTIONS"),
     },
     Setting {
         key: "fsr_ray_regeneration",

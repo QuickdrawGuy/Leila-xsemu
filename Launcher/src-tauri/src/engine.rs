@@ -6,6 +6,7 @@ mod embedded {
 
 const MARK: &str = "engine.txt";
 const CHANNEL_MARK: &str = "channel.txt";
+const STAGING: &str = ".engine-unpack-";
 pub const REMOVED: &str = "One of Leila's files is missing. Your antivirus may have blocked it. Allow Leila's folder there, then try again.";
 
 pub fn bundled() -> bool {
@@ -121,6 +122,28 @@ fn write_set(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn unpacked_by(name: &str) -> Option<u32> {
+    let (pid, stamp) = name.strip_prefix(STAGING)?.split_once('-')?;
+    let digits = |t: &str, hex: bool| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit() || hex && matches!(b, b'a'..=b'f'));
+    (digits(pid, false) && digits(stamp, true)).then(|| pid.parse().ok()).flatten()
+}
+
+fn remove_leftovers(install: &Path, at_work: impl Fn(u32) -> bool) -> u32 {
+    let Ok(entries) = std::fs::read_dir(install) else { return 0 };
+    let mut gone = 0;
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(unpacked_by) else { continue };
+        if entry.file_type().is_ok_and(|t| t.is_dir()) && !at_work(pid) && crate::paths::remove_child(install, &entry.path()).is_ok() {
+            gone += 1;
+        }
+    }
+    gone
+}
+
+pub fn clean_up(install: &Path) -> u32 {
+    remove_leftovers(install, crate::shell::process_lives)
+}
+
 pub fn unpack(install: &Path) -> Result<bool, String> {
     check_owner(install, crate::config::CHANNEL)?;
     if !bundled() {
@@ -133,7 +156,7 @@ pub fn unpack(install: &Path) -> Result<bool, String> {
         return Ok(false);
     }
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let staging = install.join(format!(".engine-unpack-{}-{stamp:x}", std::process::id()));
+    let staging = install.join(format!("{STAGING}{}-{stamp:x}", std::process::id()));
     if let Err(e) = write_set(&staging) {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(e);
@@ -154,6 +177,47 @@ mod tests {
     fn a_build_name_is_a_plain_folder_name() {
         assert_eq!(safe_name("engine-1-0a1b2c3d"), "engine-1-0a1b2c3d");
         assert_eq!(safe_name("a/b\\c:d e"), "a-b-c-d-e");
+    }
+
+    #[test]
+    fn only_folders_of_an_interrupted_unpack_are_removed() {
+        let install = std::env::temp_dir().join(format!("leila-engine-leftover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&install);
+        let stale = install.join(".engine-unpack-4000001-18a3f0b2c1d4e5f6");
+        let busy = install.join(".engine-unpack-77-18a3f0b2c1d4e5f7");
+        let others = [".engine-unpack-", ".engine-unpack-12", ".engine-unpack-12-", ".engine-unpack-me-1a", ".engine-unpack-12-saves", "engine-unpack-12-1a", "data", "engines"].map(|n| install.join(n));
+        for dir in others.iter().chain([&stale, &busy]) {
+            std::fs::create_dir_all(dir.join("amd")).unwrap();
+            std::fs::write(dir.join("amd").join("part.dll"), b"half").unwrap();
+        }
+        let file = install.join(".engine-unpack-12-1b");
+        std::fs::write(&file, b"a file").unwrap();
+        let mut locked = std::fs::metadata(stale.join("amd").join("part.dll")).unwrap().permissions();
+        locked.set_readonly(true);
+        std::fs::set_permissions(stale.join("amd").join("part.dll"), locked).unwrap();
+
+        assert_eq!(remove_leftovers(&install, |pid| pid == 77), 1);
+        assert!(!stale.exists() && busy.exists() && file.exists());
+        assert!(others.iter().all(|d| d.join("amd").join("part.dll").is_file()));
+        assert_eq!(remove_leftovers(&install.join("nothing here"), |_| false), 0);
+        assert!(crate::shell::process_lives(std::process::id()));
+        std::fs::remove_dir_all(install).unwrap();
+    }
+
+    #[test]
+    fn a_link_named_like_a_leftover_is_left_alone() {
+        let install = std::env::temp_dir().join(format!("leila-engine-leftlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&install);
+        let saves = install.join("saves");
+        std::fs::create_dir_all(&saves).unwrap();
+        std::fs::write(saves.join("mine"), b"mine").unwrap();
+        let link = install.join(".engine-unpack-12-1c");
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&saves).output().is_ok_and(|o| o.status.success());
+        assert!(made);
+        assert_eq!(remove_leftovers(&install, |_| false), 0);
+        assert!(link.exists() && saves.join("mine").is_file());
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir_all(install).unwrap();
     }
 
     #[test]

@@ -943,6 +943,10 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     None
 }
 
+pub(crate) fn first_hash<'a>(this: This) -> Option<&'a str> {
+    if this.is_null() { None } else { pipeline(this).shaders.first().map(|s| s.hash.as_str()) }
+}
+
 pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
 }

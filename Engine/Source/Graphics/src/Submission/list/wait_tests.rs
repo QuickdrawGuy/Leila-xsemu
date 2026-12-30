@@ -520,3 +520,234 @@ fn async_compute_title_list_body() {
         crate::host::TWIN_SWITCHES[1].load(Ordering::Relaxed)
     );
 }
+
+fn recorded(mode: &'static str, name: &'static str, join: bool) {
+    crate::host::alone_in_process::alone(
+        module_path!(),
+        name,
+        &[
+            ("LEILA_NATIVE_RECORD", mode),
+            ("LEILA_DEFER_LISTS", "1"),
+            ("LEILA_D3D12_DEBUG", "1"),
+            ("LEILA_GPU_TIMING", "0"),
+            ("LEILA_JOIN_STARTS", if join { "1" } else { "0" }),
+            ("JOIN_TEST", "1"),
+        ],
+        || recorded_body(mode, join),
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU with enhanced barriers and the D3D12 debug layer; runs this binary again"]
+fn a_list_written_down_makes_its_picture() {
+    recorded("0", "a_list_written_down_makes_its_picture", false);
+}
+
+#[test]
+#[ignore = "needs a GPU with enhanced barriers and the D3D12 debug layer; runs this binary again"]
+fn a_list_made_at_once_makes_the_same_picture() {
+    recorded("1", "a_list_made_at_once_makes_the_same_picture", false);
+}
+
+#[test]
+#[ignore = "needs a GPU with enhanced barriers and the D3D12 debug layer; runs this binary again"]
+fn a_list_compared_makes_the_same_picture() {
+    recorded("check", "a_list_compared_makes_the_same_picture", false);
+}
+
+#[test]
+#[ignore = "needs a GPU with enhanced barriers and the D3D12 debug layer; runs this binary again"]
+fn joined_submissions_make_the_same_pictures() {
+    recorded("0", "joined_submissions_make_the_same_pictures", true);
+}
+
+#[test]
+#[ignore = "needs a GPU with enhanced barriers and the D3D12 debug layer; runs this binary again"]
+fn joined_submissions_of_lists_made_at_once_make_the_same_pictures() {
+    recorded("1", "joined_submissions_of_lists_made_at_once_make_the_same_pictures", true);
+}
+
+fn recorded_body(mode: &str, join: bool) {
+    use std::ptr::from_ref;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    const TARGET: [u32; 3] = [0x40, 0x8, 2];
+    const COPY: [u32; 3] = [0x200, 0x800, 7];
+    const ANY: [u32; 3] = [0x1, 0, 0];
+    static WORDS: [GuestWords; 4] = [const { GuestWords::new(0) }; 4];
+
+    let host = host().expect("a D3D12 device with enhanced barriers");
+    println!("D3D12 adapter: {}", adapter_name(host));
+    assert!(super::thin_on(), "LEILA_DEFER_LISTS");
+    let graphics = queue(DIRECT);
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        CreationNodeMask: 1,
+        VisibleNodeMask: 1,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 64,
+        Height: 4,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let colours = [[1.0f32, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 0.0, 1.0]];
+    let mut results = Vec::new();
+    let mut held = Vec::new();
+    for (i, colour) in colours.into_iter().enumerate() {
+        let mut raw = null();
+        assert_eq!(
+            crate::resource::create_committed(
+                null(),
+                from_ref(&heap).cast(),
+                0,
+                from_ref(&desc).cast(),
+                0,
+                null(),
+                &crate::resource::PAGEABLE_IIDS[0],
+                &mut raw,
+            ),
+            S_OK
+        );
+        let texture = GuestObject(raw);
+        let back = {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 256 * 4,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+            let mut b: Option<ID3D12Resource> = None;
+            unsafe {
+                host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut b)
+            }
+            .expect("readback buffer");
+            b.expect("readback buffer")
+        };
+        let (resource, into) = (texture.0 as usize, &back);
+        let record = move || {
+            let resource = resource as This;
+            let list = list(DIRECT, true);
+            let slot = |old: usize| list.slot(super::newer_slot(old));
+            let barrier = |from: [u32; 3], to: [u32; 3]| {
+                let record = TitleTextureBarrier {
+                    sync: [from[0], to[0]],
+                    access: [from[1], to[1]],
+                    layout: [from[2], to[2]],
+                    resource: resource as usize,
+                    sub: [u32::MAX, 0, 0, 0, 0, 0],
+                    flags: 0,
+                    _pad: 0,
+                };
+                let group = TitleGroup { kind: 1, count: 1, records: &raw const record };
+                let groups: extern "system" fn(This, u32, *const TitleGroup) = unsafe { transmute(list.slot(146)) };
+                groups(list.0, 1, &group);
+            };
+            let mut view = [0u64; 16];
+            crate::descriptor::create_rtv(null(), resource, null(), view.as_mut_ptr() as u64);
+            let targets: extern "system" fn(This, u32, *const u64, i32, *const u64) = unsafe { transmute(slot(50)) };
+            let clear: extern "system" fn(This, u64, *const [f32; 4], u32, *const super::Rect) =
+                unsafe { transmute(slot(52)) };
+            let viewports: extern "system" fn(This, u32, *const D3D12_VIEWPORT) = unsafe { transmute(slot(21)) };
+            let constants: extern "system" fn(This, u32, u32, *const u32, u32) = unsafe { transmute(slot(40)) };
+            let handle = view.as_ptr() as u64;
+            barrier(ANY, TARGET);
+            targets(list.0, 1, &handle, 0, null());
+            viewports(list.0, 1, &D3D12_VIEWPORT { Width: 64.0, Height: 4.0, MaxDepth: 1.0, ..Default::default() });
+            constants(list.0, 1, 3, [1u32, 2, 3].as_ptr(), 0);
+            clear(list.0, handle, &[0.5; 4], 0, null());
+            let rewrite = (i == 3).then(super::thin_drain);
+            clear(list.0, handle, &colour, 0, null());
+            view.fill(0);
+            drop(rewrite);
+            barrier(TARGET, COPY);
+            let copy = crate::resource::host_copy(resource).expect("host texture");
+            let h = super::host_list(list.0).expect("host list");
+            super::uses(h, resource, 0x800);
+            h.keep(into);
+            unsafe {
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(into),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                                Width: 64,
+                                Height: 4,
+                                Depth: 1,
+                                RowPitch: 256,
+                            },
+                        },
+                    },
+                };
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&copy.texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                h.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            }
+            WORDS[i].increment_after(&list);
+            let close: extern "system" fn(This) -> HRESULT = unsafe { transmute(list.slot(9)) };
+            assert_eq!(close(list.0), S_OK);
+            let raw = list.0 as usize;
+            std::mem::forget(list);
+            raw
+        };
+        let list = GuestObject(std::thread::scope(|s| s.spawn(record).join().expect("recorded")) as This);
+        results.push((texture, back, colour));
+        if join {
+            held.push(list);
+            continue;
+        }
+        submit(&graphics, &list);
+        check_runs_once(host, &WORDS[i], "a list's work");
+    }
+    if join {
+        let before = crate::host::joined::joined();
+        let gate = QueueGate::new(host, GRAPHICS, TIMEOUT);
+        held.iter().for_each(|l| submit(&graphics, l));
+        drop(gate);
+        for word in &WORDS {
+            let since = Instant::now();
+            while word.count() == 0 {
+                assert!(since.elapsed() < TIMEOUT, "a kept list never ran");
+                pump();
+                sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(crate::host::joined::joined() > before, "no two submissions shared a call");
+    }
+    for (_, back, colour) in &results {
+        let want = colour.map(|c| (c * 255.0) as u8);
+        let mut at = std::ptr::null_mut();
+        unsafe {
+            back.Map(0, None, Some(&mut at)).expect("map");
+            let bytes = std::slice::from_raw_parts(at.cast::<u8>(), 256 * 4);
+            assert!(bytes.chunks(4).all(|px| px == want), "{want:?}, not {:?}", &bytes[..4]);
+            back.Unmap(0, None);
+        }
+    }
+    assert_eq!(host.log_messages(), None, "a D3D12 debug layer error");
+    let ([lists, calls, left, compared, _, _], right) = crate::nativerecord::totals();
+    println!("LEILA_NATIVE_RECORD={mode}: {lists} lists of {calls} calls at once, {left} went on written down, {compared} compared");
+    assert!(right, "a call written down was another one");
+    match mode {
+        "1" => assert!(lists == 3 && left == 1 && calls >= 3 * 8 && compared == 0),
+        "check" => assert!(lists == 0 && left == 0 && compared >= 4 * 7),
+        _ => assert_eq!([lists, left, compared], [0; 3]),
+    }
+}

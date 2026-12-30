@@ -44,7 +44,6 @@ export function whyNotCount(kind: string, n: number, o: Options, card: FrameCard
   const instead = { label: "Use MVFG", patch: mvfg(n) };
   if (kind === "fsr" && n === 3) return { text: "AMD's FSR makes 2x or 4x. For 3x pick MVFG, which works on every card.", ...instead };
   if (kind === "fsr" && n > 4) return { text: "AMD's FSR makes at most 4x. For more pick MVFG, which works on every card.", ...instead };
-  if (kind === "fsr" && !o.fsrMulti) return { text: "4x with FSR is experimental and has its own switch below. Moving edges can flicker. MVFG makes 4x too.", label: "Turn on FSR 4x", patch: { fsrMulti: true, frameGen: "fsr", frameGenX: 4 } };
   if (kind === "ditto") return { text: "DittoSR adds one frame here. For this count pick MVFG, which works on every card.", ...instead };
   if (kind === "xess" && n > 4) return { text: "XeSS makes up to 4x. For this count pick MVFG.", ...instead };
   if (kind === "xess" && !card.arc) return { text: "XeSS makes more than 2x only on Intel Arc cards. Pick MVFG.", ...instead };
@@ -58,7 +57,19 @@ export function timedBy(o: Options, card: FrameCard): "streamline" | "xessFrames
   return o.frameGen === "dlss" && (card.rtx < 40 || o.framePacing !== "leila") ? "streamline" : undefined;
 }
 
-export const shownCount = (o: Options, card: FrameCard) => (o.frameGen !== "off" && whyNotCount(o.frameGen, o.frameGenX, o, card) ? 2 : o.frameGenX);
+const kept = new Map<string, number>();
+
+export function pickKind(kind: string, o: Options, card: FrameCard): Partial<Options> {
+  if (o.frameGen !== "off") kept.set(o.frameGen, o.frameGenX);
+  const n = kept.get(kind) ?? 2;
+  return { frameGen: kind, frameGenX: whyNotCount(kind, n, { ...o, frameGen: kind }, card) ? 2 : n };
+}
+
+export const pickCount = (kind: string, n: number): Partial<Options> => ({ frameGenX: n, ...(kind === "fsr" && n === 4 ? { fsrMulti: true } : {}) });
+
+const waits = (o: Options) => o.frameGen === "fsr" && !o.fsrMulti;
+
+export const shownCount = (o: Options, card: FrameCard) => (o.frameGen !== "off" && (waits(o) || whyNotCount(o.frameGen, o.frameGenX, o, card)) ? 2 : o.frameGenX);
 
 export type MakerRow = { kind: string; name: string; upscales: boolean; works: boolean; note: string; counts: boolean[] };
 

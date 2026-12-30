@@ -41,6 +41,22 @@ fn write_stderr_best_effort(text: &str) {
     write_best_effort(&mut std::io::stderr().lock(), text);
 }
 
+pub fn last_line(text: &'static str) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
+        fn WriteFile(file: *mut std::ffi::c_void, from: *const u8, len: u32, written: *mut u32, at: *mut std::ffi::c_void) -> i32;
+    }
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    let mut written = 0u32;
+    unsafe {
+        let log = GetStdHandle(STD_ERROR_HANDLE);
+        if !log.is_null() && log as isize != -1 {
+            WriteFile(log, text.as_ptr(), text.len() as u32, &mut written, null_mut());
+        }
+    }
+}
+
 pub fn log_crash(text: &str) {
     let text = format!("{text}
 {}", title_output());

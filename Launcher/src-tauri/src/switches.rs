@@ -106,6 +106,17 @@ pub const PERFORMANCE: &[(&str, &str)] = &[
 
 pub const SLOW_CORES: &[(&str, &str)] = &[("LEILA_JOB_CORES", "ready")];
 
+pub const THREADS: &str = "LEILA_THIN_THREADS";
+pub const THREAD_CHOICES: &[u32] = &[0, 6, 8, 10, 12];
+
+pub fn work_threads(choice: u32, threads: usize) -> usize {
+    match choice {
+        0 if threads >= 20 => 8,
+        0 => 6,
+        n => (n as usize).min(threads.max(6)),
+    }
+}
+
 pub const PLAIN_SPEED: &str = "LEILA_PLAIN_SPEED";
 
 pub const PLAIN_SPEED_OFF: &[&str] = &[
@@ -134,6 +145,18 @@ pub const ON_IN_THE_ENGINE: &[&str] = &[
     "LEILA_MESH_LEAN",
     "LEILA_MESH_PACK",
 ];
+
+pub const MEMORY_BACK: &[&str] = &[
+    "LEILA_CARD_ROOM",
+    "LEILA_CARD_PACK",
+    "LEILA_TEX_COMPACT",
+    "LEILA_TRIM_V2",
+    "LEILA_DLSS_IDLE_FREE",
+];
+
+pub fn heap_stays(engine: &str) -> Option<(&'static str, &'static str)> {
+    engine.ends_with("-44a46abc").then_some(("LEILA_CARD_WINDOW_LEAVE", "0"))
+}
 
 pub const ALWAYS: &[(&str, &str)] = &[("LEILA_LAUNCHER", "1"), ("LEILA_ALLOW_NO_MESH", "1")];
 
@@ -319,6 +342,14 @@ mod tests {
         assert!(PLAIN_SPEED_OFF.iter().all(|k| !SAFE_PICTURE_OFF.contains(k) && fixed(k)));
         assert!(!fixed(PLAIN_SPEED));
         assert!(["LEILA_MESH_LEAN", "LEILA_CARD_WINDOW"].iter().all(|k| ON_IN_THE_ENGINE.contains(k) && !fixed(k)));
+    }
+
+    #[test]
+    fn strong_processors_get_more_threads() {
+        for (threads, want) in [(4, 6), (12, 6), (16, 6), (20, 8), (24, 8), (32, 8)] {
+            assert_eq!(work_threads(0, threads), want, "{threads}");
+        }
+        assert_eq!((work_threads(12, 24), work_threads(12, 8), work_threads(6, 24)), (12, 8, 6));
     }
 
     #[test]

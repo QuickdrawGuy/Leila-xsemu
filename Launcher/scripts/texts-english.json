@@ -54,5 +54,14 @@
  "Invalid controller source.",
  "Controller mappings would exceed the engine's 256 KiB limit.",
  "RTX 2050",
- "Leila compare"
+ "Leila compare",
+ "Leila was closed while the game runs",
+ "Save Game Data",
+ "Save Game Header",
+ "Leila report",
+ "Leila reports",
+ "Leila {0}, engine {1}",
+ "MSI Afterburner",
+ "Play {0}.lnk",
+ "RivaTuner Statistics Server"
 ]

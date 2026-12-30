@@ -3,9 +3,11 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, FILETIME, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
-use windows::Win32::System::Threading::{GetProcessId, WaitForSingleObject, INFINITE};
+use windows::Win32::System::Threading::{
+    GetExitCodeProcess, GetProcessId, GetProcessTimes, OpenProcess, WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+};
 use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
@@ -14,6 +16,46 @@ pub fn system32(name: &str) -> PathBuf {
     let len = unsafe { GetSystemDirectoryW(Some(&mut buf[..])) } as usize;
     let dir = if len == 0 || len >= buf.len() { PathBuf::from(r"C:\Windows\System32") } else { PathBuf::from(OsString::from_wide(&buf[..len])) };
     dir.join(name)
+}
+
+pub struct Process(HANDLE);
+
+impl Process {
+    pub fn open(pid: u32) -> windows::core::Result<Process> {
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, pid) }.map(Process)
+    }
+
+    pub fn born(&self) -> Option<u64> {
+        let (mut born, mut a, mut b, mut c) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        unsafe { GetProcessTimes(self.0, &mut born, &mut a, &mut b, &mut c) }.ok()?;
+        Some(u64::from(born.dwHighDateTime) << 32 | u64::from(born.dwLowDateTime))
+    }
+
+    pub fn ended(&self) -> bool {
+        unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
+    }
+
+    pub fn wait(&self) -> Option<i32> {
+        let mut code = 0u32;
+        unsafe {
+            WaitForSingleObject(self.0, INFINITE);
+            GetExitCodeProcess(self.0, &mut code).ok()?;
+        }
+        Some(code as i32)
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+pub fn process_lives(pid: u32) -> bool {
+    match Process::open(pid) {
+        Ok(process) => !process.ended(),
+        Err(e) => e.code() == ERROR_ACCESS_DENIED.to_hresult(),
+    }
 }
 
 fn start(file: &Path, args: &str, admin: bool, wait: Duration) -> Result<bool, String> {
@@ -58,6 +100,17 @@ pub fn run_as_admin(file: &Path, args: &str, limit: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_is_known_by_its_number_and_its_start() {
+        let me = Process::open(std::process::id()).unwrap();
+        assert!(me.born().is_some_and(|b| b > 0) && !me.ended());
+        let mut child = std::process::Command::new(system32("cmd.exe")).args(["/c", "exit 7"]).spawn().unwrap();
+        let other = Process::open(child.id()).unwrap();
+        assert_eq!(other.wait(), Some(7));
+        assert!(other.ended() && other.born() >= me.born());
+        child.wait().unwrap();
+    }
 
     #[test]
     fn windows_programs_have_full_paths() {

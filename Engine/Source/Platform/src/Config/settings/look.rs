@@ -98,11 +98,16 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.display",
         &[
             ("", &["+panel_shown", "+panel_view"]),
-            ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
+            ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval", "+menu_rate"]),
             ("look.section.image", &["gamma", "exposure", "turn_fix", "no_letterbox"]),
+            (
+                "look.section.looks",
+                &["+clean_picture", "+yellow", "+dark_corners", "+dark_edges", "+heat_haze", "+screen_overlay", "+flares", "+aim_dark"],
+            ),
+            ("look.section.sound", &["+volume", "+mute_background", "+sound_device", "+room_echo"]),
             ("look.section.language", &["language", "game_language"]),
             ("look.section.output", &["+stretch", "+single_bars", "+small_text", "+hdr", "+hdr_brightness", "+menu_edges"]),
-            ("look.section.game", &["+skip_intro", "+room_echo", "+photo_pictures", "+discord", "+long_loads"]),
+            ("look.section.game", &["+skip_intro", "+photo_pictures", "+discord", "+long_loads"]),
             ("look.section.menu", &["+mod_menu", "+shader_bar", "*see", "*text", "*export", "*import", "*restart", "*quit"]),
         ],
     ),
@@ -131,14 +136,14 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     ),
     (
         "look.tab.memory",
-        &[("look.section.memory", &["+stream_budget", "+card_budget", "+kept_textures", "+memory_back", "+memory_ease", "+whole_world", "+light_shapes", "+straight_to_card", "+graphics_card", "*heap", "nvapi_cvv"]), ("look.section.processor", &["+processor", "+cores_fit", "+effect_wait"]),
-            ("look.section.experiments", &["+card_uploads", "+upload_order", "+storage_held", "+lists_ahead", "+late_unmap", "+volume_alias", "+card_tables", "+async_compute", "+native_draws"]),
+        &[("look.section.memory", &["+stream_budget", "+card_budget", "+kept_textures", "+memory_back", "+memory_ease", "+card_pack", "+pc_memory", "+reset_clean", "+whole_world", "+light_shapes", "+straight_to_card", "+graphics_card", "*heap", "nvapi_cvv"]), ("look.section.processor", &["+processor", "+cores_fit", "+effect_wait"]),
+            ("look.section.experiments", &["+card_uploads", "+upload_order", "+save_beside", "+storage_held", "+lists_ahead", "+late_unmap", "+volume_alias", "+card_tables", "+async_compute", "+native_draws"]),
             ("look.section.compare", &["+compare", "*copy"])],
     ),
     (
         "look.tab.upscaling",
         &[
-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening", "fsr_ray_regeneration", "dlss_nr", "dlss_nr_intensity", "dlss_nr_structure", "dlss_nr_tone", "dlss_nr_skin", "dlss_nr_model", "dlss_nr_automask"]),
+            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening", "smooth_reflections", "fsr_ray_regeneration", "dlss_nr", "dlss_nr_intensity", "dlss_nr_structure", "dlss_nr_tone", "dlss_nr_skin", "dlss_nr_model", "dlss_nr_automask"]),
             ("look.section.rt", &[
                 "rt_quality", "ray_reconstruction", "raw_reflections", "rr_preset", "rr_hit_distance",
                 "rr_title_reactive", "rr_short_history", "rr_skip_spatial", "rt_sample_grid",
@@ -151,7 +156,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.frames",
         &[
-            ("look.section.generation", &["frame_generator", "frame_generation", "+fsr_multi", "+fg_even_steps", "+fg_own_queue", "+fg_backend", "+hudless"]),
+            ("look.section.generation", &["frame_generator", "frame_generation", "+fsr_multi", "+fg_even_steps", "+card_pace", "+warp_smooth", "+fg_wake", "+fg_own_queue", "+fg_backend", "+hudless"]),
             ("look.section.compat", &["+mfg_unlocker"]),
             ("look.section.latency", &["reflex", "antilag2", "frame_warp", "frame_warp_strength", "frame_warp_lead"]),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
@@ -166,8 +171,8 @@ const EXTRA_ROWS: [&[(&str, &[&str])]; 4] = [
         ("look.section.extras", &["steady_light", "glass", "window_fence", "depth_of_field"]),
         ("look.section.weather", &["rain", "weather"]),
     ],
-    &[("look.section.extras", &["leaf_shadows", "closed_shadows", "hair_shadows"])],
-    &[("look.section.extras", &["sharp_angles", "fast_textures"])],
+    &[("look.section.extras", &["shadow_detail", "leaf_shadows", "closed_shadows", "hair_shadows"])],
+    &[("look.section.extras", &["sharp_angles", "fast_textures", "texture_scale"])],
     &[],
 ];
 
@@ -2406,7 +2411,7 @@ mod tests {
     #[test]
     fn every_option_has_a_row_and_is_in_the_shared_list() {
         use leila_game::settings::SETTINGS;
-        let opt = |def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None, host: None };
+        let opt = |def| super::super::Opt { def, wanted: None, running: None, queued: None, kept: false, title: None, env: None, host: None };
         let s = State {
             path: std::path::PathBuf::new(),
             file: super::super::file::File::parse(""),

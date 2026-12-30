@@ -4,7 +4,7 @@ import sys
 import tomllib
 from pathlib import Path
 
-UPSTREAM = "fd1431f22e28f821fef36afa1e81a84f0c5023e8"
+UPSTREAM = "c94ac0318bdeeb22b30ead179509556f5b0c8f2c"
 
 def tree(ref):
     raw = subprocess.check_output(["git", "ls-tree", "-rz", ref])
@@ -43,3 +43,8 @@ for path in ("Cargo.toml", "Cargo.lock", "apps/victory/Cargo.toml",
              "crates/victory-formats/src/bcpack-tables.bin"):
     assert Path(path).is_file(), f"XSEmu required file missing: {path}"
 print("PASS: XSEmu import files and format table exist")
+
+original_features = set(tomllib.loads(Path("Launcher/src-tauri/Cargo.toml").read_text())["dependencies"]["windows"]["features"])
+adapter_features = set(tomllib.loads(Path("apps/victory/Cargo.toml").read_text())["dependencies"]["windows"]["features"])
+assert original_features == adapter_features, "Launcher Windows API features differ"
+print("PASS: XSEmu exposes all original Windows API features")

@@ -9,13 +9,52 @@ fn safe() -> bool {
     })
 }
 
-fn split() -> bool {
-    static SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Split {
+    Always,
+    Never,
+    Dry,
+}
+
+fn split_of(text: Option<&str>) -> Split {
+    match text.map(str::trim) {
+        Some("0") => Split::Never,
+        Some(v) if v.eq_ignore_ascii_case("dry") => Split::Dry,
+        _ => Split::Always,
+    }
+}
+
+fn split() -> Split {
+    static SPLIT: std::sync::OnceLock<Split> = std::sync::OnceLock::new();
     *SPLIT.get_or_init(|| {
-        let on = std::env::var("LEILA_SENDPREP").map_or(true, |v| v.trim() != "0");
-        tracing::info!(on, "perf: large submissions split in two (LEILA_SENDPREP)");
-        on
+        let split = split_of(std::env::var("LEILA_SENDPREP").ok().as_deref());
+        tracing::info!(?split, "perf: large submissions split in two (LEILA_SENDPREP)");
+        split
     })
+}
+
+fn split_with(configured: Split, flipped: bool) -> Split {
+    match (configured, flipped) {
+        (Split::Always, true) => Split::Dry,
+        (Split::Dry, true) => Split::Always,
+        (other, _) => other,
+    }
+}
+
+fn split_now(configured: Split, flipped: bool, joining: bool) -> Split {
+    match split_with(configured, flipped) {
+        Split::Always if joining => Split::Dry,
+        split => split,
+    }
+}
+
+const DRY_LEFT: u64 = 2;
+
+static LEFT_WHOLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn flip_idle(more: u64) -> Option<&'static str> {
+    (more & crate::flip::SPLIT_DRY != 0 && LEFT_WHOLE.load(std::sync::atomic::Ordering::Relaxed) == 0)
+        .then_some("no large submission found the card with enough to run")
 }
 
 const PARTS: usize = 2;
@@ -370,12 +409,19 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize, cut: boo
 
 fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This], queue: usize, cut: bool) {
     let n = lists.len();
-    if n < 2 || !cut || !split() || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
+    let split = split_now(split(), crate::flip::on_more(crate::flip::SPLIT_DRY), super::joined::on());
+    if n < 2 || !cut || split == Split::Never || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
         let (taken, order) = crate::list::detach(lists);
         return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
     }
     let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
     if !reaches_weight(&hosts, MIN_WEIGHT) {
+        drop(hosts);
+        let (taken, order) = crate::list::detach(lists);
+        return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
+    }
+    if split == Split::Dry && !host.runs_dry(DRY_LEFT) {
+        LEFT_WHOLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         drop(hosts);
         let (taken, order) = crate::list::detach(lists);
         return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
@@ -398,6 +444,32 @@ fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This], 
 #[cfg(test)]
 mod tests {
     use super::{K_COPY, K_REFRESH, Summary, add_deferred_write, mark_setup_syncs, page_align, plan_bounds};
+
+    #[test]
+    fn joined_submissions_are_cut_only_for_an_idle_card() {
+        use super::{Split, split_now};
+        assert_eq!(split_now(Split::Always, false, false), Split::Always);
+        assert_eq!(split_now(Split::Always, false, true), Split::Dry);
+        assert_eq!(split_now(Split::Always, true, true), Split::Dry);
+        assert_eq!(split_now(Split::Never, false, true), Split::Never);
+    }
+
+    #[test]
+    fn the_cuts_setting_is_read_and_its_arm_goes_the_other_way() {
+        use super::{Split, split_of, split_with};
+        for (text, split) in [
+            (None, Split::Always),
+            (Some("1"), Split::Always),
+            (Some(" 0 "), Split::Never),
+            (Some("Dry"), Split::Dry),
+        ] {
+            assert_eq!(split_of(text), split, "{text:?}");
+            assert_eq!(split_with(split, false), split);
+        }
+        assert_eq!(split_with(Split::Always, true), Split::Dry);
+        assert_eq!(split_with(Split::Dry, true), Split::Always);
+        assert_eq!(split_with(Split::Never, true), Split::Never);
+    }
 
     #[test]
     fn safe_guards_keep_setup_syncs_in_the_prefix_and_count_deferred_writes() {

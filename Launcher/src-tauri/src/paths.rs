@@ -12,7 +12,7 @@ const WAITING: &str = "saves-waiting";
 const SAVES: &str = "saves";
 const MIGRATING: &str = ".leila-migrating-";
 const NOT_MIGRATED: &[&str] = &["backups", "saves.old", "saves.incoming", "temp"];
-const RESERVED: &[&str] = &[
+pub(crate) const RESERVED: &[&str] = &[
     "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3",
     "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
@@ -241,6 +241,10 @@ fn remove_inside(container: &Path, target: &Path, first: Option<&str>) -> Result
     }
 }
 
+pub fn remove_child(container: &Path, target: &Path) -> Result<(), String> {
+    remove_inside(container, target, None)
+}
+
 fn remove_named(container: &Path, prefix: &str) {
     let Ok(entries) = std::fs::read_dir(container) else { return };
     for entry in entries.flatten() {
@@ -250,9 +254,74 @@ fn remove_named(container: &Path, prefix: &str) {
     }
 }
 
-fn same_content(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_content(a: &Path, b: &Path) -> bool {
     let size = |p: &Path| std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| m.len());
     size(a).is_some() && size(a) == size(b) && matches!((std::fs::read(a), std::fs::read(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+const MODS: &str = "mods";
+pub(crate) const MODS_ASIDE: &str = "mods-of-";
+
+pub(crate) fn everything_in(base: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    let mut stack = vec![base.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).map_err(|e| at(&dir, e))? {
+            let entry = entry.map_err(|e| at(&dir, e))?;
+            let path = entry.path();
+            if entry.file_type().map_err(|e| at(&path, e))?.is_dir() {
+                stack.push(path);
+            } else {
+                out.push(path.strip_prefix(base).map_err(|e| e.to_string())?.to_path_buf());
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+pub(crate) fn move_new(from: &Path, to: &Path) -> Result<(), String> {
+    if std::fs::symlink_metadata(to).is_ok() {
+        return Err(format!("{} is already there.", to.display()));
+    }
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| at(parent, e))?;
+    }
+    std::fs::rename(from, to).map_err(|e| at(from, e))
+}
+
+pub(crate) fn remove_empty(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            remove_empty(&entry.path());
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
+fn mods_back(engines: &Path, name: &str) {
+    let aside = engines.join(format!("{MODS_ASIDE}{name}"));
+    let dest = engines.join(name);
+    if !aside.is_dir() || !dest.is_dir() {
+        return;
+    }
+    for rel in everything_in(&aside).unwrap_or_default() {
+        let _ = move_new(&aside.join(&rel), &dest.join(MODS).join(&rel));
+    }
+    remove_empty(&aside);
+}
+
+fn mods_aside(engines: &Path, name: &str) -> Result<(), String> {
+    mods_back(engines, name);
+    let mods = engines.join(name).join(MODS);
+    if !mods.is_dir() {
+        return Ok(());
+    }
+    let aside = engines.join(format!("{MODS_ASIDE}{name}"));
+    if aside.exists() {
+        move_new(&aside, &engines.join(format!("{MODS_ASIDE}{name}.{}", stamp())))?;
+    }
+    move_new(&mods, &aside)
 }
 
 const MENU_SETTINGS: &str = "RTX40MFG-UI.ini";
@@ -287,6 +356,7 @@ fn install_in(root: &Path, build: &str, source: &Path) -> Result<PathBuf, String
         return Err(format!("no engine files in {}", source.display()));
     }
     if complete(&dest, build) {
+        mods_back(&engines, &name);
         return repair_files(source, &dest, &files).map(|_| dest);
     }
     std::fs::create_dir_all(&engines).map_err(|e| at(&engines, e))?;
@@ -297,7 +367,8 @@ fn install_in(root: &Path, build: &str, source: &Path) -> Result<PathBuf, String
         let _ = remove_inside(&engines, &temp, None);
         return Err(e);
     }
-    if let Err(e) = remove_inside(&engines, &dest, Some(INSTALLED)) {
+    if let Err(e) = mods_aside(&engines, &name).and_then(|_| remove_inside(&engines, &dest, Some(INSTALLED))) {
+        mods_back(&engines, &name);
         let _ = remove_inside(&engines, &temp, None);
         return Err(e);
     }
@@ -308,6 +379,7 @@ fn install_in(root: &Path, build: &str, source: &Path) -> Result<PathBuf, String
         }
         return Err(at(&dest, e));
     }
+    mods_back(&engines, &name);
     Ok(dest)
 }
 
@@ -541,6 +613,9 @@ fn cleanup_in(root: &Path, build: &str, cache: &str) -> Result<(), String> {
             if entry_name == name || entry_name.starts_with(&temps) {
                 continue;
             }
+            if kind == ENGINES && (entry_name == MODS || entry_name.starts_with(MODS_ASIDE)) {
+                continue;
+            }
             let path = container.join(entry.file_name());
             match std::fs::canonicalize(&path) {
                 Ok(real) if data_real.as_deref().is_some_and(|d| overlaps(d, &real)) || root_real.starts_with(&real) => {
@@ -556,6 +631,11 @@ fn cleanup_in(root: &Path, build: &str, cache: &str) -> Result<(), String> {
                     errors.push(at(&path, e));
                     continue;
                 }
+            }
+            let mods = path.join(MODS);
+            if kind == ENGINES && mods.is_dir() && everything_in(&mods).map_or(true, |all| !all.is_empty()) {
+                errors.push(format!("kept {}: there are mods in it", path.display()));
+                continue;
             }
             let first = if kind == ENGINES { Some(INSTALLED) } else { None };
             if let Err(e) = remove_inside(&container, &path, first) {
@@ -907,6 +987,45 @@ mod tests {
         assert!(started_file(&root, "two").is_file());
         assert_eq!(names(&root.join(ENGINES)), vec!["two".to_string()]);
         assert_eq!(names(&root.join(CACHES)), vec!["two".to_string()]);
+    }
+
+    #[test]
+    fn cleanup_keeps_the_mods_of_the_player() {
+        let t = Temp::new("ownmods");
+        let root = t.path().join("root");
+        let source = engine_source(&t);
+        for build in ["one", "two", "three"] {
+            install_in(&root, build, &source).unwrap();
+        }
+        put(&root.join(ENGINES).join("mods").join("sub").join("own.asi"), "own");
+        put(&engine_in(&root, "one").join("mods").join("other.asi"), "other");
+        std::fs::create_dir_all(engine_in(&root, "two").join("mods").join("empty")).unwrap();
+        mark_started_in(&root, "three").unwrap();
+        assert!(cleanup_in(&root, "three", "three").is_err());
+        assert_eq!(names(&root.join(ENGINES)), vec!["mods".to_string(), "one".to_string(), "three".to_string()]);
+        assert_eq!(read(&root.join(ENGINES).join("mods").join("sub").join("own.asi")), "own");
+        assert_eq!(read(&engine_in(&root, "one").join("mods").join("other.asi")), "other");
+    }
+
+    #[test]
+    fn unpacking_an_engine_again_keeps_its_mods() {
+        let t = Temp::new("modsstay");
+        let root = t.path().join("root");
+        let source = engine_source(&t);
+        let mods = engine_in(&root, "one").join("mods");
+        put(&mods.join("sub").join("a.json"), "first");
+        install_in(&root, "one", &source).unwrap();
+        assert_eq!(read(&mods.join("sub").join("a.json")), "first");
+        std::fs::remove_file(engine_in(&root, "one").join(INSTALLED)).unwrap();
+        install_in(&root, "one", &source).unwrap();
+        assert_eq!(read(&mods.join("sub").join("a.json")), "first");
+        assert_eq!(names(&root.join(ENGINES)), vec!["one".to_string()]);
+
+        let aside = root.join(ENGINES).join("mods-of-one");
+        std::fs::rename(&mods, &aside).unwrap();
+        install_in(&root, "one", &source).unwrap();
+        assert_eq!(read(&mods.join("sub").join("a.json")), "first");
+        assert!(!aside.exists());
     }
 
     #[test]

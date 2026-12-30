@@ -740,7 +740,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let wanted = crate::dlssfg::asked_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
-    let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
+    let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0 && crate::dlssfg::calm_for_makers());
     let previous_sizes = state.previous_sizes.take();
     if frame == 0 {
         if wanted != 0 {

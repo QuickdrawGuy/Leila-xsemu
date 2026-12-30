@@ -129,6 +129,9 @@ pub(crate) fn identity() -> [u8; 32] {
     for swap in in_place_asked() {
         hash.update(swap.folder.as_bytes());
     }
+    for set in sets_asked() {
+        hash.update(set.folder.as_bytes());
+    }
     match FOLDER.get() {
         None => {
             hash.update(b"unopened");
@@ -172,6 +175,7 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
     .chain(gi::steady_folders(gi::steady()).iter().copied())
     .chain(["sun-alpha", "sun-alpha/heap-2097152"].into_iter().filter(|_| sun_alpha().any()))
     .chain(in_place_asked().iter().flat_map(|swap| [swap.folder, swap.wide]))
+    .chain(sets_asked().iter().flat_map(|set| set.folders.iter().copied()))
     {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
@@ -350,6 +354,45 @@ const LAMP_TILES: InPlace = InPlace {
 fn in_place_asked() -> &'static [InPlace] {
     static ASKED: OnceLock<Vec<InPlace>> = OnceLock::new();
     ASKED.get_or_init(|| [LOCAL_AVERAGE, LAMP_TILES].into_iter().filter(|swap| env_on(swap.switch)).collect())
+}
+
+struct Set {
+    folder: &'static str,
+    folders: &'static [&'static str],
+    programs: &'static [&'static str],
+}
+
+const GUARDS_OFF: Set = Set {
+    folder: "light-guards-off",
+    folders: &[
+        "light-guards-off",
+        "light-guards-off/heap-2097152",
+        "light-guards-off/gi-v1",
+        "light-guards-off/gi-raw-v1",
+        "light-guards-off/gi-steady",
+        "light-guards-off/gi-steady/gi-v1",
+        "light-guards-off/gi-steady/gi-raw-v1",
+    ],
+    programs: &["2dc364df5d3278b8", "34fb51b8a0312e82", "6318f669e4f17d65", "7c649c422f6208e4", "940c2635dc1312f4"],
+};
+
+const REFLECTION_NOISE: Set = Set {
+    folder: "reflection-noise",
+    folders: &["reflection-noise", "reflection-noise/gi-v1", "reflection-noise/gi-raw-v1"],
+    programs: &["f0c91b4d2578f5bf"],
+};
+
+fn sets_asked() -> &'static [&'static Set] {
+    static ASKED: OnceLock<Vec<&'static Set>> = OnceLock::new();
+    ASKED.get_or_init(|| {
+        [
+            (&GUARDS_OFF, leila_core::switch::off("LEILA_LIGHT_GUARDS")),
+            (&REFLECTION_NOISE, leila_core::switch::on("LEILA_REFLECTION_NOISE")),
+        ]
+        .into_iter()
+        .filter_map(|(set, on)| on.then_some(set))
+        .collect()
+    })
 }
 
 const LAMP_BLUR: [&str; 2] = ["b1eb5db361c10621", "c07823591d4c66c0"];
@@ -715,6 +758,7 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
         gi::steady(),
         sun_alpha(),
         in_place_asked(),
+        sets_asked(),
         load_variant,
     );
 }
@@ -729,6 +773,7 @@ fn attach_variants_with(
     steady: bool,
     sun_alpha: SunAlpha,
     in_place: &[InPlace],
+    sets: &[&Set],
     mut load_variant: impl FnMut(&Path, &File, &str, &mut u64) -> Option<File>,
 ) {
     for ((hash, _), file) in files.iter_mut() {
@@ -749,8 +794,16 @@ fn attach_variants_with(
             tracing::warn!(hash = hash.as_str(), "{}=1: no usable builds in {}; the plain one stays", swap.switch, swap.folder);
         }
         let mut light = dir.to_path_buf();
+        if let Some(set) = sets.iter().find(|set| set.programs.contains(&hash.as_str())) {
+            if let Some(own) = load_variant(&dir.join(set.folder).join(&fname), file, set.folder, refused) {
+                *file = own;
+                light.push(set.folder);
+            } else {
+                tracing::warn!(hash = hash.as_str(), "no usable build in {}; the plain one stays", set.folder);
+            }
+        }
         if steady {
-            if let Some(long) = load_variant(&dir.join(gi::STEADY).join(&fname), file, "steady GI", refused) {
+            if let Some(long) = load_variant(&light.join(gi::STEADY).join(&fname), file, "steady GI", refused) {
                 *file = long;
                 light.push(gi::STEADY);
             } else if fname == "34fb51b8a0312e82.compute.dxil" {
@@ -1838,7 +1891,7 @@ mod tests {
             let key = ("34fb51b8a0312e82".to_owned(), "compute");
             let mut files = HashMap::from([(key.clone(), plain(dir.join(name)))]);
             let mut asked = Vec::new();
-            attach_variants_with(dir, &mut files, &mut 0, false, false, steady, SunAlpha { traced: false, distant: false }, &[], |path, _, _, _| {
+            attach_variants_with(dir, &mut files, &mut 0, false, false, steady, SunAlpha { traced: false, distant: false }, &[], &[], |path, _, _, _| {
                 asked.push(path.to_path_buf());
                 (path == dir.join(gi::STEADY).join(name)).then(|| plain(path.to_path_buf()))
             });
@@ -1890,7 +1943,7 @@ mod tests {
                 (sun || path.starts_with(dir.join("rt-rebuild"))).then(|| plain(path))
             };
             let wanted = SunAlpha { traced: wants_traced, distant: wants_distant };
-            attach_variants_with(&dir, &mut files, &mut 0, false, true, false, wanted, &[], load);
+            attach_variants_with(&dir, &mut files, &mut 0, false, true, false, wanted, &[], &[], load);
             assert_eq!(asked.len(), 2 * (usize::from(wants_traced) + usize::from(wants_distant)));
             for (hash, on) in [(traced, wants_traced), (distant, wants_distant)] {
                 let file = files.get_mut(&(hash.to_owned(), "compute")).unwrap();
@@ -1955,7 +2008,7 @@ mod tests {
                 (!none).then(|| plain(path))
             };
             let sun = SunAlpha { traced: false, distant: false };
-            attach_variants_with(&dir, &mut files, &mut 0, false, true, false, sun, if on { &swaps } else { &[] }, load);
+            attach_variants_with(&dir, &mut files, &mut 0, false, true, false, sun, if on { &swaps } else { &[] }, &[], load);
             assert_eq!(asked, if on { 4 } else { 0 });
             for hash in [programs[0], programs[1], other] {
                 let file = &files[&(hash.to_owned(), "compute")];

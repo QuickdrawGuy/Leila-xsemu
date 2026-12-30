@@ -35,6 +35,7 @@ export const enhancements = {
     rawReflections: ["Full-detail reflections (max ray tracing)", "Sharper reflections, but the game runs clearly slower and uses more graphics memory. Best on cards with 10 GB or more. Turns on DLSS Ray Reconstruction too."],
     frameWarp: ["NVIDIA Reflex 2 (Frame Warp)", "Moves the camera just before the picture shows so turning feels quicker, though edges can bend a little."],
     rayRegen: ["AMD FSR Ray Regeneration", "Removes grain from ray-traced reflections on Radeon RX 9000 cards."],
+    smoothReflections: ["Smoother reflections", "Less grain in reflections on wet roads and other smooth ground while you move. Costs a little speed. Not used with Ray Reconstruction."],
     foveation: ["Foveated rendering (softer screen edges)", "Saves work by softening the far sides of very wide screens while the centre stays sharp."],
   },
 };

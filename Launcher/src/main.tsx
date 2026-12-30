@@ -6,6 +6,7 @@ import { setLanguage, useLanguage } from "./text/say";
 import "./styles.css";
 import "./themes.css";
 import "./important.css";
+import "./workshop.css";
 
 function Spoken() {
   useLanguage();

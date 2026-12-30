@@ -24,19 +24,29 @@ enum Asked {
 
 fn asked_of(value: Option<&str>) -> Asked {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("1" | "on" | "true" | "yes") => Asked::On,
+        Some("0" | "off" | "false" | "no") => Asked::Off,
         Some("log") => Asked::Log,
-        _ => Asked::Off,
+        _ => Asked::On,
     }
 }
 
 fn asked() -> Asked {
     static ASKED: OnceLock<Asked> = OnceLock::new();
     *ASKED.get_or_init(|| {
-        let asked = asked_of(std::env::var("LEILA_CARD_ROOM").ok().as_deref());
+        let value = std::env::var("LEILA_CARD_ROOM").ok();
+        let asked = if cfg!(test) && value.is_none() { Asked::Off } else { asked_of(value.as_deref()) };
         tracing::info!(?asked, "card memory: free space inside heaps goes back to the system while the card is over its target (LEILA_CARD_ROOM)");
         asked
     })
+}
+
+pub(crate) fn part(name: &str) -> Option<bool> {
+    let value = std::env::var_os(name)?;
+    (!value.to_string_lossy().trim().is_empty()).then(|| leila_core::switch::on(name))
+}
+
+pub(crate) fn wanted() -> bool {
+    asked() == Asked::On
 }
 
 pub(crate) fn says() -> bool {
@@ -44,7 +54,7 @@ pub(crate) fn says() -> bool {
 }
 
 pub(crate) fn on() -> bool {
-    asked() == Asked::On && crate::evict::pages()
+    wanted() && crate::evict::pages()
 }
 
 static SHORT: AtomicBool = AtomicBool::new(false);
@@ -64,17 +74,21 @@ fn buffer_heap_for(size: u64, physical: u64, short: bool) -> u64 {
 }
 
 pub(crate) fn stays(device: &ID3D12Device, heap: &ID3D12Heap) {
+    if ranked() {
+        crate::residency::rank_with_targets(device, heap);
+    }
+}
+
+pub(crate) fn ranked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     let asked = *ON.get_or_init(|| {
         let on = leila_core::switch::on("LEILA_CARD_STAYS");
         if on {
-            tracing::info!("card memory: the title's graphics heap and the pool's targets are ranked with render targets (LEILA_CARD_STAYS=1)");
+            tracing::info!("card memory: the title's graphics heap, the pool's targets and those made alone have one high rank (LEILA_CARD_STAYS=1)");
         }
         on
     });
-    if asked && crate::evict::pages() {
-        crate::residency::rank_with_targets(device, heap);
-    }
+    asked && crate::evict::pages()
 }
 
 fn still_short(last_over: u64, now: u64) -> bool {
@@ -82,6 +96,7 @@ fn still_short(last_over: u64, now: u64) -> bool {
 }
 
 pub(crate) fn tick() {
+    crate::residency::sweep_idle();
     if !on() {
         return;
     }
@@ -99,13 +114,20 @@ pub(crate) fn given(bytes: u64) {
     GIVEN[1].fetch_add(bytes, Relaxed);
 }
 
+static PIPELINES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn pipeline_used() {
+    PIPELINES.fetch_add(1, Relaxed);
+}
+
 static MOST_USED: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn second() {
+    crate::cardmem::reserve::second();
     static LAST: AtomicU64 = AtomicU64::new(0);
     let says = says();
     let over = crate::cardmem::over_target();
-    if !(short() || over) {
+    if !(short() || over || crate::cardpack::buffers()) {
         return;
     }
     let now = crate::host::now_ms().max(1);
@@ -171,10 +193,12 @@ fn account(own: [u64; 4], over: bool) -> String {
         .map(|(p, b)| format!("{} {}", p.name(), b >> 20))
         .collect::<Vec<_>>()
         .join(", ");
+    let [dropped, again] = crate::mips::levels_dropped();
     format!(
         "card room: {} MB in use of a budget of {} ({} at most so far{}); texture heaps {} MB, free in them {}; buffer heaps \
-         {} MB, free in them {}; in use, MB: {pools}; render targets placed and alive {}; in no pool {}; given back since the \
-         start: {} buffer heaps, {} MB, and {} texture heaps moved out of",
+         {} MB, free in them {}; in use, MB: {pools}; render targets placed and alive {}; in no pool {}, pipelines used so far {}; given \
+         back since the start: {} buffer heaps, {} MB, and {} texture heaps moved out of; texture levels the title let go \
+         {dropped}, asked for again within {} s {again}",
         used >> 20,
         budget >> 20,
         most >> 20,
@@ -185,14 +209,23 @@ fn account(own: [u64; 4], over: bool) -> String {
         buffer_heaps.saturating_sub(buffers) >> 20,
         crate::hostmem::placed_targets() >> 20,
         (used as i64 - named as i64) >> 20,
+        PIPELINES.load(Relaxed),
         GIVEN[0].load(Relaxed),
         GIVEN[1].load(Relaxed) >> 20,
         crate::mips::compact::emptied(),
+        crate::mips::AGAIN_MS / 1000,
     )
 }
 
 fn instance(pid: u32, (high, low): (u32, u32)) -> String {
     format!("\\GPU Process Memory(pid_{pid}_luid_0x{high:08X}_0x{low:08X}_phys_0)")
+}
+
+pub(crate) fn where_it_lies(host: &crate::host::Host) -> Option<[u64; 2]> {
+    let shared = host.video_memory_groups()?[1][1];
+    let luid = unsafe { host.device.GetAdapterLuid() };
+    let [card, pc] = resident((luid.HighPart as u32, luid.LowPart))?;
+    Some([card, pc.saturating_sub(shared)])
 }
 
 fn resident(luid: (u32, u32)) -> Option<[u64; 2]> {
@@ -248,8 +281,8 @@ mod tests {
 
     #[test]
     fn the_log_alone_changes_nothing() {
-        assert_eq!([None, Some("0"), Some("off"), Some("what")].map(asked_of), [Asked::Off; 4]);
-        assert_eq!([Some(" LOG "), Some("1"), Some("on")].map(asked_of), [Asked::Log, Asked::On, Asked::On]);
+        assert_eq!([None, Some(""), Some("1"), Some("on"), Some("what")].map(asked_of), [Asked::On; 5]);
+        assert_eq!([Some(" LOG "), Some("0"), Some("Off")].map(asked_of), [Asked::Log, Asked::Off, Asked::Off]);
         assert!(!says() && !on() && !short());
     }
 

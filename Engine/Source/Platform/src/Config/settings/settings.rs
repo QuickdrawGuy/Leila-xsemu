@@ -29,12 +29,34 @@ struct Opt {
     wanted: Pick,
     running: Pick,
     queued: Option<Pick>,
+    kept: bool,
     title: Option<f64>,
     env: Option<(String, f64)>,
     host: Option<f64>,
 }
 
+const NO_ROOM: &str = "the graphics card is almost full";
+
 impl Opt {
+    fn when_with(&self, live: bool, fits: impl FnOnce() -> bool) -> When {
+        match self.when_free(live) {
+            When::Reset if self.queued.is_none() && ((self.kept && self.wanted != self.running) || !fits()) => {
+                When::Start(NO_ROOM)
+            }
+            w => w,
+        }
+    }
+
+    fn when(&self, live: bool) -> When {
+        self.when_with(live, || self.lowers(self.wanted) || leila_gpu::afterreset::fits())
+    }
+
+    fn lowers(&self, to: Pick) -> bool {
+        let value = |pick: Pick| pick.map(|i| self.def.choices[i].value).or(self.title);
+        let (Some(to), Some(now)) = (value(to), value(self.running)) else { return false };
+        if self.def.key == "decoration_texture_shift" { to > now } else { to < now }
+    }
+
     fn written(&self) -> Option<f64> {
         if self.def.key == "reflection_quality" && crate::rr_boot::armed() {
             return Some(3.0);
@@ -55,7 +77,7 @@ impl Opt {
         }
     }
 
-    fn when(&self, live: bool) -> When {
+    fn when_free(&self, live: bool) -> When {
         if rt_safe_levels() {
             if self.def.key == "rt_local_shadows" && rt_local_booted_off() {
                 return When::Start("started off: their pool is made once, at boot");
@@ -602,7 +624,7 @@ fn env_with(s: &Setting, var: &str, lookup: &dyn Fn(&str) -> Option<String>) -> 
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::NvapiCvv | Target::Foveation | Target::FsrRayRegeneration | Target::RayReconstruction | Target::FrameWarp => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NvapiCvv | Target::Foveation | Target::FsrRayRegeneration | Target::SmoothReflections | Target::RayReconstruction | Target::FrameWarp => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             "native" if s.target == Target::FrameWarp => Some(2.0),
@@ -719,6 +741,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NvapiCvv => leila_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FsrRayRegeneration => leila_gpu::ray_regen::ask(value.is_some_and(|v| v >= 0.5)),
+        Target::SmoothReflections => leila_gpu::smooth_reflections::ask(value.is_some_and(|v| v >= 0.5)),
         Target::Language => {
             const LANG_TAGS: [&str; 12] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it", "pt-PT"];
@@ -827,6 +850,7 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => leila_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => leila_gpu::nvapi::status(),
         Target::FsrRayRegeneration => leila_gpu::ray_regen::status(),
+        Target::SmoothReflections => leila_gpu::smooth_reflections::status().map(|key| leila_core::i18n::text(key).to_owned()).unwrap_or_default(),
         Target::CrowdDensity => crate::population::status(crate::population::Who::People),
         Target::TrafficDensity => crate::population::status(crate::population::Who::Vehicles),
         Target::Language
@@ -863,7 +887,7 @@ fn why_not_by_card(key: &str, dlss: bool, nvidia: bool) -> Option<&'static str> 
     }
 }
 
-pub use extra::{env_chooses, launchers_own, set_by_menu, shader_heap_is};
+pub use extra::{env_chooses, launchers_own, looks_with, set_by_menu, shader_heap_is};
 
 fn menu_path(settings: &Path) -> PathBuf {
     settings.with_file_name("menu_style.ini")
@@ -1224,6 +1248,7 @@ fn load_file(path: PathBuf) {
             wanted: None,
             running: None,
             queued: None,
+            kept: false,
             title: None,
             env: env(def),
             host: None,
@@ -1635,6 +1660,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::FsrRayRegeneration
+            | Target::SmoothReflections
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -1691,6 +1717,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::FsrRayRegeneration
+            | Target::SmoothReflections
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -1819,6 +1846,10 @@ pub unsafe fn asking(manager: usize) {
     crate::rtultra::frame();
 }
 
+fn held_back(o: &Opt, rested: bool) -> bool {
+    !rested && o.queued.is_some() && o.def.when == When::Reset
+}
+
 unsafe fn hand_over(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
@@ -1852,7 +1883,13 @@ unsafe fn hand_over(manager: usize) {
     unsafe { draw_scale_out(block) };
     let mut given = Vec::new();
     let safe = SafeLimits::from_env();
+    let rested = leila_gpu::afterreset::rested();
+    let mut waits = false;
     for o in &mut s.opts {
+        if held_back(o, rested) {
+            waits = true;
+            continue;
+        }
         let Some(pick) = o.queued.take() else {
             continue;
         };
@@ -1883,7 +1920,7 @@ unsafe fn hand_over(manager: usize) {
         }
     }
     unsafe { draw_scale_in(block, &s.opts) };
-    QUEUED.store(false, Ordering::Release);
+    QUEUED.store(waits, Ordering::Release);
     drop(guard);
     if given.is_empty() {
         if flipping {
@@ -1936,6 +1973,46 @@ mod tests {
         get, held_value, is_auto_resolution, legacy_ui_size, lod_hold, lod_say, menu, note_lod, parse, put,
         rr_hit_guide, rt_default_with, state,
     };
+
+    fn reset_option(wanted: Pick) -> Opt {
+        let def = SETTINGS.iter().find(|s| s.key == "water_quality").filter(|s| s.when == When::Reset);
+        let def = def.or_else(|| SETTINGS.iter().find(|s| s.when == When::Reset && s.target.in_block())).expect("one is there");
+        Opt { def, wanted, running: None, queued: None, kept: false, title: None, env: None, host: None }
+    }
+
+    #[test]
+    fn a_frame_reset_without_room_waits_for_the_next_start() {
+        let mut o = reset_option(Some(0));
+        assert_eq!(o.when_with(true, || true), When::Reset);
+        assert_eq!(o.when_with(true, || false), When::Start(super::NO_ROOM));
+        o.kept = true;
+        assert_eq!(o.when_with(true, || true), When::Start(super::NO_ROOM));
+        o.running = Some(o.def.choices.len() - 1);
+        let rising = o.def.choices[0].value < o.def.choices[o.def.choices.len() - 1].value;
+        assert!(rising && o.lowers(Some(0)) && !o.lowers(o.running));
+        (o.running, o.title) = (Some(0), Some(-1.0));
+        assert!(!o.lowers(Some(1)) && o.lowers(None));
+        (o.running, o.title) = (None, None);
+        assert!(!o.lowers(Some(0)), "nothing is known of the title's own");
+        o.wanted = None;
+        assert_eq!(o.when_with(true, || true), When::Reset);
+        (o.kept, o.queued) = (false, Some(Some(0)));
+        assert_eq!(o.when_with(true, || false), When::Reset);
+        o.def = SETTINGS.iter().find(|s| s.when == When::Now && s.target.in_block()).expect("one is there");
+        o.queued = None;
+        assert_eq!(o.when_with(true, || panic!("asked")), When::Now);
+        assert_ne!(super::file::when_localized(When::Start(super::NO_ROOM)), "");
+    }
+
+    #[test]
+    fn only_changes_that_reset_wait_for_the_last_one() {
+        let mut o = reset_option(Some(0));
+        assert!(!super::held_back(&o, false));
+        o.queued = Some(Some(0));
+        assert!(super::held_back(&o, false) && !super::held_back(&o, true));
+        o.def = SETTINGS.iter().find(|s| s.when == When::Now && s.target.in_block()).expect("one is there");
+        assert!(!super::held_back(&o, false));
+    }
 
     #[test]
     fn alpha_transmission_is_held_at_the_titles_own_unless_freed() {
@@ -2333,6 +2410,7 @@ mod tests {
                     wanted: pick,
                     running: pick,
                     queued: None,
+                    kept: false,
                     title: None,
                     env: None,
                     host: None,
@@ -2404,6 +2482,7 @@ mod tests {
             wanted: None,
             running: None,
             queued: None,
+            kept: false,
             title: None,
             env: None,
             host: None,
@@ -2484,6 +2563,7 @@ mod tests {
             wanted: pick,
             running: pick,
             queued: None,
+            kept: false,
             title: None,
             env: None,
             host: None,
@@ -2513,6 +2593,7 @@ mod tests {
             wanted: None,
             running: None,
             queued: None,
+            kept: false,
             title: None,
             env: None,
             host: None,
@@ -2596,11 +2677,11 @@ mod tests {
             for c in def.choices {
                 assert_eq!(c.text, format!("{}%", (c.value * 100.0).round()), "{key}");
             }
-            let o = Opt { def, wanted: None, running: None, queued: None, title: None, env: None, host: None };
+            let o = Opt { def, wanted: None, running: None, queued: None, kept: false, title: None, env: None, host: None };
             assert_eq!((o.written(), draw_scale(&[o])), (None, 1.0));
         }
         let def = SETTINGS.iter().find(|d| d.key == "draw_scale").unwrap();
-        let half = Opt { def, wanted: Some(0), running: Some(0), queued: None, title: None, env: None, host: None };
+        let half = Opt { def, wanted: Some(0), running: Some(0), queued: None, kept: false, title: None, env: None, host: None };
         assert_eq!(draw_scale(&[half]), 0.5);
     }
 
@@ -2629,6 +2710,7 @@ mod tests {
             wanted: None,
             running: parse(def, text).expect(text),
             queued: None,
+            kept: false,
             title: None,
             env,
             host: None,

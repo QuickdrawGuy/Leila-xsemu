@@ -222,7 +222,7 @@ impl ViewKey {
 }
 
 #[cfg(feature = "diagnostics")]
-struct Bound {
+struct BoundView {
     key: ViewKey,
     ordering: u64,
     stored: Option<u64>,
@@ -232,7 +232,7 @@ struct Bound {
 #[derive(Default)]
 struct Views {
     list: u64,
-    bound: Vec<Bound>,
+    bound: Vec<BoundView>,
     indirect: bool,
     keys: Vec<ViewKey>,
 }
@@ -2710,6 +2710,10 @@ impl State {
         }
     }
 
+    pub(crate) fn bound_objects(&self) -> [This; 3] {
+        [self.pipeline, self.heaps[0], self.heaps[1]].map(|o| o as This)
+    }
+
     pub(crate) fn reset(&mut self, pipeline: This) {
         if !std::mem::take(&mut self.recycled_clean) {
             self.clear();
@@ -4889,7 +4893,7 @@ impl State {
                         b.stored = Some(calls);
                     }
                 }
-                None => bound.push(Bound { key: *k, ordering, stored: stores.then_some(calls) }),
+                None => bound.push(BoundView { key: *k, ordering, stored: stores.then_some(calls) }),
             }
         }
         self.views = views;
@@ -4939,8 +4943,14 @@ impl State {
         stores
     }
 
+    #[cold]
+    pub(crate) fn light_left_out(&self) {
+        crate::lightwaits::dropped(crate::pipeline::first_hash(self.pipeline as This).and_then(crate::lightwaits::of));
+    }
+
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         if crate::pipeline::is_skipped(self.pipeline as This) {
+            self.light_left_out();
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
@@ -4958,6 +4968,7 @@ impl State {
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             crate::pipeline::tell_dropped("dispatch", self.pipeline as This);
+            self.light_left_out();
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             {
@@ -4971,6 +4982,7 @@ impl State {
             return;
         }
         if p.no_rt_skip {
+            crate::lightwaits::dropped(p.light);
             return;
         }
         self.note_hair_tables(p);
@@ -4979,6 +4991,7 @@ impl State {
         list.note_work();
         self.before_reflections(list, p);
         if !self.bind(list, p, true) {
+            crate::lightwaits::dropped(p.light);
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -5007,14 +5020,10 @@ impl State {
             });
             list.note_gpu_work_preserving(preserves);
         }
-        if p.no_rt_barrier {
-            crate::waits::noted(Some(list), crate::waits::By::NoRt);
-            unsafe {
-                list.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }])
-            };
+        crate::lightwaits::ran(p.light, Some([x, y, z]));
+        let light_waits = p.no_rt_barrier || crate::lightwaits::waits(p.light);
+        if light_waits {
+            crate::lightwaits::order(list);
         }
         match group_base(p) {
             _ if crate::ablate::dispatch(p) => {}
@@ -5037,14 +5046,8 @@ impl State {
             self.count_bake(p, [x, y, z]);
         }
         list.note_work();
-        if p.no_rt_barrier {
-            crate::waits::noted(Some(list), crate::waits::By::NoRt);
-            unsafe {
-                list.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }])
-            };
+        if light_waits {
+            crate::lightwaits::order(list);
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -5171,11 +5174,20 @@ impl State {
             && !crate::rrraw::armed()
             && crate::rr::ready();
         let amd = crate::ray_regen::active();
-        if !(rr || amd) {
+        let smooth = !amd && crate::smooth_reflections::active();
+        if !(rr || amd || smooth) {
             return;
         }
-        let Some(pass) = p.stages.iter().find_map(|s| Pass::of(&s.shader.hash)) else { return };
+        let rays = smooth && p.stages.iter().any(|s| crate::smooth_reflections::rays_step(&s.shader.hash));
+        let pass = p.stages.iter().find_map(|s| Pass::of(&s.shader.hash));
+        if pass.is_none() && !rays {
+            return;
+        }
         let Some(&Root::Table(table)) = self.roots_ref(true).get(TABLE) else { return };
+        if rays {
+            crate::smooth_reflections::rays(table);
+        }
+        let Some(pass) = pass else { return };
         if rr {
             let words = self.probe_view_words(true, TABLE as u8, pass.camera(), 0, 51);
             crate::rr::note_view(&words);
@@ -5184,6 +5196,9 @@ impl State {
             }
         }
         if amd && pass == Pass::Spatial && crate::ray_regen::before(list, table) {
+            self.after_foreign(list);
+        }
+        if smooth && pass == Pass::Spatial && crate::smooth_reflections::before(list, table) {
             self.after_foreign(list);
         }
     }
@@ -7765,6 +7780,7 @@ impl State {
             return Prepare::Dropped;
         }
         if p.no_rt_skip {
+            crate::lightwaits::dropped(p.light);
             return Prepare::Ready;
         }
         if kind == DISPATCH {
@@ -7916,14 +7932,10 @@ impl State {
         } else {
             None
         };
-        if p.no_rt_barrier {
-            crate::waits::noted(Some(list), crate::waits::By::NoRt);
-            unsafe {
-                list.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
-            }
+        crate::lightwaits::ran(p.light, None);
+        let light_waits = p.no_rt_barrier || crate::lightwaits::waits(p.light);
+        if light_waits {
+            crate::lightwaits::order(list);
         }
         list.note_work();
         let left_out = if kind == DISPATCH { crate::ablate::dispatch(p) } else { self.draw_left_out(list) };
@@ -7971,14 +7983,8 @@ impl State {
                 crate::gapcount::other_work(list);
             }
         }
-        if p.no_rt_barrier {
-            crate::waits::noted(Some(list), crate::waits::By::NoRt);
-            unsafe {
-                list.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
-            }
+        if light_waits {
+            crate::lightwaits::order(list);
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);

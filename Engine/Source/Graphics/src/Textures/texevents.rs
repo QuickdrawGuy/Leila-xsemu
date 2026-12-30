@@ -2352,7 +2352,7 @@ pub(crate) fn due() -> Vec<u64> {
 static LINGER: Mutex<Vec<(u64, u64, u64, Arc<Hosted>)>> = Mutex::new(Vec::new());
 static LINGERING: AtomicU64 = AtomicU64::new(0);
 
-const LINGER_FRAMES: u64 = 2;
+pub(crate) const LINGER_FRAMES: u64 = 2;
 
 pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
     add(LINGER_BEGUN, 1);

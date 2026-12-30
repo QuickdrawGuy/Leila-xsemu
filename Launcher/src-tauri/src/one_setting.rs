@@ -244,7 +244,7 @@ const SHARED: &[Shared] = &[
     extra("menu_edges", &[("1", &["menu-edges"])]),
     extra("single_bars", &[("1", &["single-bars"])]),
     extra("small_text", &[("1", &["small-text"])]),
-    extra("memory_back", &[("1", &["memory-back"])]),
+    fix("memory_back", "LEILA_CARD_ROOM"),
     extra("memory_ease", &[("1", &["memory-ease"])]),
     extra("whole_world", &[("1", &["whole-world"])]),
     fix("depth_of_field", "LEILA_DOF"),
@@ -833,6 +833,7 @@ fn kept_off(row: &Shared) -> Option<(&'static str, &'static str)> {
     Some(match row.key {
         "depth_of_field" => ("LEILA_DOF", "1"),
         "light_shapes" => ("LEILA_MESH_LEAN", "1"),
+        "memory_back" => ("LEILA_CARD_ROOM", "1"),
         "straight_to_card" => (CARD_WAY, "auto"),
         "dlss_model" => ("LEILA_DLSS_PRESET", "0"),
         "hdr" => ("LEILA_HDR", "0"),

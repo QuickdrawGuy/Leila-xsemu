@@ -1,6 +1,8 @@
 use serde::Serialize;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::config::Options;
 
@@ -38,7 +40,7 @@ const OWN_EXTRAS: &[&str] = &["seasons", "changing-weather", "memory-back", "mem
 fn keep_own(mut theirs: Options, mine: &Options) -> Options {
     theirs.graphics.extras.retain(|id| !OWN_EXTRAS.contains(&id.as_str()));
     theirs.graphics.extras.extend(mine.graphics.extras.iter().filter(|id| OWN_EXTRAS.contains(&id.as_str())).cloned());
-    for switch in ["LEILA_MESH_LEAN", "LEILA_CARD_WINDOW", "LEILA_HEAP_DIRECT"] {
+    for switch in ["LEILA_MESH_LEAN", "LEILA_CARD_WINDOW", "LEILA_HEAP_DIRECT", "LEILA_CARD_ROOM"] {
         theirs.fixes.remove(switch);
         theirs.fixes.extend(mine.fixes.get(switch).map(|on| (switch.to_string(), *on)));
     }
@@ -60,7 +62,7 @@ pub(crate) const SAVES_FILES_MAX: usize = 20_000;
 const SAVE_MARK: &str = "leila-saves.txt";
 const KEEP_BACKUPS: usize = 30;
 const LAST_BACKUP: &str = "saves-last.txt";
-const EXCLUDED: &[&str] = &["graphics_card", "cores_fit", "light_shapes", "straight_to_card", "weather", "memory_back", "memory_ease", "whole_world", "kept_textures", "card_uploads", "upload_order", "storage_held", "lists_ahead", "late_unmap", "volume_alias", "card_tables", "async_compute", "fg_own_queue", "native_draws", "compare", "hdr", "hdr_brightness", "display_mode", "fg_backend", "resolution", "upscaler", "stream_budget", "card_budget", "pipeline_cache_dir", "dstorage_cache_dir", "cache_dir", "data_dir"];
+const EXCLUDED: &[&str] = &["graphics_card", "cores_fit", "light_shapes", "straight_to_card", "weather", "memory_back", "memory_ease", "whole_world", "kept_textures", "card_uploads", "upload_order", "card_pack", "pc_memory", "reset_clean", "save_beside", "texture_scale", "shadow_detail", "card_pace", "menu_rate", "volume", "mute_background", "sound_device", "warp_smooth", "fg_wake", "storage_held", "lists_ahead", "late_unmap", "volume_alias", "card_tables", "async_compute", "fg_own_queue", "native_draws", "compare", "hdr", "hdr_brightness", "display_mode", "fg_backend", "resolution", "upscaler", "stream_budget", "card_budget", "pipeline_cache_dir", "dstorage_cache_dir", "cache_dir", "data_dir"];
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -553,11 +555,98 @@ pub(crate) fn write_save(path: &Path, bytes: &[u8], time: u64) -> Result<(), Str
     Ok(())
 }
 
+const OLD: &str = "saves.old-";
+const HELD: &str = "Another program is using your saves, so nothing was changed. A virus scanner or OneDrive may be working on them. Wait a moment, then try again.";
+static SWAP: Mutex<()> = Mutex::new(());
+static LEFT: Mutex<Left> = Mutex::new(Left::Nothing);
+
+#[derive(Clone, Copy)]
+pub(crate) struct Patience {
+    pub ahead: Duration,
+    pub back: Duration,
+}
+
+pub(crate) const PATIENCE: Patience = Patience { ahead: Duration::from_secs(3), back: Duration::from_secs(15) };
+
+fn held(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+
+pub(crate) fn move_patiently(from: &Path, to: &Path, limit: Duration) -> std::io::Result<()> {
+    let began = Instant::now();
+    let mut wait = Duration::from_millis(50);
+    loop {
+        let left = limit.saturating_sub(began.elapsed());
+        match std::fs::rename(from, to) {
+            Err(e) if held(&e) && !left.is_zero() && !to.exists() => std::thread::sleep(wait.min(left)),
+            done => return done,
+        }
+        wait = (wait * 2).min(Duration::from_millis(500));
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Left {
+    #[default]
+    Nothing,
+    Back,
+    Held(PathBuf),
+    Several(Vec<PathBuf>),
+}
+
+fn left_over(title: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(title) else { return Vec::new() };
+    let mut out: Vec<PathBuf> =
+        entries.flatten().filter(|e| e.file_name().to_string_lossy().starts_with(OLD) && e.path().is_dir()).map(|e| e.path()).collect();
+    out.sort();
+    out
+}
+
+fn put_back(title: &Path, limit: Duration) -> Left {
+    let saves = title.join("saves");
+    if !matches!(saves.try_exists(), Ok(false)) {
+        return Left::Nothing;
+    }
+    let mut old = left_over(title);
+    match old.len() {
+        0 => Left::Nothing,
+        1 if move_patiently(&old[0], &saves, limit).is_ok() => Left::Back,
+        1 => Left::Held(old.remove(0)),
+        _ => Left::Several(old),
+    }
+}
+
+pub fn restore_left(data: &Path) -> Left {
+    let _one = SWAP.lock().unwrap_or_else(|e| e.into_inner());
+    let found = title_dir(data).map_or(Left::Nothing, |title| put_back(&title, PATIENCE.ahead));
+    let mut told = LEFT.lock().unwrap_or_else(|e| e.into_inner());
+    if found != Left::Nothing || *told != Left::Back {
+        *told = found.clone();
+    }
+    found
+}
+
+pub fn left() -> Left {
+    LEFT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub fn left_text(old: &Path) -> String {
+    format!("Your saves are safe, but another program is using them, so Leila could not put them back yet. They are in {}. Close other programs or restart Windows, then try again.", old.display())
+}
+
 pub(crate) fn replace_saves(data: &Path, fill: impl FnOnce(&Path) -> Result<usize, String>) -> Result<Outcome, String> {
+    replace_with(data, PATIENCE, fill)
+}
+
+fn replace_with(data: &Path, patience: Patience, fill: impl FnOnce(&Path) -> Result<usize, String>) -> Result<Outcome, String> {
+    let _one = SWAP.lock().unwrap_or_else(|e| e.into_inner());
     let title = title_dir(data).or_else(|_| {
         let d = data.join("7952987A");
         std::fs::create_dir_all(&d).map(|_| d).map_err(|e| e.to_string())
     })?;
+    if let Left::Held(old) = put_back(&title, patience.ahead) {
+        return Err(left_text(&old));
+    }
     let saves = title.join("saves");
     let backups = title.join("backups");
     std::fs::create_dir_all(&backups).map_err(|e| e.to_string())?;
@@ -580,15 +669,20 @@ pub(crate) fn replace_saves(data: &Path, fill: impl FnOnce(&Path) -> Result<usiz
             return Err(e);
         }
     };
-    let old = title.join(format!("saves.old-{token}"));
+    let why = |e: std::io::Error| if held(&e) { HELD.to_string() } else { format!("Your saves were not changed. {e}") };
+    let old = title.join(format!("{OLD}{token}"));
     if saves.exists() {
-        std::fs::rename(&saves, &old).map_err(|e| e.to_string())?;
-    }
-    if let Err(e) = std::fs::rename(&incoming, &saves) {
-        if old.exists() {
-            let _ = std::fs::rename(&old, &saves);
+        if let Err(e) = move_patiently(&saves, &old, patience.ahead) {
+            let _ = std::fs::remove_dir_all(&incoming);
+            return Err(why(e));
         }
-        return Err(e.to_string());
+    }
+    if let Err(e) = move_patiently(&incoming, &saves, patience.ahead) {
+        if old.exists() && move_patiently(&old, &saves, patience.back).is_err() {
+            return Err(format!("Another program is using your saves. They are safe in {}. Leila puts them back when it starts again.", old.display()));
+        }
+        let _ = std::fs::remove_dir_all(&incoming);
+        return Err(why(e));
     }
     if old.exists() && !keep_old {
         let _ = std::fs::remove_dir_all(&old);
@@ -790,5 +884,104 @@ mod tests {
         assert!(import_saves(&data, &bad).is_err());
         assert_eq!(std::fs::read(v.join("0")).unwrap(), b"one");
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    fn hold(file: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(0).open(file).unwrap()
+    }
+
+    fn names(title: &Path) -> Vec<String> {
+        let mut out: Vec<String> = std::fs::read_dir(title).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("saves")).collect();
+        out.sort();
+        out
+    }
+
+    fn slot(title: &Path) -> PathBuf {
+        let dir = title.join("saves");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("slot"), b"mine").unwrap();
+        dir.join("slot")
+    }
+
+    fn theirs(dir: &Path) -> Result<usize, String> {
+        std::fs::write(dir.join("slot"), b"theirs").map(|_| 1).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn saves_that_are_in_use_for_a_moment_are_waited_for() {
+        let data = temp("held-short");
+        let title = data.join("7952987A");
+        let slot = slot(&title);
+        let held = hold(&slot);
+        let free = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            drop(held);
+        });
+        std::fs::create_dir_all(title.join("saves.other")).unwrap();
+        let began = Instant::now();
+        move_patiently(&title.join("saves"), &title.join("moved"), PATIENCE.ahead).unwrap();
+        assert!(began.elapsed() >= Duration::from_millis(900));
+        free.join().unwrap();
+        assert_eq!(std::fs::read(title.join("moved/slot")).unwrap(), b"mine");
+        std::fs::rename(title.join("moved"), title.join("saves")).unwrap();
+        replace_with(&data, PATIENCE, theirs).unwrap();
+        assert_eq!(std::fs::read(&slot).unwrap(), b"theirs");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn saves_that_stay_in_use_are_left_as_they_are() {
+        let data = temp("held-long");
+        let title = data.join("7952987A");
+        let slot = slot(&title);
+        let quick = Patience { ahead: Duration::from_millis(200), back: Duration::from_millis(300) };
+        let mut held = None;
+        let error = replace_with(&data, quick, |dir| {
+            held = Some(hold(&slot));
+            theirs(dir)
+        })
+        .err().unwrap();
+        assert_eq!(error, HELD);
+        drop(held.take());
+        assert_eq!((std::fs::read(&slot).unwrap(), names(&title)), (b"mine".to_vec(), vec!["saves".to_string()]));
+
+        let error = replace_with(&data, quick, |dir| {
+            let count = theirs(dir)?;
+            held = Some(hold(&dir.join("slot")));
+            Ok(count)
+        })
+        .err().unwrap();
+        assert_eq!(error, HELD);
+        drop(held.take());
+        assert_eq!(std::fs::read(&slot).unwrap(), b"mine", "the way back worked");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn saves_left_beside_their_place_are_put_back_only_when_it_is_clear() {
+        let data = temp("left");
+        let title = data.join("7952987A");
+        std::fs::create_dir_all(title.join("backups")).unwrap();
+        let quick = Duration::from_millis(200);
+        assert_eq!(put_back(&title, quick), Left::Nothing);
+        slot(&title);
+        let old = title.join("saves.old-1");
+        std::fs::rename(title.join("saves"), &old).unwrap();
+
+        let held = hold(&old.join("slot"));
+        assert_eq!(put_back(&title, quick), Left::Held(old.clone()));
+        assert!(replace_with(&data, Patience { ahead: quick, back: quick }, |_| panic!("nothing may be written")).err().unwrap().contains("saves.old-1"));
+        drop(held);
+        assert_eq!(names(&title), ["saves.old-1"]);
+        assert_eq!(put_back(&title, quick), Left::Back);
+        assert_eq!(std::fs::read(title.join("saves/slot")).unwrap(), b"mine");
+        std::fs::create_dir(title.join("saves.old-0")).unwrap();
+        assert_eq!(put_back(&title, quick), Left::Nothing, "saves in their place are never touched");
+
+        std::fs::rename(title.join("saves"), &old).unwrap();
+        assert_eq!(put_back(&title, quick), Left::Several(vec![title.join("saves.old-0"), old.clone()]));
+        assert_eq!(names(&title), ["saves.old-0", "saves.old-1"]);
+        std::fs::remove_dir_all(data).unwrap();
     }
 }

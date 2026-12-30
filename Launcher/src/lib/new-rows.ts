@@ -1,6 +1,17 @@
 export type NewRow = { row: string; tab: string; text: string; name?: string };
 
 export const NEW_ROWS: NewRow[] = [
+  { row: "Clean picture", tab: "display", text: "Turns off the yellow filter, dark corners, lens flares, heat haze and other screen effects." },
+  { row: "Shadow detail", tab: "graphics", text: "Sharper shadows from the sun. Needs more video memory and costs some speed." },
+  { row: "Sharper textures with an upscaler", tab: "graphics", text: "Loads finer textures when DLSS, FSR or XeSS is on. Needs free video memory." },
+  { row: "Volume", tab: "audio", text: "How loud the game is." },
+  { row: "Sound output", tab: "audio", text: "Where the game's sound plays. If it is unplugged, Windows' own output is used." },
+  { row: "Frame limit in menus", tab: "performance", text: "Keeps your graphics card cool in the start menu and while loading." },
+  { row: "Report a problem", tab: "engine", text: "Makes one file with your settings, the last logs and a check of this PC, and copies it so you can paste it in our Discord." },
+  { row: "Smoother reflections", tab: "enhancements", text: "Less grain in reflections on wet roads and other smooth ground while you move." },
+  { row: "Save in the background (experimental)", tab: "performance", text: "The game goes on while it saves, instead of stopping for a moment." },
+  { row: "Tighter video memory", tab: "performance", text: "Leaves less empty space in your card's memory, so more of it is free for the game." },
+  { row: "Performance preset", tab: "preset", name: "My settings", text: "Brings back the last settings you made yourself." },
   { row: "Added frames", tab: "upscale", text: "Pick 2x to 6x for every kind, with a table that shows what your card can do." },
   { row: "Frame generation", tab: "upscale", text: "Intel XeSS and Leila's own MVFG next to DLSS and FSR." },
   { row: "FSR 4x (experimental)", tab: "upscale", text: "AMD FSR with three added frames, on every card." },
@@ -13,7 +24,6 @@ export const NEW_ROWS: NewRow[] = [
   { row: "Graphics card", tab: "performance", text: "Pick the card on PCs with more than one." },
   { row: "Fit to my processor (experimental)", tab: "performance", text: "For processors with few fast cores." },
   { row: "Native drawing (experimental)", tab: "performance", text: "A more direct way to draw. Off unless you turn it on." },
-  { row: "Uploads straight to the card (experimental)", tab: "performance", text: "One of ten speed parts you can try." },
   { row: "Compare a speed part", tab: "engine", text: "See what a speed part does on your own PC." },
   { row: "Frame rate limit", tab: "performance", text: "More steps, now up to 300." },
   { row: "Aspect ratio", tab: "display", text: "Pick the shape of your screen, with more wide sizes." },

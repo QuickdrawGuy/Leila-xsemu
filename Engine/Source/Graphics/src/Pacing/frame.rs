@@ -234,6 +234,43 @@ fn even_begin(begun: Option<Instant>, now: Instant, interval: Duration) -> Insta
     if now.saturating_duration_since(target) < Duration::from_millis(2) { target } else { now }
 }
 
+static MENU_RATE: AtomicU32 = AtomicU32::new(u32::MAX);
+static IN_MENU: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+static MENU_SHOWN: Mutex<Option<Instant>> = Mutex::new(None);
+
+pub fn tell_menu(there: fn() -> bool) {
+    let _ = IN_MENU.set(there);
+}
+
+pub fn set_menu_rate(rate: u32) {
+    MENU_RATE.store(rate.min(1000), Ordering::Relaxed);
+}
+
+fn menu_rate_from(value: Option<&str>) -> u32 {
+    value.and_then(|v| v.trim().parse::<u32>().ok()).filter(|fps| (10..=1000).contains(fps)).unwrap_or(0)
+}
+
+pub fn menu_rate() -> u32 {
+    match MENU_RATE.load(Ordering::Relaxed) {
+        u32::MAX => {
+            let rate = menu_rate_from(std::env::var("LEILA_MENU_RATE").ok().as_deref());
+            if rate != 0 {
+                tracing::info!(rate, "frame pacing: a limit in the start menu and while loading (LEILA_MENU_RATE)");
+            }
+            let _ = MENU_RATE.compare_exchange(u32::MAX, rate, Ordering::Relaxed, Ordering::Relaxed);
+            MENU_RATE.load(Ordering::Relaxed)
+        }
+        rate => rate,
+    }
+}
+
+fn menu_wait(rate: u32, shown: Option<Instant>, now: Instant, wait: Duration, limit: Duration) -> Duration {
+    if rate == 0 || wait > limit {
+        return wait;
+    }
+    wait.max(even_wait(shown, now, Duration::from_nanos(1_000_000_000 / u64::from(rate))).min(limit))
+}
+
 pub(crate) extern "system" fn wait(
     _: This,
     kind: u32,
@@ -260,6 +297,11 @@ pub(crate) extern "system" fn wait(
         tick -= 1;
         wait = Duration::ZERO;
     }
+    let menu = !origin && limit >= interval && menu_rate() != 0 && IN_MENU.get().is_some_and(|there| there());
+    if menu {
+        let shown = *MENU_SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+        wait = menu_wait(menu_rate(), shown, Instant::now(), wait, limit);
+    }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
         sleep_wait(limit);
@@ -267,6 +309,11 @@ pub(crate) extern "system" fn wait(
     } else {
         sleep_wait(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
+        if menu {
+            let interval = Duration::from_nanos(1_000_000_000 / u64::from(menu_rate().max(1)));
+            let mut shown = MENU_SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+            *shown = Some(even_begin(*shown, Instant::now(), interval));
+        }
         if even {
             let now = Instant::now();
             let mut begun = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
@@ -289,6 +336,7 @@ pub(crate) extern "system" fn wait(
         crate::storagelean::tick();
         crate::texjobs::frame();
         crate::stall::start();
+        crate::hitch::stands(crate::hitch::Role::Submit);
         crate::reflex::submit_begin();
         if !token.is_null() {
             unsafe { token.write(frame) };
@@ -361,6 +409,22 @@ mod tests {
         assert_eq!(target_fps(), 30);
         set_setting_rate(5000);
         assert_eq!(target_fps(), 1000);
+    }
+
+    #[test]
+    fn the_menu_limit_spaces_pictures_and_never_waits_past_the_time_out() {
+        assert_eq!([None, Some("0"), Some("off"), Some("5"), Some(" 60 "), Some("120")].map(menu_rate_from), [0, 0, 0, 0, 60, 120]);
+        let ms = Duration::from_millis;
+        let now = Instant::now() + ms(1_000);
+        let shown = Some(now - ms(4));
+        let short = menu_wait(60, shown, now, ms(1), ms(100));
+        assert!(short > ms(12) && short < ms(13), "{short:?}");
+        assert_eq!(menu_wait(60, shown, now, ms(29), ms(100)), ms(29));
+        assert_eq!(menu_wait(0, shown, now, ms(1), ms(100)), ms(1));
+        assert_eq!(menu_wait(60, None, now, ms(0), ms(100)), ms(0));
+        assert_eq!(menu_wait(60, Some(now - ms(40)), now, ms(0), ms(100)), ms(0));
+        assert_eq!(menu_wait(60, shown, now, ms(1), ms(5)), ms(5));
+        assert_eq!(menu_wait(60, shown, now, ms(9), ms(5)), ms(9));
     }
 
     #[test]

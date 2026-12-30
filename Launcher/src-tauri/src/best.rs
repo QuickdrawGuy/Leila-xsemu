@@ -150,7 +150,7 @@ pub fn recommend(f: &Facts) -> (&'static Preset, String) {
     (preset, format!("Suggested for your PC: {}, because {because}.", preset.name))
 }
 
-fn size(choice: &str, screen: (u32, u32)) -> (u32, u32) {
+pub fn size(choice: &str, screen: (u32, u32)) -> (u32, u32) {
     let text = match choice {
         "auto" if screen.0 == 0 => "1920x1080",
         "auto" => launch::screen_size(screen),
@@ -356,6 +356,15 @@ fn reason(f: &Facts, wish: Wish, card: &str, o: &Options) -> Vec<String> {
     out
 }
 
+pub fn fitted(o: &Options, f: &Facts) -> bool {
+    let text = |o: &Options| serde_json::to_value(o).ok();
+    LADDER.iter().any(|wish| {
+        let mut next = o.clone();
+        fit(f, *wish, &mut next, &mut Saved::default());
+        text(&next) == text(o)
+    })
+}
+
 fn own_picture(cfg: &Config, plans: &[Options]) -> bool {
     let text = |o: &Options| serde_json::to_value(&o.graphics).ok();
     let now = text(&cfg.options);
@@ -403,7 +412,7 @@ pub fn take(cfg: &mut Config, f: &Facts, wish: Wish, options: Options) -> Result
     fit(f, wish, &mut next, &mut saved);
     next.validate()?;
     saved.undo = Some(Box::new(before));
-    presets::choose(cfg, next, saved)
+    presets::choose(cfg, next, saved, f)
 }
 
 pub fn first_answer(cfg: &mut Config, f: &Facts, wish: Option<Wish>, fixes: &[&str]) -> Result<(), String> {

@@ -46,6 +46,9 @@ fn main() {
     replacements();
 }
 
+const SETS: [(&str, &str); 2] =
+    [("light-guards-off", "LEILA_LIGHT_GUARDS_OFF"), ("reflection-noise", "LEILA_REFLECTION_NOISE")];
+
 const STAGES: [(&str, &str); 4] = [("compute", "cs_6_6"), ("pixel", "ps_6_6"), ("vertex", "vs_6_6"), ("mesh", "ms_6_6")];
 
 fn profile(name: &str) -> Option<&'static str> {
@@ -141,6 +144,11 @@ fn compile(
     }
     if to.ancestors().skip(1).take(2).filter_map(Path::file_name).any(|name| name == "lamp-tiles") {
         command.arg("-DLEILA_LAMP_SHADOW_TILES=1");
+    }
+    for (folder, define) in SETS {
+        if to.ancestors().skip(1).take(3).filter_map(Path::file_name).any(|name| name == folder) {
+            command.arg(format!("-D{define}=1"));
+        }
     }
     if sixteen_bit {
         command.arg("-enable-16bit-types");
@@ -281,7 +289,7 @@ fn replacements() {
         let steady = out.join("gi-steady");
         let local_average = source.contains("#ifdef LEILA_LOCAL_SHADOW_AVERAGE");
         let lamp_tiles = source.contains("#ifdef LEILA_LAMP_SHADOW_TILES");
-        let variants: Vec<(PathBuf, Option<u32>, &str, bool, bool)> = [
+        let mut variants: Vec<(PathBuf, Option<u32>, &str, bool, bool)> = [
             (out.clone(), uses_layout.then_some(1_000_000), "-O3", false, false),
         ]
         .into_iter()
@@ -323,6 +331,18 @@ fn replacements() {
         .chain(uses_rt_counts.then(|| (counted.clone(), uses_layout.then_some(1_000_000), "-O3", true, false)))
         .chain((uses_rt_counts && uses_layout).then(|| (counted.join("heap-2097152"), Some(2_097_152), "-O3", true, false)))
         .collect();
+        for (folder, define) in SETS {
+            if source.contains(&format!("#ifdef {define}")) {
+                let own: Vec<_> = variants
+                    .iter()
+                    .map(|(dir, heap, opt, counts, no_rt)| {
+                        let under = dir.strip_prefix(&out).expect("every variant lies under the folder");
+                        (out.join(folder).join(under), *heap, *opt, *counts, *no_rt)
+                    })
+                    .collect();
+                variants.extend(own);
+            }
+        }
         for (dir, heap_size, opt_flag, rt_counts, no_rt) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));

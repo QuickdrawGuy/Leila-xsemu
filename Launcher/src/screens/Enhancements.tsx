@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
 import { RefreshCw } from "lucide-react";
+import { HeavyNote } from "../components/CardFit";
 import { enhancements as t } from "../i18n/en";
 import { api, EnhancementChange, EnhancementPanel, EnhancementPreset, Feature, View } from "../lib/api";
 
-const picture: Feature[] = ["rtQuality", "rayReconstruction", "rawReflections", "rayRegen", "foveation"];
+const picture: Feature[] = ["rtQuality", "rayReconstruction", "rawReflections", "rayRegen", "smoothReflections", "foveation"];
 const tags: Partial<Record<Feature, string>> = {
   rtQuality: t.nvidia, rayReconstruction: t.nvidia, rawReflections: t.nvidia, rayRegen: t.amd, foveation: t.wide,
 };
@@ -45,6 +46,7 @@ export function Enhancements({ view, flush, onChange }: {
           </div>
           <p>{hint}</p>
           {reason && <p className="enhancement-reason">{t.reasons[reason]}</p>}
+          <HeavyNote title={title} />
         </div>
         <button className="toggle" role="switch" aria-label={title} aria-describedby={description}
           aria-checked={checked} disabled={(!!reason && !checked) || checking || !!error}

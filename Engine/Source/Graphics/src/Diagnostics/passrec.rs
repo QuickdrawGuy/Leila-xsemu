@@ -18,6 +18,59 @@ const GIVE_UP: u64 = 120;
 struct Watch {
     prefix: String,
     textures: bool,
+    only: Vec<Only>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Only {
+    Entry(u8, u32),
+    Target(u32),
+    Depth,
+}
+
+const CARS: &str = "7168dd781ca7efb9@1.8,fd8393c7f4e0e3da@1.8,63381c3250b287fa@1.2+1.4+1.6+1.8+1.9+1.11,\
+                    ff6fdf23ce0b9048@1.2+1.4+1.8+1.9+1.11+0.71+0.121,71883e40620a567a@1.16+1.19+0.66+0.86,\
+                    d45b2b89640bf050@r0";
+
+fn only_of(text: &str) -> Option<Vec<Only>> {
+    text.split('+')
+        .map(|one| match one.trim() {
+            "d" => Some(Only::Depth),
+            one => match one.strip_prefix('r') {
+                Some(target) => target.parse().ok().map(Only::Target),
+                None => one.split_once('.').and_then(|(s, e)| Some(Only::Entry(s.parse().ok()?, e.parse().ok()?))),
+            },
+        })
+        .collect()
+}
+
+fn watch_of(list: &str) -> (Vec<Watch>, Vec<String>) {
+    let (mut watch, mut wrong) = (Vec::new(), Vec::new());
+    let list = list.split(',').map(|e| if e.trim() == "cars" { CARS } else { e }).collect::<Vec<_>>().join(",");
+    for entry in list.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        let (named, only) = entry.split_once('@').map_or((entry, Some(Vec::new())), |(n, o)| (n, only_of(o)));
+        let (hash, mode) = named.split_once(':').unwrap_or((named, ""));
+        let hash = hash.trim().trim_start_matches("0x").to_ascii_lowercase();
+        let mode = mode.trim();
+        match only {
+            Some(only)
+                if matches!(hash.len(), 8 | 16)
+                    && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                    && matches!(mode, "" | "c") =>
+            {
+                watch.push(Watch { prefix: hash, textures: mode != "c", only });
+            }
+            _ => wrong.push(entry.to_owned()),
+        }
+    }
+    (watch, wrong)
+}
+
+fn times_of(text: &str) -> Vec<f64> {
+    let mut times: Vec<f64> =
+        text.split(',').filter_map(|t| t.trim().parse().ok()).filter(|t: &f64| t.is_finite() && *t >= 0.0).collect();
+    times.sort_by(f64::total_cmp);
+    times
 }
 
 const RING_FRAMES: usize = 8;
@@ -44,6 +97,8 @@ struct Config {
     chunk: u64,
     backlog: u64,
     session_cap: u64,
+    at: Vec<f64>,
+    frames: u64,
 }
 
 fn var<T: std::str::FromStr>(name: &str, default: T) -> T {
@@ -57,16 +112,12 @@ fn config() -> Option<&'static Config> {
 
 fn read_config() -> Option<Config> {
     let list = std::env::var("LEILA_RECORD").ok()?;
-    let mut watch = Vec::new();
-    for entry in list.split(',').map(str::trim).filter(|e| !e.is_empty()) {
-        let (hash, mode) = entry.split_once(':').unwrap_or((entry, ""));
-        let hash = hash.trim().trim_start_matches("0x").to_ascii_lowercase();
-        let mode = mode.trim();
-        if !matches!(hash.len(), 8 | 16) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) || !matches!(mode, "" | "c") {
-            tracing::warn!("LEILA_RECORD: {entry:?} is not 8 or 16 hex digits with an optional :c; left out");
-            continue;
-        }
-        watch.push(Watch { prefix: hash, textures: mode != "c" });
+    let (watch, wrong) = watch_of(&list);
+    for entry in wrong {
+        tracing::warn!(
+            "LEILA_RECORD: {entry:?} is not 8 or 16 hex digits with an optional :c and an optional \
+             @<root slot>.<entry>+r<target>+d; left out"
+        );
     }
     if watch.is_empty() {
         tracing::warn!("LEILA_RECORD: names no program, the pass recorder is off");
@@ -86,6 +137,8 @@ fn read_config() -> Option<Config> {
         ok.then(|| [f[0], f[1], f[2], f[3]])
     });
     let mb = |name: &str, default: u64| var(name, default).max(1) << 20;
+    let at = times_of(&std::env::var("LEILA_RECORD_AT").unwrap_or_default());
+    let small = if at.is_empty() { 1 } else { 2 };
     let c = Config {
         watch,
         first: var("LEILA_RECORD_FIRST", 4u32).max(1),
@@ -96,9 +149,11 @@ fn read_config() -> Option<Config> {
         crop,
         depth: var("LEILA_RECORD_DEPTH", 1u32) != 0,
         pool: mb("LEILA_RECORD_POOL_MB", 1024),
-        chunk: mb("LEILA_RECORD_CHUNK_MB", 128),
+        chunk: mb("LEILA_RECORD_CHUNK_MB", 128 / small),
         backlog: mb("LEILA_RECORD_BACKLOG_MB", 1536),
         session_cap: var("LEILA_RECORD_TOGGLE_GB", 40u64).max(1) << 30,
+        frames: var("LEILA_RECORD_FRAMES", if at.is_empty() && !list.split(',').any(|e| e.trim() == "cars") { 0u64 } else { 12 }),
+        at,
     };
     let watched: Vec<String> =
         c.watch.iter().map(|w| format!("{}{}", w.prefix, if w.textures { "" } else { ":c" })).collect();
@@ -132,6 +187,13 @@ fn read_config() -> Option<Config> {
         c.crop.map_or_else(|| "none".to_owned(), |f| format!("{:?} (textures of {} texels or more a side)", f, CROP_MIN)),
         if c.depth { "copied whole" } else { "left out" },
     );
+    if !c.at.is_empty() {
+        tracing::info!(
+            "pass recorder: {} frames in a row at {:?} seconds from the first picture; nothing is copied before",
+            c.frames,
+            c.at
+        );
+    }
     Some(c)
 }
 
@@ -505,7 +567,12 @@ pub(crate) fn before(
     depth: Option<(usize, bool)>,
 ) -> Option<Token> {
     let c = config()?;
+    if !c.at.is_empty() && !TOGGLE.load(Relaxed) {
+        return None;
+    }
     let (entry, textures) = watched(p)?;
+    let only = &c.watch[entry].only;
+    let wanted = |o: Only| only.is_empty() || only.contains(&o);
     add(at::WATCHED, 1);
     let record_frame = crate::queue::presented() + 1;
     let full = {
@@ -542,7 +609,8 @@ pub(crate) fn before(
     let mut outputs = Vec::new();
     if full {
         add(at::FULL, 1);
-        let named = views();
+        let mut named = views();
+        named.retain(|n| wanted(Only::Entry(n.slot, n.entry)));
         let mut waited = false;
         let mut seen: Vec<(u64, u32)> = Vec::new();
         for n in &named {
@@ -573,12 +641,12 @@ pub(crate) fn before(
                     outputs.push((tex, place, resource));
                 }
             }
-            for (i, &t) in targets.iter().enumerate().filter(|(_, t)| **t != 0) {
+            for (i, &t) in targets.iter().enumerate().filter(|(i, t)| **t != 0 && wanted(Only::Target(*i as u32))) {
                 if let Some(tex) = crate::resource::host_copy_made(t as This) {
                     outputs.push((tex, format!("target {i}"), t));
                 }
             }
-            if let Some((d, written)) = depth.filter(|d| d.0 != 0)
+            if let Some((d, written)) = depth.filter(|d| d.0 != 0 && wanted(Only::Depth))
                 && let Some(tex) = crate::resource::host_copy_made(d as This)
             {
                 if written {
@@ -604,7 +672,8 @@ pub(crate) fn before(
 }
 
 pub(crate) fn clear(list: &HostList, resource: usize, what: impl FnOnce() -> String) {
-    if config().is_none() {
+    let Some(c) = config() else { return };
+    if !c.at.is_empty() && !TOGGLE.load(Relaxed) {
         return;
     }
     let list_id = list.id();
@@ -1016,9 +1085,10 @@ pub(crate) fn presented(frame: u64) {
             add(at::PENDING_LOST, lost);
         }
     }
+    timed(c, frame);
     if TOGGLE_ASKED.swap(false, Relaxed) {
         if TOGGLE.load(Relaxed) {
-            toggle_off(frame, "F8");
+            toggle_off(frame, if c.frames == 0 { "F8" } else { "F8 or the frames asked for" });
         } else {
             toggle_on(c, frame);
         }
@@ -1035,6 +1105,39 @@ pub(crate) fn presented(frame: u64) {
             toggle_off(frame, "the session's bytes on disk reached LEILA_RECORD_TOGGLE_GB");
         }
     }
+}
+
+fn due(at: &[f64], frames: u64, started: usize, seconds: f64, first: Option<u64>, frame: u64) -> (usize, bool) {
+    let passed = at.iter().take_while(|t| **t <= seconds).count().max(started);
+    match first {
+        Some(first) => (passed, frames != 0 && frame + 1 >= first + frames),
+        None => (passed, passed > started),
+    }
+}
+
+fn timed(c: &Config, frame: u64) {
+    static BEGAN: OnceLock<std::time::Instant> = OnceLock::new();
+    static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if c.at.is_empty() && c.frames == 0 {
+        return;
+    }
+    let seconds = BEGAN.get_or_init(std::time::Instant::now).elapsed().as_secs_f64();
+    let first = lock(&SESSION).as_ref().map(|s| s.first);
+    let (started, change) = due(&c.at, c.frames, STARTED.load(Relaxed), seconds, first, frame);
+    STARTED.store(started, Relaxed);
+    if change {
+        TOGGLE_ASKED.store(true, Relaxed);
+    } else if first.is_none() && started == c.at.len() {
+        give_back();
+    }
+}
+
+fn give_back() {
+    with_alloc(|a| {
+        if a.current.is_none() && a.chunks.iter().all(|ch| !ch.busy && !ch.writing) {
+            a.chunks.clear();
+        }
+    });
 }
 
 fn trigger(frame: u64, why: String, named: u64) {
@@ -1529,7 +1632,7 @@ fn toggle_on(c: &Config, frame: u64) {
     *lock(&SESSION) = Some(Session { folder: folder.clone(), first });
     let _ = writer();
     TOGGLE.store(true, Relaxed);
-    tracing::debug!(
+    tracing::info!(
         "pass recorder: continuous recording on from frame {first} into {} ({made} read-back chunks of {} MiB)",
         folder.display(),
         c.chunk >> 20
@@ -1542,7 +1645,7 @@ fn toggle_off(frame: u64, why: &str) {
     close_toggle_frames(u64::MAX);
     let s = lock(&SESSION).take();
     if let Some(s) = s {
-        tracing::debug!(
+        tracing::info!(
             "pass recorder: continuous recording off at frame {frame} ({why}): frames {}..{frame} in {}, {} MiB written so \
              far (the writer finishes the rest)",
             s.first,
@@ -1831,4 +1934,45 @@ pub(crate) fn line(frames: f64) {
         (QUEUED.load(Relaxed) + waiting) as f64 / f64::from(1 << 20),
         f(at::LOST),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_entry_names_a_program_and_what_of_it() {
+        let (watch, wrong) = watch_of("0x7168DD78:c, ff6fdf23ce0b9048@1.8+r0+d,71883e4,cafe0123@1");
+        assert_eq!(wrong, ["71883e4", "cafe0123@1"]);
+        assert_eq!((watch[0].prefix.as_str(), watch[0].textures, watch[0].only.len()), ("7168dd78", false, 0));
+        assert!(watch[1].textures);
+        assert_eq!(watch[1].only, [Only::Entry(1, 8), Only::Target(0), Only::Depth]);
+    }
+
+    #[test]
+    fn car_paint_is_a_name_of_its_own() {
+        let (watch, wrong) = watch_of("cars,130d3d04");
+        assert!(wrong.is_empty(), "{wrong:?}");
+        assert_eq!(watch.len(), 7);
+        assert!(watch[..6].iter().all(|w| w.prefix.len() == 16 && !w.only.is_empty()));
+        assert!(watch[6].only.is_empty());
+        for (hash, camera) in [("ff6fdf23ce0b9048", 88), ("71883e40620a567a", 152)] {
+            let w = watch.iter().find(|w| w.prefix == hash).unwrap();
+            assert_eq!(crate::reflection::Pass::of(hash).unwrap().camera(), camera);
+            assert!(w.only.contains(&Only::Entry(1, camera / 8)));
+        }
+    }
+
+    #[test]
+    fn a_set_time_starts_it_once_and_the_frames_end_it() {
+        let at = times_of("60, 30,x,-1");
+        assert_eq!(at, [30.0, 60.0]);
+        assert_eq!(due(&at, 12, 0, 29.0, None, 500), (0, false));
+        assert_eq!(due(&at, 12, 0, 30.1, None, 520), (1, true));
+        assert_eq!(due(&at, 12, 1, 30.2, Some(521), 521), (1, false));
+        assert_eq!(due(&at, 12, 1, 30.9, Some(521), 532), (1, true));
+        assert_eq!(due(&at, 12, 1, 31.0, None, 533), (1, false));
+        assert_eq!(due(&at, 12, 1, 60.0, None, 900), (2, true));
+        assert_eq!(due(&[], 0, 0, 99.0, Some(5), 9000), (0, false));
+    }
 }

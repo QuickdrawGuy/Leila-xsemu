@@ -1310,16 +1310,25 @@ impl Recipe {
         &self.state
     }
 
-    pub(crate) fn lean_stages(&self) -> Option<[LeanStage<'_>; 2]> {
-        let ([mesh, pixel], [(false, false), (false, false)]) = (&self.shaders[..], &self.stages[..]) else { return None };
-        if !self.mesh || self.quad_stage || mesh.stage != "mesh" || pixel.stage != "pixel" {
+    pub(crate) fn lean_stages(&self) -> Option<(LeanStage<'_>, Option<LeanStage<'_>>)> {
+        let (mesh, pixel) = match &self.shaders[..] {
+            [mesh] => (mesh, None),
+            [mesh, pixel] => (mesh, Some(pixel)),
+            _ => return None,
+        };
+        let own = self.stages.len() == self.shaders.len() && self.stages.iter().all(|s| *s == (false, false));
+        if !own || !self.mesh || self.quad_stage || mesh.stage != "mesh" || pixel.is_some_and(|p| p.stage != "pixel") {
             return None;
         }
         let of = |shader| {
             let t = translation(shader, false, self.lists).filter(|t| !t.replaced)?;
             Some(LeanStage { shader, running: &t.host, lists: self.lists })
         };
-        Some([of(mesh)?, of(pixel)?])
+        let pixel = match pixel {
+            Some(pixel) => Some(of(pixel)?),
+            None => None,
+        };
+        Some((of(mesh)?, pixel))
     }
 
     pub(crate) fn build(&self, what: &str, codes: &[Option<Arc<[u8]>>]) -> Result<TablePso, &'static str> {
@@ -1439,6 +1448,7 @@ pub(crate) struct HostPipeline {
     pub(crate) coarse: std::sync::OnceLock<Result<(), crate::vrs::Skip>>,
     pub(crate) no_rt_skip: bool,
     pub(crate) no_rt_barrier: bool,
+    pub(crate) light: Option<u8>,
     pub(crate) lab: Option<Arc<crate::lab::Seat>>,
     pub(crate) lean: Option<Arc<crate::meshlean::Seat>>,
 }
@@ -1589,7 +1599,7 @@ impl HostPipeline {
         }
         if crate::lab::on() {
             pipeline.lab = Some(Arc::new(crate::lab::Seat::new(Recipe::of(&pipeline, g, quad))));
-        } else if pipeline.mesh && pipeline.stages.len() == 2 && !quad && crate::meshlean::wanted() {
+        } else if pipeline.mesh && !quad && crate::meshlean::wants(pipeline.stages.len()) {
             pipeline.lean = Some(crate::meshlean::Seat::new(Recipe::of(&pipeline, g, quad)));
         }
         if let [stage] = &pipeline.stages[..]
@@ -2239,6 +2249,7 @@ impl HostPipeline {
                 coarse: std::sync::OnceLock::new(),
                 no_rt_skip,
                 no_rt_barrier,
+                light: crate::lightwaits::of(hash),
             });
         }
         let Some(g) = g else {
@@ -2336,6 +2347,7 @@ impl HostPipeline {
                 coarse: std::sync::OnceLock::new(),
                 no_rt_skip: false,
                 no_rt_barrier: false,
+                light: None,
             });
         }
 
@@ -2470,6 +2482,7 @@ impl HostPipeline {
             coarse: std::sync::OnceLock::new(),
             no_rt_skip: false,
             no_rt_barrier: false,
+            light: None,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

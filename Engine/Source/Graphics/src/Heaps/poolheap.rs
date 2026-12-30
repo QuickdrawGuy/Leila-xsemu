@@ -97,9 +97,10 @@ pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
 }
 
+const HOLDS: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
-    match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
+    match unsafe { resource.SetPrivateDataInterface(&HOLDS, heap) } {
         Ok(()) => true,
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -107,6 +108,28 @@ pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
             false
         }
     }
+}
+
+const PLACEMENT: windows::core::GUID = windows::core::GUID::from_u128(0x5e8c27d1_b06a_4c93_a7f4_13d95e0b8a26);
+
+pub(crate) fn belongs(heap: &ID3D12Heap, placement: u64, bytes: u64) {
+    if crate::afterreset::on() {
+        crate::afterreset::mark(heap, &PLACEMENT, placement);
+        crate::afterreset::note_heap(heap, placement, bytes);
+    }
+}
+
+pub(crate) fn placement_of(resource: &ID3D12Resource) -> Option<u64> {
+    let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut size = size_of::<*mut std::ffi::c_void>() as u32;
+    let heap: ID3D12Heap = unsafe {
+        resource.GetPrivateData(&HOLDS, &mut size, Some((&raw mut raw).cast())).ok()?;
+        if raw.is_null() {
+            return None;
+        }
+        windows::core::Interface::from_raw(raw)
+    };
+    crate::afterreset::word(&heap, &PLACEMENT)
 }
 
 pub(crate) fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
@@ -177,6 +200,23 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64,
 enum Why {
     Busy,
     NoHeap,
+}
+
+pub(crate) fn note(resource: &ID3D12Resource) {
+    if crate::afterreset::on()
+        && let Some(placement) = placement_of(resource)
+    {
+        crate::afterreset::note_resource(resource, placement);
+    }
+}
+
+pub(crate) fn heap() -> Option<(ID3D12Heap, u64)> {
+    let state = state();
+    state.as_ref()?.layouts.last()?.heaps.iter().find_map(|heap| {
+        let desc = unsafe { heap.GetDesc() };
+        let denied = D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0 & D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES.0;
+        (desc.Flags.0 & denied == 0 && desc.SizeInBytes >= 2 << 20).then(|| (heap.clone(), desc.SizeInBytes))
+    })
 }
 
 fn host_heap_priority(enabled: bool, one_heap: bool, heap: usize) -> Option<crate::residency::Priority> {
@@ -373,8 +413,18 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     };
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
     let mut held = 0u64;
-    for (n, there) in placed.iter().enumerate() {
-        let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
+    let whole: Vec<(usize, u64, Vec<(u64, u64, usize)>)> = placed.iter().cloned().enumerate().map(|(n, there)| (n, 0, there)).collect();
+    let parts = if heap_cut() { cut_heaps(&placed, |i| ones[i].alignment) } else { whole };
+    let mut homes = vec![(0usize, 0u64); ones.len()];
+    for (at, (_, from, there)) in parts.iter().enumerate() {
+        there.iter().for_each(|p| homes[p.2] = (at, *from));
+    }
+    if parts.len() != placed.len() {
+        tracing::info!("alias pool: its host copies lie in {} heaps cut where nothing lies across, not {} (LEILA_TARGET_HEAP_CUT)", parts.len(), placed.len());
+    }
+    for (n, from, there) in &parts {
+        let (n, from) = (*n, *from);
+        let top = there.iter().map(|p| p.1 - from).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
         let alignment = there.iter().map(|p| ones[p.2].alignment).max().unwrap_or(PAGE as u64);
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: top.next_multiple_of(alignment),
@@ -393,6 +443,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             return Err(Why::NoHeap);
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
+        belongs(&heap, placement, desc.SizeInBytes);
         if let Some(priority) = host_heap_priority(crate::residency::enabled(), one_heap, n) {
             crate::residency::set_heap(&host.device, &heap, priority);
         }
@@ -425,10 +476,62 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             let offset = offsets[i];
             let exclusive = crate::placedrt::texture_layout()
                 && exclusive_region(&placed[o.heap], i, offset, offset + o.size);
-            (o.address, Place { heap: o.heap, offset, desc: o.desc, exclusive })
+            let (heap, from) = homes[i];
+            (o.address, Place { heap, offset: offset - from, desc: o.desc, exclusive })
         })
         .collect();
     Ok(Layout { range, placement, heaps, places })
+}
+
+fn heap_cut() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| leila_core::switch::on("LEILA_TARGET_HEAP_CUT"));
+    *ON
+}
+
+const PART_LEAST: u64 = 64 << 20;
+
+type HeapPart = (usize, u64, Vec<(u64, u64, usize)>);
+
+fn cut_heaps(placed: &[Vec<(u64, u64, usize)>], alignment: impl Fn(usize) -> u64) -> Vec<HeapPart> {
+    let mut parts: Vec<HeapPart> = Vec::new();
+    for (n, there) in placed.iter().enumerate() {
+        let step = there.iter().map(|p| alignment(p.2)).max().unwrap_or(1).max(1);
+        let mut there = there.clone();
+        there.sort_unstable();
+        parts.push((n, 0, Vec::new()));
+        let mut end = 0;
+        for member in there {
+            let from = parts.last().map_or(0, |p| p.1);
+            let start = member.0 / step * step;
+            if member.0 >= end && start >= end && start >= from + PART_LEAST {
+                parts.push((n, start, Vec::new()));
+            }
+            end = end.max(member.1);
+            if let Some(part) = parts.last_mut() {
+                part.2.push(member);
+            }
+        }
+    }
+    parts
+}
+
+#[test]
+fn a_heap_is_cut_only_where_nothing_lies_across() {
+    const MB: u64 = 1 << 20;
+    let one = vec![(0, 60 * MB, 0), (50 * MB, 100 * MB, 1), (100 * MB, 170 * MB, 2), (170 * MB, 180 * MB, 3)];
+    let parts = cut_heaps(&[one.clone(), Vec::new()], |_| 1 << 16);
+    assert_eq!(parts.iter().map(|p| (p.0, p.1, p.2.len())).collect::<Vec<_>>(), [(0, 0, 2), (0, 100 * MB, 1), (0, 170 * MB, 1), (1, 0, 0)]);
+    for step in [1 << 16, 4 * MB] {
+        let parts = cut_heaps(&[one.clone()], |i| if i == 3 { step } else { 1 << 16 });
+        let mut seen: Vec<usize> = parts.iter().flat_map(|p| p.2.iter().map(|m| m.2)).collect();
+        seen.sort_unstable();
+        assert_eq!(seen, [0, 1, 2, 3]);
+        for (at, part) in parts.iter().enumerate() {
+            let next = parts.get(at + 1).map_or(u64::MAX, |p| p.1);
+            assert!(part.1 % step == 0 && part.2.iter().all(|m| m.0 >= part.1 && m.1 <= next));
+        }
+    }
+    assert_eq!(cut_heaps(&[vec![(0, 500 * MB, 0), (100 * MB, 200 * MB, 1), (300 * MB, 400 * MB, 2)]], |_| 1 << 16).len(), 1);
 }
 
 fn exclusive_region(placed: &[(u64, u64, usize)], index: usize, start: u64, end: u64) -> bool {

@@ -126,6 +126,18 @@ pub fn shutdown() {
 }
 
 #[cfg(windows)]
+fn console_end(ctrl_type: u32) -> &'static str {
+    match ctrl_type {
+        0 => "process ends: Ctrl+C in its console\n",
+        1 => "process ends: Ctrl+Break in its console\n",
+        2 => "process ends: its console window was closed\n",
+        5 => "process ends: the user signs out of Windows\n",
+        6 => "process ends: Windows shuts down\n",
+        _ => "process ends: an event of its console\n",
+    }
+}
+
+#[cfg(windows)]
 fn install_console_ctrl_handler() {
     static INSTALLED: std::sync::Once = std::sync::Once::new();
     #[link(name = "kernel32")]
@@ -136,6 +148,8 @@ fn install_console_ctrl_handler() {
         ) -> i32;
     }
     unsafe extern "system" fn on_ctrl(ctrl_type: u32) -> i32 {
+        leila_loader::last_line(console_end(ctrl_type));
+        super::xgamesave::settle_in_time();
         if ctrl_type <= 2 {
             shutdown();
             leila_gpu::pipeline::save_pipeline_cache_within(std::time::Duration::from_millis(500));
@@ -792,6 +806,7 @@ struct State {
     mapped: bool,
     seats: [usize; FALLBACK + 1],
     taps: [taps::Taps; FALLBACK + 1],
+    pad_taps: [taps::PadTaps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
     pending: Vec<Event>,
@@ -887,6 +902,7 @@ impl Hub {
                 mapped: true,
                 seats: std::array::from_fn(|i| i),
                 taps: Default::default(),
+                pad_taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
@@ -1063,7 +1079,10 @@ impl State {
         for (seat, pad) in pads.into_iter().chain([fallback]).enumerate() {
             let slot = self.seats[seat];
             let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
-            let pad = pad.map(|p| with_keys(p, &keys));
+            let pad = pad.map(|p| {
+                let p = if blocked { p } else { self.pad_taps[slot].poll(p, now) };
+                with_keys(p, &keys)
+            });
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
@@ -1221,7 +1240,10 @@ extern "system" fn current_reading(
         _ => None,
     });
     let result = hand(out, found);
-    if result == S_OK && let Some((slot, pad)) = seen { state.taps[slot].read(pad); }
+    if result == S_OK && let Some((slot, pad)) = seen {
+        state.taps[slot].read(pad);
+        state.pad_taps[slot].read(pad, now());
+    }
     result
 }
 

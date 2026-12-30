@@ -855,7 +855,7 @@ fn a_change_of_the_decoder_is_decided() {
         hash.update(code::code(text).as_bytes());
     }
     hash.update(include_bytes!("../../../../../../Formats/src/bcpack-tables.bin"));
-    assert_eq!(hash.finalize().to_hex().as_str(), "9fc37305fde81608dc156d425938a4f6dec421e96cfc36ccee3f1a30e6a141a0");
+    assert_eq!(hash.finalize().to_hex().as_str(), "97e65b343faa2f34493700dfd0517e8fb7ebc9125e5f65adc4e40bdfa2ecf57b");
 }
 
 #[cfg(test)]
