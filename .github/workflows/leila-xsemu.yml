@@ -2,9 +2,6 @@ name: Leila XSEmu Windows validation
 
 on:
   workflow_dispatch:
-  push:
-    branches: [update-leila-v2.4.1]
-    paths: [".github/workflows/leila-xsemu.yml"]
 
 permissions:
   contents: read
